@@ -270,6 +270,41 @@ fun main() {
         near(e.project.duration, 7.5)
         near(e.project.clips.single { it.sourceIn == 5.0 }.start, 2.5)
     }
+    test("ranged audio speed rejoins the same take and keeps its editable identity") {
+        val take = Clip(path = "take.wav", sourceOut = 6.0, video = false, linked = false)
+        val parallel = Clip(path = "parallel.wav", start = 6.0, sourceOut = 1.0, video = false, linked = false)
+        val e = Editor(Project(clips = mutableListOf(take, parallel)))
+        fun intervals() = e.project.clips.filter { it.path == take.path }.sortedBy { it.start }.map { it.start to it.end }
+        e.range = 2.0..4.0
+        e.setRate(.5)
+        check(intervals() == listOf(0.0 to 2.0, 2.0 to 6.0, 6.0 to 8.0))
+        check(e.project.clips.single { it.path == parallel.path }.start == 6.0)
+        val speed = e.project.clips.single { it.rate == .5 }.speedEditId!!
+        e.clearSelection()
+        check(e.split(4.0))
+        check(e.speedTargets(speed).size == 2)
+        e.setRate(1.0, speed)
+        check(intervals() == listOf(0.0 to 2.0, 2.0 to 3.0, 3.0 to 4.0, 4.0 to 6.0))
+        check(e.speedTargets(speed).isEmpty())
+        e.undo()
+        check(e.speedTargets(speed).size == 2 && e.speedTargets(speed).all { it.rate == .5 })
+        e.redo()
+        check(e.speedTargets(speed).isEmpty())
+        e.undo()
+        val pieces = e.speedTargets(speed).sortedBy { it.start }
+        e.clearSelection()
+        e.setRate(1.0, speed, pieces.first().id)
+        check(e.speedTargets(speed).single().id == pieces.last().id)
+        check(intervals() == listOf(0.0 to 2.0, 2.0 to 3.0, 3.0 to 5.0, 5.0 to 7.0))
+    }
+    test("precise split can keep a piece shorter than one millisecond") {
+        val e = fixture()
+        check(e.split(.000125))
+        val first = e.project.clips.first()
+        near(first.end, .000125)
+        check(!e.split(first.end))
+        check(e.project.clips.size == 2)
+    }
     test("multitrack move preserves source and other clips") {
         val e = fixture()
         e.cursor = 5.0

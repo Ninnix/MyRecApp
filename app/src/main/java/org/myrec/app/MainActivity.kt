@@ -241,6 +241,12 @@ class MainActivity : Activity() {
             panels.editExisting(id.substringAfter(':'))
             return
         }
+        if (id.startsWith("speed:")) {
+            playback.pause()
+            val target = id.substringAfter(':')
+            panels.speed(target.substringBefore(':'), target.substringAfter(':', "").ifEmpty { null })
+            return
+        }
         when (id) {
             "empty" ->
                 choose("MyRec", listOf("Record video", "Add video", "Projects")) {

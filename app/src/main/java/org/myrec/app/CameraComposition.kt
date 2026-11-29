@@ -465,14 +465,19 @@ class CameraComposition(
         return false
     }
 
-    fun configure(mode: Int, flip: Boolean, rotation: Int, w: Int, h: Int, bufferWidth: Int=w, bufferHeight: Int=h) = call {
+    fun configure(mode: Int, flip: Boolean, rotation: Int, w: Int, h: Int, bufferWidth: Int=w, bufferHeight: Int=h,
+        previewMirrored: Boolean = mirrorPreview, recordingMirrored: Boolean = mirrorRecording) = call {
         previewWidth=bufferWidth; previewHeight=bufferHeight
         layout = mode
         swapped = flip
         displayRotation = rotation
         width = w
         height = h
+        mirrorPreview = previewMirrored
+        mirrorRecording = recordingMirrored
+        val configuredAt = System.nanoTime()
         render()
+        configuredAt
     }
 
     fun mirrors(preview: Boolean, recording: Boolean) = call {
@@ -884,6 +889,7 @@ class CameraComposition(
             recordingClock?.invoke(timestamp)
             EGLExt.eglPresentationTimeANDROID(display, target, timestamp)
         }
+        if (target === window) EGLExt.eglPresentationTimeANDROID(display, target, System.nanoTime())
         check(EGL14.eglSwapBuffers(display, target)) { "Cannot submit composition (EGL 0x${EGL14.eglGetError().toString(16)})" }
     }
 

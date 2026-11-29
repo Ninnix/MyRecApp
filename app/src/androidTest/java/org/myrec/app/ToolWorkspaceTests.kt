@@ -131,6 +131,47 @@ object ToolWorkspaceTests {
                 }
             }
         }
+        test("saved speed edits reopen and can be updated or removed in the inspector") {
+            onMain { a.editor.load(before.duplicate()); a.editor.cursor = 1.0; a.panels.speed() }
+            click("0.05×")
+            check(preview { it.clips.single().rate == .05 }.clips.single().speedEditId != null)
+            click("Apply")
+            val id = a.editor.project.clips.single().speedEditId!!
+            onMain {
+                a.panels.tools()
+                check(find(a.root, "Speed · 0.05×") != null)
+                a.panels.speed(id)
+            }
+            click("10×")
+            preview { it.clips.single().rate == 10.0 }
+            click("Apply")
+            check(a.editor.project.clips.single().let { it.rate == 10.0 && it.speedEditId == id })
+            onMain { a.panels.speed(id) }
+            click("Remove speed")
+            check(a.editor.project.clips.single().let { it.rate == 1.0 && it.speedEditId == null })
+            onMain { a.editor.undo() }
+            check(a.editor.project.clips.single().speedEditId == id)
+            onMain {
+                val cut = a.editor.project.duration / 2
+                check(a.editor.split(cut))
+                a.editor.cursor = cut / 2
+                val view = a.editorView
+                val image = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                view.draw(Canvas(image))
+                image.recycle()
+                val piece = a.editor.project.clips.minBy { it.start }
+                val badge = checkNotNull(view.controlBounds("speed:$id:${piece.id}"))
+                val now = android.os.SystemClock.uptimeMillis()
+                for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                    val event = MotionEvent.obtain(now, now + 30, action, badge.centerX(), badge.centerY(), 0)
+                    view.dispatchTouchEvent(event)
+                    event.recycle()
+                }
+            }
+            click("Remove speed")
+            check(a.editor.project.clips.sortedBy { it.start }.map { it.rate } == listOf(1.0, 10.0))
+            onMain { a.editor.load(before.duplicate()) }
+        }
         for ((name,orientation) in listOf("portrait" to ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,"landscape" to ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)) {
             test("$name imported crop preview edits both animation endpoints and keeps Cancel Apply and Undo") {
                 val pose=mapOf("x" to .4,"y" to .5,"zoom" to 2.0,"rotation" to 10.0)
@@ -142,7 +183,7 @@ object ToolWorkspaceTests {
                 fun open() {
                     onMain { a.panels.effect("Crop",a.editor.project.clips.single().effects.single()) }
                     Thread.sleep(200)
-                    onMain { drag(slider("Zoom"),.6f) }
+                    onMain { drag(slider("Crop zoom"),.6f) }
                     val fx=preview { p -> p.clips.any { c -> c.effects.any { it.kind=="Crop" && it.number("zoom")>3f } } }.clips.single().effects.single { it.kind=="Crop" }
                     check(fx.values["geometry"]=="source" && fx.motion!!.valid(fx) && fx.number("zoom")>3f)
                     check(abs(fx.motion!!.b.getValue("zoom")/fx.motion!!.a.getValue("zoom")-1.5)<.00001)
@@ -161,7 +202,7 @@ object ToolWorkspaceTests {
                 image.outputStream().use { compress(Bitmap.CompressFormat.PNG, 100, it) }
                 recycle()
             }
-            for ((kind, key, control) in listOf(Triple("Crop", "zoom", "Zoom"), Triple("Image", "size", "Size"))) {
+            for ((kind, key, control) in listOf(Triple("Crop", "zoom", "Crop zoom"), Triple("Image", "size", "Size"))) {
                 onMain {
                     a.editor.load(before.duplicate()); a.editor.cursor = 0.0
                     a.panels.effect(kind, if (kind == "Image") Effect(kind = kind, values = mutableMapOf("path" to image.path)) else null)

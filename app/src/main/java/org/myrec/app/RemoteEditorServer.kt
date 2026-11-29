@@ -198,7 +198,7 @@ internal class RemoteEditorServer(
                         authenticated -> respond(request)
                         request.method == "GET" && request.path == "/get-api-doc" ->
                             authorize(host, request)
-                        else -> RemoteReply.error(401, "Pair through /get-api-doc first.")
+                        else -> RemoteReply.error(403, "Pair through /get-api-doc first.")
                     }
                 } catch (e: RemoteError) {
                     RemoteReply.error(e.status, e.message.orEmpty())

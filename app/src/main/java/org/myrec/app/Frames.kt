@@ -298,7 +298,7 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
         fps = project.fps.coerceAtLeast(1)
         tenBit = keepLinear
         preserveHdr = keepLinear
-        val t = at.coerceIn(0.0, max(0.0, project.duration - 0.001))
+        val t = at.coerceIn(0.0, max(0.0, Math.nextDown(project.duration)))
         val active=project.active(t)
         // An ungraded cut can tone-map directly into the display bitmap in the decoder.
         val directPreview=preview && !keepLinear && active.size==1 && active.single().effects.none { it.enabled } &&

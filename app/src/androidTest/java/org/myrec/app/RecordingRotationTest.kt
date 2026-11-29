@@ -48,6 +48,49 @@ object RecordingRotationTest {
         if (HdrRecorder.supported(manager, front)) modes.add("HDR")
         if (DualCamera.pair(manager) != null) modes.addAll(listOf("Split", "Diagonal"))
         try {
+            test("idle preview keeps its camera session when turning and hands off to the next lens") {
+                val rear = manager.cameraIdList.first {
+                    manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
+                        CameraCharacteristics.LENS_FACING_BACK
+                }
+                val session = Capture::class.java.getDeclaredField("session").apply { isAccessible = true }
+                val preview = capture.getChildAt(0) as android.view.TextureView
+                fun awaitPicture(after: Long, condition: () -> Boolean) {
+                    val deadline = android.os.SystemClock.uptimeMillis() + 3000
+                    var ready = false
+                    while (!ready && android.os.SystemClock.uptimeMillis() < deadline) {
+                        onMain {
+                            ready = !capture.holdingPreview && capture.readyToRecord && condition() &&
+                                (preview.surfaceTexture?.timestamp ?: 0) > after
+                        }
+                        if (!ready) Thread.sleep(25)
+                    }
+                    check(ready) { "The preview did not surface a frame in the new configuration" }
+                }
+                awaitPicture(0L) { capture.front }
+                var original: Any? = null
+                var before = 0L
+                onMain {
+                    original = checkNotNull(session.get(capture))
+                    before = preview.surfaceTexture!!.timestamp
+                    a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                }
+                awaitPicture(before) { preview.width > preview.height }
+                onMain {
+                    check(session.get(capture) === original) { "Idle orientation changed the live camera session" }
+                    before = preview.surfaceTexture!!.timestamp
+                    capture.switchCamera(rear)
+                    check(capture.holdingPreview) { "Lens switch did not hold the last displayed frame" }
+                }
+                awaitPicture(before) { !capture.front && session.get(capture) !== original }
+                onMain {
+                    before = preview.surfaceTexture!!.timestamp
+                    capture.switchCamera(front)
+                    a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    check(capture.holdingPreview)
+                }
+                awaitPicture(before) { capture.front && preview.height > preview.width }
+            }
             for (mode in modes) test("$mode capture and UI follow display rotation in one take") {
                 onMain {
                     a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT

@@ -18,6 +18,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
     private var inputDone = false
     private var outputDone = false
     private var lastTime = -1L
+    private var lastDecodedTime = -1L
     private var surfaceTime = 0L
     private var last: Bitmap? = null
     private val rotation: Int
@@ -114,26 +115,40 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
         return surfaceTime.takeIf { it != 0L && !cancelled() }
     }
 
+    internal fun sampledFrame(time: Double, width: Int, height: Int, cancelled: () -> Boolean): Pair<Bitmap, Double>? {
+        check(surface == null)
+        if (lastTime < 0 && lastDecodedTime < 0 && time > .75) seek((time * 1_000_000).toLong())
+        var bitmap = frame(time, width, height, cancelled)
+        if (bitmap == null && outputDone && lastDecodedTime >= 0 && !cancelled()) {
+            val tail = lastDecodedTime
+            seek(tail)
+            bitmap = frame(tail / 1_000_000.0, width, height, cancelled)
+        }
+        return bitmap?.let { it to lastTime / 1_000_000.0 }
+    }
+
+    private fun seek(target: Long) {
+        extractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        // Some Main10 decoders stop producing images after flush.
+        if (sourceHdr) {
+            codec.stop()
+            codec.configure(configuredFormat, null, null, 0)
+            codec.start()
+        } else codec.flush()
+        inputDone = false
+        outputDone = false
+        lastTime = -1
+        lastDecodedTime = -1
+        surfaceTime = 0
+    }
+
     fun frame(time: Double, width: Int, height: Int, cancelled: () -> Boolean = { false }): Bitmap? {
         val target = (time.coerceAtLeast(0.0) * 1_000_000).toLong()
         if (last != null && target in lastTime - 2..lastTime)
             return last!!.copy(last!!.config!!, true)
         if (surface != null && target in lastTime - 100000..lastTime) return null
         if (lastTime >= 0 && (target < lastTime - 2 && surface == null || target > lastTime + 750000) ||
-            surface != null && (lastTime < 0 && target > 750000 || lastTime >= 0 && target < lastTime - 100000)) {
-            extractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            // Some Main10 decoders stop producing images after flush. Restart with the
-            // stream headers at the keyframe; sequential playback keeps the same codec.
-            if (sourceHdr) {
-                codec.stop()
-                codec.configure(configuredFormat,null,null,0)
-                codec.start()
-            } else codec.flush()
-            inputDone = false
-            outputDone = false
-            lastTime = -1
-            surfaceTime = 0
-        }
+            surface != null && (lastTime < 0 && target > 750000 || lastTime >= 0 && target < lastTime - 100000)) seek(target)
         val deadline = System.nanoTime() + 10_000_000_000L
         while (!outputDone && !cancelled() && System.nanoTime() < deadline) {
             if (!inputDone) {
@@ -162,6 +177,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                         f.getInteger(MediaFormat.KEY_COLOR_RANGE) == MediaFormat.COLOR_RANGE_FULL
             } else if (index >= 0) {
                 outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                if (info.size > 0) lastDecodedTime = max(lastDecodedTime, info.presentationTimeUs)
                 val wanted =
                     info.size > 0 && (info.presentationTimeUs >= target - 1000 || outputDone)
                 if (surface != null) {

@@ -61,6 +61,8 @@ class Panels(private val a: MainActivity) {
     private var freezeDraft: Project? = null
     private var previewSpan: ClosedFloatingPointRange<Double>? = null
     private var draftRate: Double? = null
+    private var draftSpeedId: String? = null
+    private var draftSpeedOwner: String? = null
     private var captureDraft: MutableList<Effect>? = null
     private var captureDone: ((List<Effect>) -> Unit)? = null
     private var pendingEffects = mutableListOf<Effect>()
@@ -581,6 +583,8 @@ class Panels(private val a: MainActivity) {
         freezeDraft = null
         previewSpan = null
         draftRate = null
+        draftSpeedId = null
+        draftSpeedOwner = null
         draftShape = null
         captureDraft = null
         backgroundSample=null
@@ -1697,8 +1701,10 @@ class Panels(private val a: MainActivity) {
         }
         space(content)
         val applied = editor.project.clips.flatMap { it.effects }.distinctBy { it.kind to (it.subtitle!=null) }
-        if (applied.isNotEmpty()) {
+        val speeds = editor.project.clips.mapNotNull { clip -> clip.speedEditId?.let { it to clip.rate } }.distinctBy { it.first }
+        if (applied.isNotEmpty() || speeds.isNotEmpty()) {
             label(content, "In this project")
+            for ((id, rate) in speeds) toolRow(content, "Speed · ${speedLabel(rate)}", "Speed", toolColor("Speed"), chevron = true) { speed(id) }
             for (effect in applied) {
                 val suffix =
                     when (effect.kind) {
@@ -2117,7 +2123,7 @@ class Panels(private val a: MainActivity) {
                 val effects =
                     if (title == "Video effects" || title == "Enhance audio") pendingEffects
                     else draft?.let { listOf(transformPreview(it)) } ?: emptyList()
-                draftRate?.let { temporary.setRate(it) }
+                draftRate?.let { temporary.setRate(it, draftSpeedId, draftSpeedOwner) }
                 when (title) {
                     "Video effects" -> {
                         temporary.project = checkNotNull(videoDraft).snapshot(bypass = !previewEffects)
@@ -4497,14 +4503,23 @@ class Panels(private val a: MainActivity) {
         controls()
     }
 
-    fun speed() {
-        val rates = editor.targets().filter { it.frozen == null }.map { it.rate }.distinct()
-        var rate = (rates.firstOrNull() ?: 1.0).coerceIn(editSpeed)
+    fun speed(existing: String? = null, owner: String? = null) {
+        val targets = editor.speedTargets(existing, owner)
+        if (targets.isEmpty()) { a.message("Select picture or sound to change its speed."); return }
+        val rates = targets.map { it.rate }.distinct()
+        var rate = (rates.singleOrNull() ?: 1.0).coerceIn(editSpeed)
         var mixed = rates.size > 1
         val body = setup("Speed", {
-            if (!mixed) editor.setRate(rate)
+            if (!mixed) editor.setRate(rate, existing, owner)
             close()
         })
+        draftSpeedId = existing
+        draftSpeedOwner = owner
+        if (existing != null) {
+            val start = targets.minOf { it.start }
+            previewSpan = start..targets.maxOf { it.end }
+            if (targets.none { it.contains(editor.cursor) }) editor.cursor = start
+        }
         val controls = contentWithPreview(body)
         val u = InspectorUi(a, factor)
         val header = row()
@@ -4553,6 +4568,7 @@ class Panels(private val a: MainActivity) {
         }
         add(controls, presetViews)
         hint(controls, "Voice pitch is preserved. Text follows the footage, so its duration changes too. Slow motion repeats source frames.")
+        if (existing != null) button(controls, "Remove speed") { editor.setRate(1.0, existing, owner); close() }
         bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onStartTrackingTouch(view: SeekBar) {}
             override fun onStopTrackingTouch(view: SeekBar) {}

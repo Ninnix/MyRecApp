@@ -6,6 +6,12 @@ import kotlin.math.roundToInt
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal fun Clip.remoteAudioId() = if (video) YouRecDocument.uuid("$id:audio") else id
+
+internal fun remoteLook(name: String) = name.split(' ').mapIndexed { index, word ->
+    if (index == 0) word.lowercase() else word.replaceFirstChar { it.uppercaseChar() }
+}.joinToString("")
+
 internal fun remoteJson(vararg pairs: Pair<String, Any?>) = JSONObject().apply {
     for ((key, value) in pairs) put(key, value ?: JSONObject.NULL)
 }
@@ -20,7 +26,8 @@ internal fun remoteRange(start: Double, end: Double, duration: Double): ClosedFl
 }
 
 internal object RemoteEditorEdits {
-    fun apply(project: Project, operations: JSONArray, transcript: List<RemoteCue>): Project {
+    fun apply(project: Project, operations: JSONArray, transcript: List<RemoteCue>,
+              transcriptRange: ClosedFloatingPointRange<Double>? = null): Project {
         require(operations.length() in 1..128) { "Send 1–128 editing operations." }
         val editor = Editor(project.duplicate())
         editor.beginBatch()
@@ -28,11 +35,19 @@ internal object RemoteEditorEdits {
             val request = operations.getJSONObject(index)
             val current = editor.project
             editor.clearSelection()
-            val items = request.takeIf { it.has("items") }?.getJSONArray("items")?.let { ids ->
-                (0 until ids.length()).map { ids.getString(it) }.toSet()
-            } ?: current.clips.map { it.id }.toSet()
-            require(items.isNotEmpty() && current.clips.count { it.id in items } == items.size) {
-                "Unknown or empty item selection. Read /timeline again."
+            val items = if (!request.has("items")) current.clips.map { it.id }.toSet() else {
+                val ids = request.getJSONArray("items")
+                val lookup = buildMap {
+                    for (clip in current.clips) {
+                        put(clip.id, clip.id)
+                        if (clip.audio) put(clip.remoteAudioId(), clip.id)
+                    }
+                }
+                require(ids.length() > 0) { "Choose at least one item." }
+                val selected = (0 until ids.length()).map { requireNotNull(lookup[ids.getString(it)]) {
+                    "Unknown item selection. Read /timeline again."
+                } }.toSet()
+                TimelineMove.linked(current, selected)
             }
             editor.selected.addAll(items)
             fun number(name: String, default: Double, bounds: ClosedFloatingPointRange<Double>): Double {
@@ -45,7 +60,10 @@ internal object RemoteEditorEdits {
                 "assemble" -> {
                     val ranges = if (request.has("cueIDs")) {
                         val cues = request.getJSONArray("cueIDs")
-                        require(index == 0 && cues.length() in 1..128) { "Use cueIDs in the first operation." }
+                        val followsCaptions = index == 1 && operations.getJSONObject(0).getString("op") == "captions"
+                        require((index == 0 || followsCaptions) && !request.has("ranges") && cues.length() in 1..128) {
+                            "Use cueIDs against the input revision."
+                        }
                         val known = transcript.associateBy { it.id }
                         (0 until cues.length()).map {
                             val cue = requireNotNull(known[cues.getString(it)]) { "Unknown cue. Read /transcript again." }
@@ -74,8 +92,8 @@ internal object RemoteEditorEdits {
                     val db = number("db", Double.NaN, -60.0..12.0)
                     val audio = current.clips.filter { it.id in items && it.audio }
                     require(audio.isNotEmpty()) { "Select audio items." }
-                    val muted = request.has("muted") && request.getBoolean("muted")
-                    for (clip in audio) clip.gainDb = if (muted) -60f else db.toFloat()
+                    val muted = request.takeIf { it.has("muted") }?.getBoolean("muted")
+                    for (clip in audio) clip.gainDb = if (muted ?: (clip.gainDb <= -60)) -60f else db.toFloat()
                 }
                 "speed" -> editor.setRate(number("rate", Double.NaN, editSpeed))
                 "mark" -> {
@@ -113,7 +131,8 @@ internal object RemoteEditorEdits {
                     }
                 }
                 "grade" -> {
-                    val look = CubeLut.looks.firstOrNull { it.equals(request.getString("look"), true) }
+                    val name = request.getString("look")
+                    val look = CubeLut.looks.firstOrNull { it.equals(name, true) || remoteLook(it).equals(name, true) }
                     require(look != null) { "Choose a built-in look." }
                     val amount = number("amount", 1.0, 0.0..1.0)
                     val span = request.takeIf { it.has("range") }?.getJSONObject("range")?.let(::range) ?: (0.0..current.duration)
@@ -133,12 +152,13 @@ internal object RemoteEditorEdits {
                     editor.applyScopedVideoEffect(grade, span, picture.map { it.id }.toSet())
                 }
                 "captions" -> {
-                    require(index == 0 && transcript.isNotEmpty()) { "Generate a transcript and add captions as the first operation." }
+                    require(index == 0 && transcriptRange != null && transcript.isNotEmpty()) {
+                        "Generate a transcript for this revision and add captions as the first operation."
+                    }
                     val wordCount = request.optInt("wordsPerCaption", 6)
                     require(wordCount in 1..16) { "Choose 1–16 words per caption." }
                     val chunks = transcript.flatMap { it.words.chunked(wordCount) }
-                    val scope = transcript.first().start..transcript.maxOf { it.end }
-                    SubtitlesDraft.install(current, chunks, scope, items)
+                    SubtitlesDraft.install(current, chunks, transcriptRange, items)
                 }
                 else -> throw RemoteError(422, "Unknown operation $operation.")
             }

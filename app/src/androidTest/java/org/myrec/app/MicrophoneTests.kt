@@ -213,6 +213,33 @@ object MicrophoneTests {
                 File(evidence,"camera-switch.txt").writeText("active=$active duration=${clip.duration} insertedSilence=${recorder.insertedAudioSilence} corrections=${recorder.audioClockCorrections}\n")
                 check(recorder.insertedAudioSilence<48000) { "Recovery inserted more than one second of silence" }
             }
+            test("phone audio mode pauses a take until the microphone has reopened") {
+                val before = a.editor.project.clips.size
+                val normalMode = capture.audioMode
+                val session = microphone.sessionId
+                try {
+                    waitFor("Camera was still saving the last take") { capture.readyToRecord && !capture.recording }
+                    main { capture.start() }
+                    waitFor("Video and microphone clock did not start") { capture.elapsedSeconds() > .4 }
+                    main { capture.audioMode = { AudioManager.MODE_IN_CALL } }
+                    waitFor("Call did not pause recording and release AudioRecord") { capture.paused && !microphone.running }
+                    val stopped = capture.elapsedSeconds()
+                    main { capture.pause() }
+                    check(capture.paused && capture.elapsedSeconds() == stopped)
+                    main { capture.audioMode = { AudioManager.MODE_NORMAL } }
+                    waitFor("No audio returned after the call ended") {
+                        microphone.running && microphone.sessionId != session && microphone.readings.arriving(System.nanoTime())
+                    }
+                    check(capture.recording && capture.paused)
+                    main { capture.pause() }
+                    waitFor("Recording did not resume with the new microphone") { capture.elapsedSeconds() > stopped + .4 }
+                    main { capture.stop() }
+                    check(a.editor.project.clips.size == before + 1)
+                    check(pcm(File(a.editor.project.clips.last().path)).size > 48000)
+                } finally {
+                    main { capture.audioMode = normalMode; if (capture.recording) capture.stop() }
+                }
+            }
             val manager=a.getSystemService(CameraManager::class.java)
             val rear=manager.cameraIdList.first { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK }
             if (HdrRecorder.supported(manager,rear) && HdrGraphics.support.reason==null) {

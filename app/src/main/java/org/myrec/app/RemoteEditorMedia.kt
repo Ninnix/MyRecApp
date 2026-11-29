@@ -29,29 +29,48 @@ internal object RemoteEditorMedia {
         return RemoteReply(bytes.toByteArray(), "image/jpeg", headers = headers)
     }
 
-    fun frame(project: Project, request: RemoteRequest, cancelled: () -> Boolean): RemoteReply {
-        val time = request.query.getValue("time").toDouble()
-        val limit = if (request.query["size"] == "full") 4096 else 960
-        val bitmap = Frames(cancelled).use { frames ->
-            val source = request.query["source"]
-            if (source == null) {
-                require(time in 0.0..project.duration && project.duration > 0) { "Choose a time within the timeline." }
-                val (w, h) = size(project, limit)
-                frames.render(project, time, w, h, preview = true)
-            } else {
-                val clip = project.clips.filter { it.video && sourceId(it) == source }.maxByOrNull { it.sourceOut }
-                    ?: throw RemoteError(404, "Unknown picture source.")
-                require(time in 0.0..clip.sourceOut) { "Choose a time within the source." }
-                val (w, h) = ProjectStore.shape(clip.path)
-                val (width, height) = size(Project(width = w, height = h), limit)
-                frames.frame(clip.path, time, width, height) ?: throw RemoteError(422, "There is no frame at this time.")
-            }
+    internal fun sampleTime(project: Project, time: Double): Double {
+        val fps = project.fps.coerceAtLeast(1)
+        val last = (ceil(project.duration * fps - .0000001) - 1).coerceAtLeast(0.0)
+        return ceil(time * fps - .0000001).coerceIn(0.0, last) / fps
+    }
+
+    private fun frameSize(width: Int, height: Int, full: Boolean): Pair<Int, Int> {
+        if (!full) return size(Project(width = width, height = height), 2048)
+        val runtime = Runtime.getRuntime()
+        val available = runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory())
+        require(width.toLong() * height * 24 <= available) { "This frame is too large for a full-resolution preview." }
+        return width to height
+    }
+
+    fun frame(project: Project, sources: List<Clip>, request: RemoteRequest, cancelled: () -> Boolean): RemoteReply {
+        val time = request.query["time"]?.toDoubleOrNull() ?: throw RemoteError(422, "Supply a frame time in seconds.")
+        val full = request.query["size"] == "full"
+        val source = request.query["source"]
+        if (source == null) {
+            require(time >= 0 && time < project.duration) { "Choose a time within the timeline." }
+            val (w, h) = frameSize(project.width, project.height, full)
+            val sampled = sampleTime(project, time)
+            return Frames(cancelled).use { image(it.render(project, sampled, w, h, preview = true), sampled) }
         }
-        return image(bitmap, time)
+        require("draft" !in request.query) { "Choose an original source or a draft preview." }
+        val clip = sources.firstOrNull { it.video && sourceId(it) == source }
+            ?: throw RemoteError(422, "Choose a picture source from /timeline.")
+        require(time >= 0 && time < clip.sourceOut) { "Choose a time within the source." }
+        val (width, height) = ProjectStore.shape(clip.path)
+        val (w, h) = frameSize(width, height, full)
+        if (clip.photo) return image(PhotoSource.frame(clip.path, w, h), 0.0)
+        for (software in listOf(false, true)) try {
+            val decoded = VideoDecoder(clip.path, softwareOnly = software).use { it.sampledFrame(time, w, h, cancelled) }
+            if (decoded != null) return image(decoded.first, decoded.second)
+        } catch (e: Exception) {
+            if (cancelled()) throw e
+        }
+        throw RemoteError(422, "There is no decodable frame at this time.")
     }
 
     fun sheet(project: Project, range: ClosedFloatingPointRange<Double>, count: Int, mode: String,
-              cues: List<RemoteCue>, cancelled: () -> Boolean): Sheet {
+              cues: List<RemoteCue>, revision: String, cancelled: () -> Boolean): Sheet {
         require(count in 2..8 && mode in listOf("even", "hybrid", "shots", "joins")) { "Invalid contact sheet mode or size." }
         val begin = range.start
         val end = range.endInclusive
@@ -60,8 +79,8 @@ internal object RemoteEditorMedia {
         val capacity = count * count
         val frameCount = ceil(span / frameTime).toInt().coerceAtLeast(1)
         val limit = minOf(capacity, frameCount)
-        val cuts = (project.clips.filter { it.video }.map { TimelineLayout.interval(project, it).start } +
-            project.transitions.map { it.cut }).distinct().filter { it > begin && it < end }.sorted()
+        val cuts = project.clips.filter { it.video }.flatMap { listOf(it.start, it.end) }
+            .distinct().filter { it > begin && it < end }.sorted()
         val (w, h) = size(project, 280)
         val samples = if (mode == "joins") {
             require(cuts.isNotEmpty() && cuts.size <= capacity / 2) { "Choose a range with 1–${capacity / 2} cuts or change the size." }
@@ -84,12 +103,13 @@ internal object RemoteEditorMedia {
         }
         data class Sample(val time: Double, val change: Double)
 
-        val times = if (mode == "even" || mode == "joins") samples else Frames(cancelled).use { frames ->
+        val times = if (mode == "even" || mode == "joins") samples.map { sampleTime(project, it) } else Frames(cancelled).use { frames ->
             val shots = mutableListOf<Sample>()
             val bands = arrayOfNulls<Sample>(limit)
             var last: IntArray? = null
             for (time in samples) {
-                val image = frames.render(project, time, 8, 6, preview = true)
+                val sampled = sampleTime(project, time)
+                val image = frames.render(project, sampled, 8, 6, preview = true)
                 val pixels = IntArray(48)
                 try { image.getPixels(pixels, 0, 8, 0, 0, 8, 6) } finally { image.recycle() }
                 val change = last?.let { previous ->
@@ -98,7 +118,7 @@ internal object RemoteEditorMedia {
                         abs(Color.red(a) - Color.red(b)) + abs(Color.green(a) - Color.green(b)) + abs(Color.blue(a) - Color.blue(b))
                     } / (48.0 * 3 * 255)
                 } ?: 0.0
-                val sample = Sample(time, change)
+                val sample = Sample(sampled, change)
                 if (mode == "hybrid") {
                     val band = (((time - begin) / span) * limit).toInt().coerceIn(bands.indices)
                     if (sample.change > (bands[band]?.change ?: -1.0)) bands[band] = sample
@@ -145,14 +165,14 @@ internal object RemoteEditorMedia {
                     val until = if (index == times.lastIndex) end else if (mode == "shots") times[index + 1] else (time + times[index + 1]) / 2
                     tiles.put(remoteJson("id" to name, "time" to time, "x" to left, "y" to top, "width" to w, "height" to h,
                         "start" to maxOf(begin, from), "end" to minOf(end, until),
-                        "text" to cue?.text, "cueID" to cue?.id))
+                        "speech" to cue?.text, "text" to cue?.text, "cueID" to cue?.id))
                 }
             }
         } catch (e: Exception) {
             output.recycle()
             throw e
         }
-        return Sheet(id, image(output), RemoteReply(remoteJson("image" to "/sheet.jpg?id=$id",
+        return Sheet(id, image(output), RemoteReply(remoteJson("revision" to revision, "image" to "/sheet.jpg?id=$id",
             "tiles" to tiles, "mode" to mode, "start" to begin, "end" to end)))
     }
 

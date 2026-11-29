@@ -3,11 +3,16 @@ package org.myrec.app
 import android.app.Instrumentation
 import android.content.pm.ActivityInfo
 import android.graphics.*
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.*
 import android.widget.TextView
 import java.io.File
+import java.nio.ByteBuffer
 import kotlin.math.abs
 
 object PreviewTests {
@@ -20,6 +25,48 @@ object PreviewTests {
         }
         val source = File(a.store.media, "preview.mp4")
         instrumentation.context.assets.open("fixture.mp4").use { input -> source.outputStream().use { input.copyTo(it) } }
+        test("AI Server previews label variable-rate originals with the decoded presentation timestamp") {
+            val file = File(a.cacheDir, "remote-vfr.mp4")
+            val chart = longArrayOf(0, 33_333, 200_000, 216_667, 400_000, 466_667)
+            val extractor = MediaExtractor()
+            try {
+                extractor.setDataSource(source.path)
+                val video = (0 until extractor.trackCount).first {
+                    extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith("video/")
+                }
+                extractor.selectTrack(video)
+                val muxer = MediaMuxer(file.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                try {
+                    val track = muxer.addTrack(extractor.getTrackFormat(video))
+                    muxer.start()
+                    val buffer = ByteBuffer.allocateDirect(2 * 1024 * 1024)
+                    val info = MediaCodec.BufferInfo()
+                    for (time in chart) {
+                        val length = extractor.readSampleData(buffer, 0)
+                        check(length > 0)
+                        info.set(0, length, time, extractor.sampleFlags)
+                        muxer.writeSampleData(track, buffer, info)
+                        extractor.advance()
+                    }
+                    muxer.stop()
+                } finally { muxer.release() }
+                val original = ProjectStore.inspect(file)
+                val project = Project(width = 320, height = 180, fps = 30,
+                    clips = mutableListOf(original.copy(sourceOut = .4)))
+                fun frame(time: Double, source: Boolean): RemoteReply {
+                    val query = mutableMapOf("time" to time.toString())
+                    if (source) query["source"] = RemoteEditorMedia.sourceId(original)
+                    return RemoteEditorMedia.frame(project, listOf(original),
+                        RemoteRequest("GET", "/frame", query, emptyMap(), byteArrayOf())) { false }
+                }
+                val raw = frame(.17, true)
+                check(abs(raw.headers.getValue("X-YouRec-Time").toDouble() - .2) < .000002)
+                check(BitmapFactory.decodeByteArray(raw.bytes, 0, raw.bytes.size)?.let { it.recycle(); true } == true)
+                check(abs(frame(.17, false).headers.getValue("X-YouRec-Time").toDouble() - .2) < .000002)
+                val tail = frame((original.sourceOut + .466667) / 2, true)
+                check(abs(tail.headers.getValue("X-YouRec-Time").toDouble() - .466667) < .000002)
+            } finally { extractor.release(); file.delete() }
+        }
         onMain {
             a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             a.editor.load(Project(name = "Preview checks", clips = mutableListOf(ProjectStore.inspect(source))))

@@ -5,6 +5,7 @@ import kotlin.math.*
 
 fun uid() = UUID.randomUUID().toString()
 internal val editSpeed = .05..10.0
+internal fun speedLabel(rate: Double) = "%.2f".format(java.util.Locale.US, rate).trimEnd('0').trimEnd('.') + "×"
 
 fun timeLabel(seconds: Double, precise: Boolean = true): String {
     val t = seconds.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
@@ -123,7 +124,12 @@ data class Clip(
     var link: String? = null,
     var photo: Boolean = false,
     val bookmarks: MutableList<SourceBookmark> = mutableListOf(),
+    var speedId: String? = null,
 ) {
+    val speedEditId: String?
+        get() = if (frozen == null && abs(rate - 1) > .000001)
+            speedId ?: UUID.nameUUIDFromBytes("$id:speed".toByteArray()).toString() else null
+
     private var rateState: RateState? = null
     private var spans = emptyList<PlaybackSpan>()
     val playbackSpans: List<PlaybackSpan>
@@ -159,6 +165,7 @@ data class Clip(
             group = if (newId && !keepGroup) next else group,
             occurrence = if (newId && !keepOccurrence) next else occurrence,
             link = if (newId && !keepOccurrence) null else link,
+            speedId = if (!newId) speedId else if (keepOccurrence) speedEditId else null,
             effects = effects.map { it.copyEffect(newId).also { fx -> if (newId && !keepOccurrence) fx.subtitle=fx.subtitle?.independent() } }.toMutableList(),
             censors = censors.toMutableList(),
             marks = marks.toMutableList(),bookmarks=bookmarks.toMutableList(),
@@ -483,7 +490,7 @@ class Editor(var project: Project = Project()) {
         for (clip in project.clips) for (effect in clip.effects) if (effect.kind in TimeEffects.kinds && effect.phase == null)
             effect.phase = EffectPhase.anchor(clip, max(0.0, clip.start + effect.from - origins.getValue(effect.id)))
 
-        project.clips.removeAll { it.duration < 0.001 }
+        project.clips.removeAll { it.duration <= 0.0 }
         ArchiveGeometry.clean(project)
         val links = project.clips.mapNotNull { it.link }.groupingBy { it }.eachCount()
         project.clips.filter { it.link != null && links.getValue(it.link!!) < 2 }.forEach { it.link = null }
@@ -659,7 +666,7 @@ class Editor(var project: Project = Project()) {
     }
 
     // A cut keeps shared effect identities and independent parameter values.
-    private fun splitAt(t: Double, ids: Set<String>? = null): Map<String, String> {
+    private fun splitAt(t: Double, ids: Set<String>? = null, precise: Boolean = false): Map<String, String> {
         for (tr in project.transitions) for (id in listOf(tr.leftId, tr.rightId)) {
             val source = project.clips.firstOrNull { it.id == id } ?: continue
             project.clips
@@ -667,10 +674,11 @@ class Editor(var project: Project = Project()) {
                 .forEach { it.group = source.group }
         }
         val created = mutableMapOf<String, String>()
-        val clips =
-            project.clips.filter {
-                (ids == null || it.id in ids) && t > it.start + 0.001 && t < it.end - 0.001
-            }
+        val clips = project.clips.filter {
+            (ids == null || it.id in ids) && if (precise)
+                t > TimelineMove.time(it.start) && t < TimelineMove.time(it.end)
+            else t > it.start + 0.001 && t < it.end - 0.001
+        }
         val splitGroups = mutableMapOf<String, String>()
         val splitLinks = clips.mapNotNull { it.link }.distinct().associateWith { uid() }
         for (part in project.clips) if (part.start >= t) part.link?.let { splitLinks[it]?.let { next -> part.link = next } }
@@ -685,6 +693,7 @@ class Editor(var project: Project = Project()) {
                     }
                 }
             val right = clip.duplicate(true, keepGroup = connected, keepOccurrence = true)
+            clip.speedId = right.speedId
             right.link = clip.link?.let { splitLinks[it] ?: it }
             if (!connected) right.group = splitGroups.getOrPut(clip.group) { right.group }
             right.start = t
@@ -722,7 +731,7 @@ class Editor(var project: Project = Project()) {
         val point = TimelineMove.time(at)
         if (point <= 0 || point >= project.duration || !point.isFinite()) return false
         var cut = false
-        change { cut = splitAt(point, selected.takeIf { it.isNotEmpty() }?.toSet()).isNotEmpty() }
+        change { cut = splitAt(point, selected.takeIf { it.isNotEmpty() }?.toSet(), precise = true).isNotEmpty() }
         return cut
     }
 
@@ -1158,12 +1167,14 @@ class Editor(var project: Project = Project()) {
         val groups = mutableMapOf<String, String>()
         val occurrences = mutableMapOf<String, String>()
         val links = mutableMapOf<String, String>()
+        val speeds = mutableMapOf<String, String>()
         clipboard =
             t.mapNotNull { clip ->
                 val c = clip.duplicate(true)
                 c.group = groups.getOrPut(clip.group) { uid() }
                 c.occurrence = occurrences.getOrPut(clip.occurrence) { uid() }
                 c.link = clip.link?.let { links.getOrPut(it) { uid() } }
+                c.speedId = clip.speedEditId?.let { speeds.getOrPut(it) { uid() } }
                 val r = range
                 if (r != null) {
                     val a = max(r.start, c.start)
@@ -1314,6 +1325,7 @@ class Editor(var project: Project = Project()) {
             val groups = mutableMapOf<String, String>()
             val occurrences = mutableMapOf<String, String>()
             val links = mutableMapOf<String, String>()
+            val speeds = mutableMapOf<String, String>()
             val front = (project.clips.filter { it.video }.maxOfOrNull { it.track } ?: -1) + 1
             val layers = clipboard.filter { it.video }.map { it.track }.distinct().sorted()
             clipboard.forEach { c ->
@@ -1322,6 +1334,7 @@ class Editor(var project: Project = Project()) {
                     group = groups.getOrPut(c.group) { uid() }
                     occurrence = occurrences.getOrPut(c.occurrence) { uid() }
                     link = c.link?.let { links.getOrPut(it) { uid() } }
+                    speedId = c.speedEditId?.let { speeds.getOrPut(it) { uid() } }
                     if (video) track = front + layers.indexOf(c.track)
                     ids[c.id] = id
                     selected.add(id)
@@ -1539,24 +1552,70 @@ class Editor(var project: Project = Project()) {
         change { items.forEach { it.gainDb = db.coerceIn(-60f, 24f) } }
     }
 
-    fun setRate(rate: Double) {
+    internal fun speedTargets(existing: String? = null, owner: String? = null): List<Clip> {
+        if (existing == null) return targets().filter { it.frozen == null }
+        val owners = project.clips.filter { it.speedEditId == existing }
+        val selection = if (selected.isEmpty()) emptySet() else TimelineMove.linked(project, selected)
+        val picked = owners.filter { it.id in selection }
+        val scope = range
+        val targets = picked.ifEmpty {
+            if (owner == null) owners else {
+                val related = TimelineMove.linked(project, setOf(owner))
+                owners.filter { it.id in related }
+            }
+        }
+        return targets.filter { scope == null || it.start < scope.endInclusive && it.end > scope.start }
+    }
+
+    fun setRate(rate: Double, existing: String? = null, owner: String? = null) {
         require(rate.isFinite()) { "Invalid playback speed" }
+        val value = rate.coerceIn(editSpeed)
+        val targets = speedTargets(existing, owner)
+        if (targets.none { it.rate != value }) return
         change {
             val scope = range
-            val ids = targets().filter { it.frozen == null }.map { it.id }.toMutableSet()
-            if (scope != null && rate in editSpeed && project.clips.any { it.id in ids && it.rate != rate }) {
-                ids.addAll(splitAt(scope.endInclusive, ids).values)
-                ids.addAll(splitAt(scope.start, ids).values)
+            val ids = targets.mapTo(mutableSetOf()) { it.id }
+            if (scope != null) {
+                ids.addAll(splitAt(TimelineMove.time(scope.endInclusive), ids, precise = true).values)
+                ids.addAll(splitAt(TimelineMove.time(scope.start), ids, precise = true).values)
             }
             val items = project.clips.filter {
-                it.id in ids && (scope == null || it.start < scope.endInclusive && it.end > scope.start)
+                it.id in ids && (scope == null || TimelineMove.time(it.start) < TimelineMove.time(scope.endInclusive) &&
+                    TimelineMove.time(it.end) > TimelineMove.time(scope.start))
             }.sortedByDescending { it.start }
+            val edited = items.mapTo(mutableSetOf()) { it.id }
+            data class SourcePart(val path: String, val occurrence: String, val start: Double, val spans: List<PlaybackSpan>)
+            val separate = project.clips.filter { it.video != it.audio }
+            val companions = separate.filter { it.linked && it.frozen == null }.groupBy {
+                SourcePart(it.path, it.occurrence, TimelineMove.time(it.start), it.playbackSpans)
+            }.values.filter { parts -> parts.any { it.video } && parts.any { it.audio } }.flatten().mapTo(mutableSetOf()) { it.id }
+            val independent = separate.filter { it.id !in companions && (!it.video || it.link == null) }
+            val clocks = independent.map { it to TimelineSpan(TimelineMove.time(it.start), TimelineMove.time(it.end)) }
+                .sortedBy { it.second.start }
+            val speed = if (value == 1.0) null else existing ?: uid()
             val retimed = mutableSetOf<Pair<Double, Double>>()
             for (c in items) {
+                if (c.rate == value) continue
                 val oldEnd = c.end
                 val oldDuration = c.duration
-                c.rate = rate.coerceIn(editSpeed)
-                retime(c, oldDuration, oldEnd, retimed.add(c.start to oldEnd))
+                c.rate = value
+                c.speedId = speed
+                if (abs(c.duration - oldDuration) > .000001)
+                    retime(c, oldDuration, oldEnd, retimed.add(c.start to oldEnd))
+            }
+            // Follow touching pieces of each take. A unique selected neighbor
+            // can join a selected piece from another take on the same lane.
+            val tails = mutableMapOf<Triple<Boolean, String, Double>, Double>()
+            val selectedTails = mutableMapOf<Pair<Boolean, Double>, MutableSet<Double>>()
+            for ((clip, old) in clocks) {
+                if (TimelineMove.time(clip.start) == old.start) {
+                    val start = tails[Triple(clip.video, clip.occurrence, old.start)]
+                        ?: selectedTails[clip.video to old.start]?.singleOrNull()?.takeIf { clip.id in edited }
+                    if (start != null) clip.start = start
+                }
+                val end = TimelineMove.time(clip.end)
+                tails[Triple(clip.video, clip.occurrence, old.end)] = end
+                if (clip.id in edited) selectedTails.getOrPut(clip.video to old.end) { mutableSetOf() }.add(end)
             }
         }
     }

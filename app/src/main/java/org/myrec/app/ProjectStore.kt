@@ -41,8 +41,8 @@ class ProjectStore(val root: File) {
 
     private fun checkVersion(o: JSONObject) {
         val version = integer(o, "version", 1)
-        if (version > 16) throw NewerProject()
-        require(version in 1L..16L) { "Invalid project version" }
+        if (version > 17) throw NewerProject()
+        require(version in 1L..17L) { "Invalid project version" }
     }
 
     private fun sha(data: ByteArray) = MessageDigest.getInstance("SHA-256")
@@ -783,6 +783,7 @@ class ProjectStore(val root: File) {
         for (c in p.clips) {
             id(c.occurrence)
             c.link?.let(::id)
+            c.speedId?.let(::id)
             require(!c.photo || c.video && !c.audio) { "Invalid photo clip" }
             require(c.path.isNotBlank() && c.sourceIn.isFinite() && c.sourceOut.isFinite() &&
                 c.start.isFinite() && c.rate.isFinite() && c.gainDb.isFinite() &&
@@ -832,6 +833,7 @@ class ProjectStore(val root: File) {
     fun encode(p: Project): JSONObject =
         JSONObject().apply {
             put("version", when {
+                p.clips.any { it.speedId != null } -> 17
                 p.clips.any { clip -> clip.effects.any { it.kind=="Text" && TitleCard.enabled(it) } } -> 16
                 p.transitions.any { it.timingScale != 1.0 } -> 15
                 else -> 14
@@ -865,6 +867,7 @@ class ProjectStore(val root: File) {
                                 put("start", c.start)
                                 put("track", c.track)
                                 put("rate", c.rate)
+                                c.speedId?.let { put("speedId", it) }
                                 put("video", c.video)
                                 put("audio", c.audio)
                                 put("linked", c.linked)
@@ -994,6 +997,7 @@ class ProjectStore(val root: File) {
             clip.group = c.optString("group", clip.id)
             clip.occurrence = c.optString("occurrence", clip.group)
             clip.link = if (c.has("link")) c.getString("link") else null
+            clip.speedId = if (c.has("speedId")) id(c.getString("speedId")) else null
             clip.photo = c.optBoolean("photo", false)
             c.optJSONArray("marks")?.let { marks ->
                 for (j in 0 until marks.length()) clip.marks.add(marks.getDouble(j))

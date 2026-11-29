@@ -394,7 +394,7 @@ object YouRecDocument {
         }
         if (effects.length()>0) out.put("videoEffects",effects)
         require(clip.rate in editSpeed) { "YouRec cannot preserve this speed setting" }
-        if (abs(clip.rate-1)>.000001) out.put("speed",JSONObject().put("id",uuid(clip.id+":speed")).put("rate",clip.rate))
+        clip.speedEditId?.let { out.put("speed",JSONObject().put("id",uuid(it)).put("rate",clip.rate)) }
         clip.frozen?.let { out.put("frozenFrame",JSONObject().put("sourceTime",it.sourceTime).put("duration",it.duration).put("offset",it.offset)) }
         return out
     }
@@ -558,9 +558,9 @@ object YouRecDocument {
                         ?: unsupported("unlinked held-frame audio")
                     item.put("followsVideo",uuid(owner.id))
                 }
-                else if (abs(clip.rate-1)>.000001) {
+                else if (clip.speedEditId != null) {
                     require(clip.rate in editSpeed) { "YouRec cannot preserve this audio speed setting" }
-                    item.put("speed",JSONObject().put("id",uuid(clip.id+":speed")).put("rate",clip.rate))
+                    item.put("speed",JSONObject().put("id",uuid(clip.speedEditId!!)).put("rate",clip.rate))
                 }
                 clip.fadeIn?.let { item.put("fadeIn",JSONObject().put("seconds",it.seconds).put("elapsed",it.elapsed)) }
                 clip.fadeOut?.let { item.put("fadeOut",JSONObject().put("seconds",it.seconds).put("elapsed",it.elapsed)) }
@@ -728,7 +728,8 @@ object YouRecDocument {
             val source=sources.getValue(body.getString("sourceID"));val filename=source.getString("filename")
             var cursor=seconds(item.getJSONObject("start"));val owner=body.getString("id")
             val picture=if (video) body else objects(array(timeline,"video")).firstOrNull { it.getJSONObject("content").getString("id")==item.optString("followsVideo") }?.getJSONObject("content")
-            body.optJSONObject("speed")?.let { require(it.getDouble("rate") in editSpeed) { "Invalid YouRec speed setting" } }
+            val speed = body.optJSONObject("speed") ?: picture?.optJSONObject("speed")
+            speed?.let { require(it.getDouble("rate") in editSpeed) { "Invalid YouRec speed setting" } }
             if (source.optJSONArray("videoEffects")?.length()?.let { it>0 }==true) unsupported("captured source processing")
             for ((index,run) in objects(item.getJSONObject("mapping").getJSONArray("runs")).withIndex()) {
                 val from=run.getDouble("sourceStart");val to=run.getDouble("sourceEnd");val duration=seconds(run.getJSONObject("duration"))
@@ -739,12 +740,16 @@ object YouRecDocument {
                 if (hold && frozen!=null) require(abs(frozen.getDouble("sourceTime")-from)<.000001 && abs(frozen.getDouble("duration")-duration)<.00001) { "A frozen-frame recipe has a different source clock" }
                 val freeze=picture?.let { objects(array(it,"videoEffects")).firstOrNull { fx -> fx.getString("kind")=="freezeFrame" } }
                 val offset=frozen?.optDouble("offset",0.0) ?: 0.0
+                val rate = if (hold) 1.0 else speed?.getDouble("rate")?.takeIf {
+                    abs((to - from) / it - duration) <= .5 / 240000
+                } ?: (to - from) / duration
                 val continueAudio=hold && freeze?.let { fx -> objects(array(fx,"parameters")).firstOrNull { it.getString("id")=="audio" }?.let { value(it.getJSONObject("value"))!=EffectValue.Choice("Cut") } }==true
                 val c=Clip(id=if (index==0) owner else uuid("$owner:$index"),path=paths.getValue(filename),sourceIn=from,sourceOut=if (hold) max(from+.000001,min(source.getDouble("duration"),picture?.optDouble("end",from+1.0/result.fps) ?: from+1.0/result.fps)) else to,
-                    start=cursor,track=if (video) item.optInt("layer",0) else 0,rate=if (hold) 1.0 else (to-from)/duration,
+                    start=cursor,track=if (video) item.optInt("layer",0) else 0,rate=rate,
                     video=video,audio=!video,linked=membership.containsKey(owner),group=owner,
                     occurrence=item.getString("occurrenceID"),link=membership[owner],photo=source.optBoolean("isStillPhoto",false),
-                    gainDb=if (item.optBoolean("muted",false) || !video && run.optBoolean("silent",false) && !continueAudio) -60f else item.optDouble("volumeDB",0.0).toFloat(),frozen=if (hold) FrozenFrame(from,duration,offset) else null)
+                    gainDb=if (item.optBoolean("muted",false) || !video && run.optBoolean("silent",false) && !continueAudio) -60f else item.optDouble("volumeDB",0.0).toFloat(),frozen=if (hold) FrozenFrame(from,duration,offset) else null,
+                    speedId=speed?.getString("id")?.let(::uuid)?.takeUnless { hold })
                 require(c.frozen?.valid()!=false && (!hold || from<source.getDouble("duration"))) { "Invalid held-frame clock" }
                 fun active(o: JSONObject)=o.getDouble("start")<(if (hold) from+.0000001 else to) && o.getDouble("end")>from
                 if (video) {

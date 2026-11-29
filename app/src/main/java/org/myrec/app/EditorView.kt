@@ -1153,6 +1153,10 @@ class EditorView(
                     }
                 chip(title.take(24), Effects.color(fx.kind), "effect:${fx.id}", if (fx.kind == "Text") "text" else null)
             }
+            val speeds = editor.project.clips.filter { it.contains(editor.cursor) }
+                .mapNotNull { clip -> clip.speedEditId?.let { it to clip } }.distinctBy { it.first }
+            for ((id, clip) in speeds)
+                chip("Speed · ${speedLabel(clip.rate)}", Color.rgb(118, 176, 255), "speed:$id:${clip.id}")
             val sound = editor.project.clips.filter { it.audio && it.contains(editor.cursor) }
             for (region in sound.flatMap { clip -> clip.censors.filter { editor.cursor - clip.start >= it.from && editor.cursor - clip.start < it.to } }.distinctBy { it.id })
                 chip("Censor audio", cyan, "censor:${region.id}")
@@ -1174,7 +1178,7 @@ class EditorView(
                 invalidate()
             }
             if (x + chipScroll > left) chipBounds.set(left, y - 17, right, y + 17)
-            return active.isNotEmpty() || sound.any { it.censors.isNotEmpty() || it.fadeIn != null || it.fadeOut != null } ||
+            return active.isNotEmpty() || speeds.isNotEmpty() || sound.any { it.censors.isNotEmpty() || it.fadeIn != null || it.fadeOut != null } ||
                 overlapping ||
                 gain != null ||
                 tr != null ||

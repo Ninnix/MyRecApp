@@ -96,6 +96,32 @@ object ArchiveInterchangeTests {
                 check(!independent.video && independent.audio && independent.link == null &&
                     kotlin.math.abs(independent.rate - 10.0) < .000001 && kotlin.math.abs(independent.end - 2.3) < .000001)
             }
+            test("native schema 17 preserves a shared speed inspector through cuts and local storage") {
+                val picture = Clip(path = "picture.mp4", sourceOut = 2.0)
+                val sound = Clip(path = "external.wav", sourceOut = 2.0, video = false, linked = false)
+                val edit = Editor(Project(clips = mutableListOf(picture, sound)))
+                edit.setRate(.05)
+                val speed = edit.project.clips.first().speedEditId!!
+                check(edit.split(13.145875))
+                val ids = edit.project.clips.associate { it.path to uid() }
+                val paths = ids.keys.associateWith { it }
+                val files = JSONArray(listOf(picture, sound).map { clip ->
+                    JSONObject().put("id", ids.getValue(clip.path)).put("filename", clip.path).put("duration", 2)
+                })
+                val header = JSONObject().put("id", edit.project.id).put("title", edit.project.name).put("sources", files)
+                val native = YouRecDocument.snapshot(edit.project, ids, 0).apply { remove("myrec") }
+                val restored = YouRecDocument.project(native, header, paths)
+                val data = store.encode(restored)
+                check(data.getInt("version") == 17)
+                val local = store.decode(data)
+                val reexported = YouRecDocument.snapshot(local, ids, 0).apply { remove("myrec") }
+                val reopened = Editor(YouRecDocument.project(reexported, header, paths))
+                check(reopened.speedTargets(speed).size == 6)
+                check(reopened.speedTargets(speed).all { it.rate == .05 })
+                reopened.setRate(1.0, speed)
+                check(reopened.project.clips.all { it.speedEditId == null })
+                check(kotlin.math.abs(reopened.project.duration - 2.0) < .000005)
+            }
             test("schema 16 reopens a grouped title and disjoint framing without cutting its source") {
                 val clip=fixture("framing-variants.mp4")
                 val title=Effect(kind="Text",from=.5,to=2.5,values=(TitleStyle.defaults+mapOf(

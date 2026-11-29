@@ -32,6 +32,13 @@ class Capture(
 ) : FrameLayout(activity) {
     private val texture = TextureView(activity)
     private var previewBuffer: Size?=null
+    private data class HeldPreview(val frame: Bitmap, val rotation: Int)
+    private var heldPreview: HeldPreview? = null
+    private var previewRotation = -1
+    private var previewAfter = Long.MAX_VALUE
+    private var waitingForLens = false
+    private val releasePreview = Runnable { releaseHeldPreview() }
+    internal val holdingPreview get() = heldPreview != null
     private val overlay = CaptureOverlay()
     private val manager = activity.getSystemService(CameraManager::class.java)
     private val cameraPairs by lazy { CameraPairs(manager) }
@@ -54,13 +61,15 @@ class Capture(
             override fun onDisplayChanged(id: Int) {
                 val display = activity.windowManager.defaultDisplay
                 if (id == display.displayId && display.rotation != displayRotation) {
+                    if (!recording && !closed) holdPreview()
                     displayRotation = display.rotation
-                    if (!recording) effectGeneration++
+                    if (!recording) invalidateLivePreview()
                     if (!closed) transform()
                 }
             }
         }
     private val audioManager = activity.getSystemService(AudioManager::class.java)
+    internal var audioMode: () -> Int = { audioManager.mode }
     private val handlerThread = HandlerThread("camera").apply { start() }
     private val cameraHandler = Handler(handlerThread.looper)
     private val ui = Handler(Looper.getMainLooper())
@@ -326,7 +335,7 @@ class Capture(
                     }
                     if (reason != null) { stop(); activity.message(reason) }
                 }
-                composition?.previewCovered=liveFrame!=null && liveEffects.any { it.enabled && it.kind in BackgroundEffect.kinds }
+                composition?.previewCovered=!holdingPreview && liveFrame!=null && liveEffects.any { it.enabled && it.kind in BackgroundEffect.kinds }
                 val arriving = microphone.readings.arriving(now)
                 amplitude = if (arriving) ((microphone.readings.peakDB + 60) / 60).coerceIn(0f,1f) else 0f
                 updateRecordingAudioControls(now)
@@ -359,7 +368,10 @@ class Capture(
                 }
 
                 override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {
-                    if (!recording) effectGeneration++
+                    if (!recording) {
+                        holdPreview()
+                        invalidateLivePreview()
+                    }
                     transform()
                 }
 
@@ -368,7 +380,10 @@ class Capture(
                     return true
                 }
 
-                override fun onSurfaceTextureUpdated(s: SurfaceTexture) { previewTimeObserver?.invoke(System.nanoTime()) }
+                override fun onSurfaceTextureUpdated(s: SurfaceTexture) {
+                    if (holdingPreview && s.timestamp >= previewAfter) releaseHeldPreview()
+                    previewTimeObserver?.invoke(System.nanoTime())
+                }
             }
         audioManager.registerAudioDeviceCallback(audioDevices, ui)
         audioManager.registerAudioRecordingCallback(recordingCallback, ui)
@@ -746,6 +761,8 @@ class Capture(
             previewSurface?.release()
             if (composition==null) composition=newComposition()
             composition!!.clearInputs()
+            waitingForLens = false
+            transform()
             val chars=manager.getCameraCharacteristics(cameraId)
             composition!!.softwareHdr=softwareHdrStrength(listOf(cameraId))
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
@@ -993,18 +1010,52 @@ class Capture(
         if (size!=previewBuffer) texture.surfaceTexture?.let { it.setDefaultBufferSize(size.width,size.height); previewBuffer=size }
         return size
     }
+    private fun holdPreview() {
+        if (previewRotation < 0 || (texture.surfaceTexture?.timestamp ?: 0) <= 0) return
+        if (!holdingPreview) {
+            val size = previewBuffer ?: return
+            val scale = min(1.0, 480.0 / max(size.width, size.height))
+            val w = (size.width * scale).roundToInt().coerceAtLeast(1)
+            val h = (size.height * scale).roundToInt().coerceAtLeast(1)
+            val frame = texture.getBitmap(w, h) ?: return
+            heldPreview = HeldPreview(frame, previewRotation)
+        }
+        previewAfter = Long.MAX_VALUE
+        composition?.previewCovered = false
+        ui.removeCallbacks(releasePreview)
+        ui.postDelayed(releasePreview, 2000)
+        overlay.invalidate()
+    }
+
+    private fun releaseHeldPreview() {
+        ui.removeCallbacks(releasePreview)
+        heldPreview = null
+        previewAfter = Long.MAX_VALUE
+        overlay.invalidate()
+    }
+
+    private fun invalidateLivePreview() {
+        effectGeneration++
+        liveFrame?.recycle()
+        liveFrame = null
+        lastCadence = null
+    }
+
     private fun transform() {
         composition?.let {
             val buffer=previewBufferSize()
             texture.setTransform(Matrix())
-            it.mirrors(mirrorPreview, mirrorRecording)
-            it.configure(
+            val rotation = activity.windowManager.defaultDisplay.rotation
+            val timestamp = it.configure(
                 dualLayout,
                 dualSwapped,
-                activity.windowManager.defaultDisplay.rotation * 90,
+                rotation * 90,
                 texture.width,
                 texture.height,buffer.width,buffer.height,
+                mirrorPreview, mirrorRecording,
             )
+            if (holdingPreview && !waitingForLens) previewAfter = timestamp
+            previewRotation = rotation
             return
         }
         val w = texture.width.toFloat()
@@ -1147,7 +1198,7 @@ class Capture(
 
     private fun checkAudioMode(now: Long) {
         nextAudioModeCheck = now + 250_000_000L
-        val mode = audioManager.mode
+        val mode = audioMode()
         val inCall = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE ||
             mode == AudioManager.MODE_CALL_SCREENING
         if (inCall == callOwnsAudio) return
@@ -1469,6 +1520,11 @@ class Capture(
     fun start() {
         if (finalizing) { activity.message("Saving the last take…"); return }
         if (recording) return
+        checkAudioMode(System.nanoTime())
+        if (callOwnsAudio) {
+            activity.message("Waiting for the phone call to end.")
+            return
+        }
         if (!mediaStorage.fits(store.media)) {
             activity.message("Free up storage before recording.")
             return
@@ -1759,6 +1815,10 @@ class Capture(
         if (!recording) return
         try {
             if (paused) {
+                if (callOwnsAudio) {
+                    activity.message("Waiting for the phone call to end. Recording remains paused.")
+                    return
+                }
                 if (!readyToRecord) {
                     activity.message("Waiting for camera. Recording remains paused.")
                     return
@@ -1911,6 +1971,11 @@ class Capture(
             return
         }
         zoomAnimator?.cancel()
+        if (!recording) {
+            holdPreview()
+            waitingForLens = true
+            invalidateLivePreview()
+        }
         rememberLens()
         requestedZoom = preset
         session?.close()
@@ -2841,6 +2906,9 @@ class Capture(
 
     private fun closeCamera() {
         previewFocus = null
+        releaseHeldPreview()
+        previewRotation = -1
+        waitingForLens = false
         ui.removeCallbacks(nextBackgroundFrame)
         pendingBackground?.first?.invoke();pendingBackground=null;nextBackgroundRead=0
         if (!segmentationWorker.isShutdown) segmentationWorker.execute { segmentationWork.close();personGpu.close();backgroundSource.close() }
@@ -2954,6 +3022,7 @@ class Capture(
                     }
                 }
                 val value=when (id) {
+                    "flip" -> if (dualCamera == null) null else if (dualSwapped) "Reversed order" else "Original order"
                     "focus" -> if (!focusAdjustable && !CameraFocus.canLock(focusMode)) "Fixed" else if (focusLocked) "Locked" else "Auto"
                     "zoomTime" -> zoomDurationLabel(zoomSeconds)
                     "zoom" -> "%.1f times".format(zoom)
@@ -3124,7 +3193,22 @@ class Capture(
             s = if (width > height) height / 294f else width / 294f
             w = width / s
             h = height / s
-            liveFrame?.let {
+            heldPreview?.let {
+                val angle = (displayRotation - it.rotation) * 90
+                val turn = angle % 180 != 0
+                val pw = (if (turn) texture.height else texture.width).toFloat()
+                val ph = (if (turn) texture.width else texture.height).toFloat()
+                val scale = max(pw / it.frame.width, ph / it.frame.height)
+                val fw = it.frame.width * scale / 2
+                val fh = it.frame.height * scale / 2
+                c.save()
+                c.clipRect(texture.left, texture.top, texture.right, texture.bottom)
+                c.translate(texture.left + texture.width / 2f, texture.top + texture.height / 2f)
+                c.rotate(angle.toFloat())
+                paint.alpha = 255
+                c.drawBitmap(it.frame, null, RectF(-fw, -fh, fw, fh), paint)
+                c.restore()
+            } ?: liveFrame?.let {
                 paint.alpha=255
                 c.drawBitmap(
                     it,
