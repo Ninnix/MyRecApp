@@ -39,7 +39,7 @@ object AudioEditingTests {
         }
         write(raw, samples)
         test("pitch-preserved speeds have exact lengths and retain independent channel frequencies") {
-            for (speed in listOf(.1, .5, .75, 1.5, 2.0, 4.0, 8.0)) {
+            for (speed in listOf(.05, .1, .5, .75, 1.5, 2.0, 4.0, 8.0, 10.0)) {
                 val output = File(root, "speed-$speed.f32")
                 val frames = Native.audioStretch(raw.path, output.path, speed) { _, _ -> true }
                 check(frames == (n / speed).roundToLong() && output.length() == frames * 8)

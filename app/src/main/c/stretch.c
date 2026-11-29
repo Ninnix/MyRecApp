@@ -36,7 +36,7 @@ static double similarity(const float *source, const float *reference, const floa
 // Both channels share one alignment. Caching the original source preserves the
 // same waveform and phase when clips are split, moved, sought, or exported.
 static jlong stretch(JNIEnv *env,jstring input_path,jstring output_path,double speed,jdoubleArray plan,jobject progress) {
-    if (!isfinite(speed) || speed < .1 || speed > 128) return -1;
+    if (!isfinite(speed) || speed < 1.0 / 32 || speed > 128) return -1;
     const char *input = (*env)->GetStringUTFChars(env, input_path, NULL);
     if (!input) return -1;
     const char *output = (*env)->GetStringUTFChars(env, output_path, NULL);

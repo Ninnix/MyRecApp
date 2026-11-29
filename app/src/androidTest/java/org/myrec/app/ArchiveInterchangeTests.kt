@@ -74,10 +74,27 @@ object ArchiveInterchangeTests {
                 check(older.project.clips.single { it.video }.effects.size==2 && older.canUndo)
                 older.undo()
                 check(older.project.clips.all { it.effects.isEmpty() } && older.canRedo)
-                header.put("schemaVersion",17)
+                header.put("schemaVersion",18)
                 entries["project.json"]=header.toString().encodeToByteArray()
                 write(file,entries)
                 check(runCatching { ProjectArchive.restore(store,file) }.exceptionOrNull()?.message?.contains("newer reader")==true)
+            }
+            test("schema 17 retains 5% picture and linked sound plus 1000% independent audio") {
+                val picture = Clip(path = "slow.mp4", sourceOut = 2.0, rate = .05)
+                val sound = Clip(path = "fast.wav", sourceOut = 3.0, rate = 10.0, start = 2.0, video = false, linked = false)
+                val project = Project(clips = mutableListOf(picture, sound))
+                val ids = project.clips.associate { it.path to uid() }
+                val files = JSONArray(project.clips.map { clip ->
+                    JSONObject().put("id", ids.getValue(clip.path)).put("filename", clip.path).put("duration", clip.sourceOut)
+                })
+                val header = JSONObject().put("id", project.id).put("title", project.name).put("sources", files)
+                val snapshot = YouRecDocument.snapshot(project, ids, 0)
+                check(YouRecDocument.schema(snapshot) == 17)
+                val reopened = YouRecDocument.project(snapshot, header, ids.keys.associateWith { it })
+                check(reopened.clips.count { it.path == picture.path && kotlin.math.abs(it.rate - .05) < .000001 } == 2)
+                val independent = reopened.clips.single { it.path == sound.path }
+                check(!independent.video && independent.audio && independent.link == null &&
+                    kotlin.math.abs(independent.rate - 10.0) < .000001 && kotlin.math.abs(independent.end - 2.3) < .000001)
             }
             test("schema 16 reopens a grouped title and disjoint framing without cutting its source") {
                 val clip=fixture("framing-variants.mp4")

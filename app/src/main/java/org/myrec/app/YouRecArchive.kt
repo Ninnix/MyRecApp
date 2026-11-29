@@ -131,7 +131,7 @@ object YouRecArchive {
                 val entries=zip.entries().asSequence().toList();require(entries.size<=100000)
                 require(entries.map { it.name.lowercase() }.distinct().size==entries.size && entries.none { it.isDirectory })
                 val header=JSONObject(String(read(zip,"project.json",LIMIT),Charsets.UTF_8))
-                require(integer(header,"schemaVersion") in 1..16) { "This YouRec project needs a newer reader" }
+                require(integer(header,"schemaVersion") in 1..17) { "This YouRec project needs a newer reader" }
                 require(YouRecDocument.uuid(header.getString("id"))==header.getString("id").lowercase())
                 val declared=(0 until header.getJSONArray("sources").length()).map { header.getJSONArray("sources").getJSONObject(it) }
                 require(declared.map { it.getString("id") }.distinct().size==declared.size && declared.map { it.getString("filename").lowercase() }.distinct().size==declared.size)

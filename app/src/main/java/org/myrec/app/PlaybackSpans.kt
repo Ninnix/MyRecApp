@@ -2,6 +2,8 @@ package org.myrec.app
 
 import kotlin.math.*
 
+internal const val minimumPlaybackRate = 1.0 / 32
+
 data class PlaybackSpan(val start: Double, val end: Double, val rate: Double) {
     val duration get() = (end - start) / rate
 }
@@ -9,7 +11,7 @@ data class PlaybackSpan(val start: Double, val end: Double, val rate: Double) {
 internal data class RateState(val rate: Double, val sourceIn: Double, val sourceOut: Double,
     val pauses: PauseReview?, val effects: List<Effect>)
 
-fun Clip.rateAt(source: Double): Double = rate * effects.filter { it.enabled }.fold(1.0) { value,fx ->
+fun Clip.rateAt(source: Double): Double = (rate * effects.filter { it.enabled }.fold(1.0) { value,fx ->
     val active=source>=(fx.values["rangeStart"]?.toDoubleOrNull() ?: fx.values["origin"]?.toDoubleOrNull() ?: sourceIn) && source<(fx.values["rangeEnd"]?.toDoubleOrNull() ?: fx.values["clockEnd"]?.toDoubleOrNull() ?: sourceOut)
     value * when {
         fx.kind=="Step Printing" -> fx.numberAt("speed",source,1f).toDouble()
@@ -17,7 +19,7 @@ fun Clip.rateAt(source: Double): Double = rate * effects.filter { it.enabled }.f
         fx.kind=="Undercranking" -> (1+(fx.number("rate",1.25f)-1)*fx.number("strength",1f)).toDouble()
         else -> 1.0
     }
-}
+}).let { if (it > 0) max(it, minimumPlaybackRate) else it }
 
 internal fun Clip.computePlaybackSpans(): List<PlaybackSpan> {
     val effects=effects.filter { it.enabled && it.kind in setOf("Step Printing","Undercranking") }

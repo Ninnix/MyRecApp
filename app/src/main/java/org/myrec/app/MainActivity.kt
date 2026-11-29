@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private lateinit var mediaIndex: MediaIndex
     private val worker = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
+    internal val remoteEditor by lazy { RemoteEditor(this) }
     private var capture: Capture? = null
     private var captureMode = false
     private data class MediaImport(
@@ -207,6 +208,7 @@ class MainActivity : Activity() {
         root.addView(editorView, FrameLayout.LayoutParams(-1, -1))
         editor.onChange = {
             saveProject()
+            remoteEditor.projectChanged(editor.project)
             mediaIndex.editChanged(editor.project)
             playback.cancelPreparation()
             editorView.resetScroll()
@@ -289,7 +291,9 @@ class MainActivity : Activity() {
             }
             "split" -> {
                 playback.pause()
-                editor.split()
+                if (editor.project.transitions.any { editor.cursor > it.begin + .000001 && editor.cursor < it.end - .000001 })
+                    message("Remove the overlapping transition before splitting here.")
+                else editor.split()
             }
             "mark" -> {
                 playback.pause()
@@ -300,6 +304,7 @@ class MainActivity : Activity() {
                 playback.pause()
                 panels.tools()
             }
+            "remoteEditing" -> remoteEditor.show()
             "export" -> panels.export()
             "undo" -> {
                 playback.pause()
@@ -459,6 +464,7 @@ class MainActivity : Activity() {
     }
 
     fun showCapture() {
+        remoteEditor.stop()
         playback.pause()
         panels.close()
         val missing =
@@ -610,6 +616,7 @@ class MainActivity : Activity() {
     }
 
     fun newProject() {
+        remoteEditor.stop()
         playback.pause()
         if (capture?.recording == true) capture?.stop()
         if (!saveProject()) return
@@ -618,7 +625,8 @@ class MainActivity : Activity() {
         editorView.invalidate()
     }
 
-    fun openProject(project: Project) {
+    fun openProject(project: Project, remote: Boolean = false) {
+        if (!remote) remoteEditor.stop()
         playback.pause()
         if (project.id == editor.project.id) { showEditor(); return }
         if (!saveProject()) return
@@ -638,6 +646,11 @@ class MainActivity : Activity() {
         playback.pause()
         panels.projects()
     }
+
+    internal fun canRemoteEdit(fromSettings: Boolean = false) = !isFinishing && !isDestroyed && !captureMode &&
+        (!panels.isOpen || fromSettings && panels.remoteSettingsOpen) && !editorView.fullscreen && editor.move == null && exporting == null &&
+        voiceDraft == null && originalReview == null && choices?.isShowing != true &&
+        linkDialog?.isShowing != true && importDialog?.isShowing != true
 
     fun choose(
         title: String,
@@ -1672,6 +1685,7 @@ class MainActivity : Activity() {
                     oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int,
                 ) {
                     root.removeOnLayoutChangeListener(this)
+                    capture?.relayoutTeleprompter()
                     panels.relayout()
                     originalReview?.relayout()
                 }
@@ -1686,6 +1700,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        remoteEditor.stop()
         voiceDraft?.pause()
         originalReview?.pause()
         super.onPause()
@@ -1720,6 +1735,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        remoteEditor.stop()
         voiceDraft?.close()
         originalReview?.dismiss()
         importDialog?.dismiss()

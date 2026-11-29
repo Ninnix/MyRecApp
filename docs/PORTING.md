@@ -1,6 +1,12 @@
 # YouRec porting status
 
-Reviewed 25 November 2026 against MyRec 0.1.9 (Android version code 10, `89d7c54`). The upstream default branch still points to `dadc258`. Its Xcode project declares **1.0.1, build 202**. This audit covers the released Android source and the ten upstream commits since the previous audit at `faf1815`. [Pinned YouRec source](https://github.com/antirez/YouRecApp/tree/dadc2585fdf7a0ef4e51e9465888296eae4ebf19) · [Upstream changes](https://github.com/antirez/YouRecApp/compare/faf1815...dadc258) · [MyRec 0.1.9](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.9)
+The current port uses YouRec **1.0.3, build 212**, at `749f006`. The Android
+changes include the recorder teleprompter, recovery of an interrupted
+microphone input, optional remote editing, precise splits, speed edits from
+5% to 1000%, native speed interchange in schema 17, and compact timeline
+rows. [Pinned YouRec source](https://github.com/antirez/YouRecApp/tree/749f0065b44e2701753b938f4c6c69317dd863e7) · [Changes since the previous reference](https://github.com/antirez/YouRecApp/compare/dadc258...749f006)
+
+The 25 November 2026 audit below compared MyRec 0.1.9 (Android version code 10, `89d7c54`) with YouRec **1.0.1, build 202**, at `dadc258`. It covers the released Android source and the ten upstream commits since the previous audit at `faf1815`. [Audited YouRec source](https://github.com/antirez/YouRecApp/tree/dadc2585fdf7a0ef4e51e9465888296eae4ebf19) · [Changes covered by the audit](https://github.com/antirez/YouRecApp/compare/faf1815...dadc258) · [MyRec 0.1.9](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.9)
 
 **Bidirectional project verification is the first blocker.** A grade applied to part of a clip could push an iOS project beyond the MyRec 0.1.9 reader. The working build handles newer layouts, and a round trip through both apps still needs verification. The other major blockers are matching the rendered picture and sound and demonstrating recovery on the devices for which MyRec claims support. MyRec is an independently branded port. Upstream reserves the YouRec name and icon. [Project formats](https://github.com/antirez/YouRecApp/blob/dadc258/YouRec/Project.swift) · [Android archive reader and writer](../app/src/main/java/org/myrec/app/YouRecArchive.kt) · [Upstream README](https://github.com/antirez/YouRecApp/tree/dadc258#readme)
 

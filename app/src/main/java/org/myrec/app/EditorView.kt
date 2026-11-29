@@ -33,6 +33,8 @@ class EditorView(
     var preparing: Float? = null
     var playing = false
     var fullscreen = false
+    internal var remoteEditingConnected = false
+        set(value) { field = value; invalidate() }
     val inspection = PreviewViewport()
     var onInspection: (Float) -> Unit = {}
     var onCopyFrame: (Bitmap) -> Unit = {}
@@ -82,7 +84,11 @@ class EditorView(
     private var timeline = RectF()
     private var start = 0.0
     private var span = 10.0
-    private var lanes = listOf<TimelineLane>()
+    private var slots = emptyMap<String, List<TimelineSlot>>()
+    private var slotProject: Project? = null
+    private var slotHeight = 0f
+    private var slotMoving = emptySet<String>()
+    private var layoutSlots = emptyList<TimelineSlot>()
     private var downX = 0f
     private var downY = 0f
     private var moved = false
@@ -175,12 +181,14 @@ class EditorView(
     }
 
     internal fun clipBounds(id: String, audio: Boolean = false): RectF? {
-        val lane = lanes.firstOrNull { it.audio == audio && id in it.ids } ?: return null
         val clip = editor.project.clips.firstOrNull { it.id == id } ?: return null
         val interval = TimelineLayout.interval(editor.project, clip, !moving)
-        val rect = RectF(max(timeline.left, xFor(interval.start)), max(timeline.top + 16, timeline.top + lane.top),
-            min(timeline.right, xFor(interval.endInclusive)), min(timeline.bottom, timeline.top + lane.bottom))
-        if (rect.isEmpty) return null
+        val rect = slots[id].orEmpty().filter { it.audio == audio }.map { slot ->
+            RectF(max(timeline.left, xFor(if (moving) interval.start else slot.start)),
+                max(timeline.top + 16, timeline.top + slot.top - laneScroll),
+                min(timeline.right, xFor(if (moving) interval.endInclusive else slot.end)),
+                min(timeline.bottom, timeline.top + slot.bottom - laneScroll))
+        }.filterNot { it.isEmpty }.maxByOrNull { it.width() * it.height() } ?: return null
         return RectF((rect.left + ox) * unit, (rect.top + oy) * unit,
             (rect.right + ox) * unit, (rect.bottom + oy) * unit)
     }
@@ -488,6 +496,7 @@ class EditorView(
             transport(canvas, RectF(20f, bh - 36, bw - 20, bh - 6))
             text(canvas, "Done", bw - 10, 20f, 10f, Color.WHITE, Paint.Align.RIGHT)
             hit(RectF(bw - 60, 0f, bw, 35f), "fullscreen")
+            remoteEditingBadge(canvas, RectF(12f, 6f, 102f, 36f))
             canvas.restore()
             return
         }
@@ -500,7 +509,10 @@ class EditorView(
         } else {
             text(canvas, "‹", 12f, 66f, 23f)
             hit(RectF(0f, 40f, 34f, 80f), "projects")
-            text(canvas, editor.project.name, 38f, 64f, 10f)
+            val name = if (remoteEditingConnected) android.text.TextUtils.ellipsize(editor.project.name,
+                android.text.TextPaint().apply { textSize = 10f }, 151f, android.text.TextUtils.TruncateAt.END).toString()
+                else editor.project.name
+            text(canvas, name, 38f, 64f, 10f)
             drawPreview(canvas, previewBounds, surface != null)
             rect(canvas, RectF(0f, 350f, 294f, 383f), Color.rgb(15, 15, 16))
             transport(canvas, RectF(8f, 350f, 286f, 380f))
@@ -557,7 +569,16 @@ class EditorView(
             Paint.Align.CENTER,
         )
         hit(speed, "playbackSpeed")
+        remoteEditingBadge(canvas, if (landscape) RectF(83f, 4f, 173f, 33f) else RectF(195f, 44f, 289f, 74f))
         canvas.restore()
+    }
+
+    private fun remoteEditingBadge(canvas: Canvas, bounds: RectF) {
+        if (!remoteEditingConnected) return
+        rect(canvas, bounds, Color.rgb(29, 57, 49), 6f)
+        text(canvas, "Connected", bounds.centerX(), bounds.centerY() + 3, 8f, Color.rgb(164, 236, 209), Paint.Align.CENTER)
+        hit(bounds, "remoteEditing")
+        hitLabels["remoteEditing"] = "AI Server connected"
     }
 
     private fun drawPreview(c: Canvas, r: RectF, direct: Boolean) {
@@ -741,10 +762,17 @@ class EditorView(
         start = TimelineLayout.start(editor.cursor, span, editor.wholeProject)
         val draft = editor.move
         if (draft == null) pickingMoveBoundary = false
-        val rows = TimelineLayout.lanes(draft?.base ?: editor.project, timeline.height(), draft?.members ?: emptySet())
-        laneScrollMax = max(0f, (rows.lastOrNull()?.bottom ?: 0f) + 1 - timeline.height())
+        val project = draft?.base ?: editor.project
+        val movingItems = draft?.members ?: emptySet()
+        if (slotProject !== project || slotHeight != timeline.height() || slotMoving != movingItems) {
+            slotProject = project
+            slotHeight = timeline.height()
+            slotMoving = movingItems
+            layoutSlots = TimelineLayout.slots(project, slotHeight, movingItems)
+            slots = layoutSlots.groupBy { it.id }
+        }
+        laneScrollMax = max(0f, (layoutSlots.maxOfOrNull { it.bottom } ?: 0f) + 1 - timeline.height())
         laneScroll = laneScroll.coerceIn(0f, laneScrollMax)
-        lanes = rows.map { it.copy(top = it.top - laneScroll, bottom = it.bottom - laneScroll) }
         rect(c, timeline, Color.rgb(13, 13, 14))
         c.save()
         c.clipRect(timeline)
@@ -776,15 +804,18 @@ class EditorView(
             index.request(clip)
             val left = xFor(interval.start)
             val right = xFor(interval.endInclusive)
-            for (lane in
-                lanes.filter {
-                    clip.id in it.ids && if (it.audio) clip.audio else clip.video
-                }) {
-                val top = timeline.top + lane.top
-                val bottom = timeline.top + lane.bottom
+            for (lane in slots[clip.id].orEmpty()) {
+                val from = max(start, if (moving) interval.start else lane.start)
+                val to = min(start + span, if (moving) interval.endInclusive else lane.end)
+                if (to <= from) continue
+                val segmentLeft = xFor(from)
+                val segmentRight = xFor(to)
+                val top = timeline.top + lane.top - laneScroll
+                val bottom = timeline.top + lane.bottom - laneScroll
                 if (bottom <= timeline.top || top >= timeline.bottom) continue
                 val clipR = RectF(left, top, right, bottom)
                 c.save()
+                c.clipRect(segmentLeft, timeline.top + 16, segmentRight, timeline.bottom)
                 c.clipPath(Path().apply { addRoundRect(clipR, 3f, 3f, Path.Direction.CW) })
                 rect(c, clipR, Color.rgb(28, 28, 30))
                 if (!lane.audio) {
@@ -795,8 +826,8 @@ class EditorView(
                         val total = max(clip.sourceOut, indexedDuration(clip.path))
                         val grid = TimelineLayout.filmstripGrid(clip, preferred * span / timeline.width(), fps)
                         val refine = list.size > 1 && grid.step * clip.rate < total / list.size
-                        var tile = grid.slot(max(start, interval.start))
-                        val end = min(start + span, interval.endInclusive)
+                        var tile = grid.slot(max(from, interval.start))
+                        val end = min(to, interval.endInclusive)
                         while (tile < end) {
                             val first = max(tile, interval.start)
                             val last = min(tile + grid.step, interval.endInclusive)
@@ -839,8 +870,8 @@ class EditorView(
                     p.color = cyan
                     p.strokeWidth = 0.8f
                     val gain = if (clip.gainDb<=-60f) 0f else 10f.pow(clip.gainDb / 20)
-                    var x = max(left, timeline.left)
-                    while (x < min(right, timeline.right)) {
+                    var x = max(left, segmentLeft)
+                    while (x < min(right, segmentRight)) {
                         val source =
                             clip.sourceTime(start + (x - timeline.left) / timeline.width() * span)
                         val i =
@@ -1172,7 +1203,7 @@ class EditorView(
                 downChipScroll = chipScroll
                 gainChanged = false
                 gestureClip = clipAt(x, y)
-                audioGesture = lanes.any { it.audio && y - timeline.top in it.top..it.bottom }
+                audioGesture = slotAt(x, y)?.audio == true
                 downMoveOffset = editor.move?.offset ?: 0.0
                 downLaneScroll = laneScroll
                 longPressed = false
@@ -1323,19 +1354,23 @@ class EditorView(
     }
 
     private fun clipAt(x: Float, y: Float): Clip? {
+        val slot = slotAt(x, y) ?: return null
+        return editor.project.clips.firstOrNull { it.id == slot.id }
+    }
+
+    private fun slotAt(x: Float, y: Float): TimelineSlot? {
         if (!timeline.contains(x, y)) return null
         val t = start + (x - timeline.left) / timeline.width() * span
-        val lane = lanes.firstOrNull { y - timeline.top in it.top..it.bottom } ?: return null
-        return editor.project.clips.lastOrNull {
-            it.id in lane.ids &&
-                (if (lane.audio) it.audio else it.video) &&
-                TimelineLayout.interval(editor.project, it).let { r ->
-                    t >= r.start && t < r.endInclusive
-                }
+        val row = y - timeline.top + laneScroll
+        return layoutSlots.firstOrNull { slot ->
+            row in slot.top..slot.bottom && if (moving) {
+                editor.project.clips.firstOrNull { it.id == slot.id }?.let { t >= it.start && t < it.end } == true
+            } else t >= slot.start && t < slot.end
         }
     }
 
     fun resetScroll() {
+        slotProject = null
         invalidate()
     }
 

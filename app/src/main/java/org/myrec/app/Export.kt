@@ -29,7 +29,18 @@ class Export(private val cache: AudioCache) {
 
     internal fun render(project: Project, target: File, width: Int, height: Int, color: ExportColor,
                         fps: Int, checkpoint: MovieCheckpoint?, progress: (Float) -> Unit) {
-        require(project.duration > 0) { "The project is empty" }
+        renderWindow(project, target, width, height, color, fps, checkpoint, 0.0, project.duration, progress)
+    }
+
+    internal fun audition(project: Project, target: File, width: Int, height: Int, start: Double, end: Double) {
+        renderWindow(project, target, width, height, ExportColor.SDR, project.fps.coerceIn(24, 30),
+            null, start, end - start) {}
+    }
+
+    private fun renderWindow(project: Project, target: File, width: Int, height: Int, color: ExportColor,
+                             fps: Int, checkpoint: MovieCheckpoint?, startTime: Double, duration: Double,
+                             progress: (Float) -> Unit) {
+        require(duration > 0) { "The project is empty" }
         editedAudioPeak=null
         val folder = target.parentFile!!
         val video = File(folder, target.name + ".video.mp4")
@@ -38,10 +49,10 @@ class Export(private val cache: AudioCache) {
         try {
             checkCancelled()
             requireSpace()
-            val count = ceil(project.duration * fps - 1e-7).toInt().coerceAtLeast(1)
+            val count = ceil(duration * fps - 1e-7).toInt().coerceAtLeast(1)
             val videos = Frames(cancelled = { interrupted }).use { frames ->
                 if (checkpoint == null) {
-                    encodeVideo(project, frames, video, width, height, color, fps, 0 until count, false) {
+                    encodeVideo(project, frames, video, width, height, color, fps, 0 until count, false, startTime) {
                         if (it % fps == 0) requireSpace()
                         progress(it * .8f / count)
                     }
@@ -51,7 +62,7 @@ class Export(private val cache: AudioCache) {
                     val end = min(count, start + fps * 3)
                     val file = checkpoint.segment(start, end, ::checkCancelled) { output ->
                         requireSpace()
-                        encodeVideo(project, frames, output, width, height, color, fps, start until end, true) {
+                        encodeVideo(project, frames, output, width, height, color, fps, start until end, true, startTime) {
                             progress(it * .8f / count)
                         }
                     }
@@ -62,14 +73,14 @@ class Export(private val cache: AudioCache) {
             checkCancelled()
             val encodeSound: (File) -> Double? = { file ->
                 requireSpace()
-                encodeAudio(project, file) { progress(.8f + it * .15f) }
+                encodeAudio(project, file, startTime, duration) { progress(.8f + it * .15f) }
             }
             val (sound,peak) = if (checkpoint == null) audio to encodeSound(audio) else checkpoint.audio(::checkCancelled, encodeSound)
             val priming = Mp4Audio.delay(cache.head(sound.path, 12288))
             checkCancelled()
             requireSpace(sound.length() + videos.sumOf { it.first.length() })
             mux(videos, sound, target)
-            Mp4Audio.trim(target, Mp4Audio.PREFIX + priming, project.duration)
+            Mp4Audio.trim(target, Mp4Audio.PREFIX + priming, duration)
             editedAudioPeak=peak
             progress(1f)
         } catch (e: Exception) {
@@ -91,6 +102,7 @@ class Export(private val cache: AudioCache) {
         fps: Int,
         range: IntRange,
         segmented: Boolean,
+        startTime: Double,
         progress: (Int) -> Unit,
     ) {
         val hdr = color == ExportColor.HLG
@@ -148,7 +160,7 @@ class Export(private val cache: AudioCache) {
             for (i in range) {
                 checkCancelled()
                 drain(false)
-                val bitmap = frames.render(project, i.toDouble() / fps, width, height, keepLinear = hdr, frameRate = fps)
+                val bitmap = frames.render(project, startTime + i.toDouble() / fps, width, height, keepLinear = hdr, frameRate = fps)
                 try { egl.draw(bitmap, (i - range.first) * 1_000_000_000L / fps) }
                 finally { bitmap.recycle() }
                 progress(i + 1)
@@ -198,7 +210,7 @@ class Export(private val cache: AudioCache) {
             else "This device cannot encode this size and frame rate: ${failure?.message.orEmpty()}")
     }
 
-    private fun encodeAudio(project: Project, target: File, progress: (Float) -> Unit): Double? {
+    private fun encodeAudio(project: Project, target: File, start: Double, duration: Double, progress: (Float) -> Unit): Double? {
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
         val muxer = try { MediaMuxer(target.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) }
         catch (error: Exception) { codec.release(); throw error }
@@ -217,8 +229,8 @@ class Export(private val cache: AudioCache) {
             AudioMixer(project, cache).use { mixer ->
                 mixer.onEditedPeak={ peak=max(peak,it) }
                 mixer.prepare({ interrupted })
-                mixer.seek(0.0)
-                val content = (project.duration * 48000).roundToLong()
+                mixer.seek(start)
+                val content = (duration * 48000).roundToLong()
                 val count = content + Mp4Audio.PREFIX + Mp4Audio.TAIL
                 var position = 0L
                 var inputDone = false

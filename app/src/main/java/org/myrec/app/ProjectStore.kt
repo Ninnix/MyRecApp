@@ -635,8 +635,12 @@ class ProjectStore(val root: File) {
         }
     }
 
-    fun duplicate(project: Project, progress: (Float) -> Unit = {}): Project {
-        val saved = open(project.id)
+    fun duplicate(project: Project, progress: (Float) -> Unit = {}): Project =
+        duplicate(open(project.id), "${project.name} copy", progress = progress)
+
+    internal fun duplicate(saved: EditSession, name: String, cancelled: () -> Boolean = { false },
+                           progress: (Float) -> Unit = {}): Project {
+        val project = saved.project
         val next = uid()
         val working = File(media, ".copy-$next")
         val destination = File(media, next)
@@ -647,13 +651,24 @@ class ProjectStore(val root: File) {
             write(File(working, ".myrec-copy"), next.toByteArray())
             val paths = ProjectAssets.paths(saved)
             val moved = linkedMapOf<String, String>()
+            fun checkCancelled() {
+                if (cancelled()) throw java.io.InterruptedIOException("Project copy cancelled")
+            }
             for ((i, path) in paths.withIndex()) {
+                checkCancelled()
                 val source = File(path)
                 check(source.isFile) { "An original or image is missing: ${source.name}" }
                 val name = "${uid()}.${source.extension.ifEmpty { "media" }}"
                 fun copy(input: File, output: File) {
                     input.inputStream().use { read -> FileOutputStream(output).use { write ->
-                        read.copyTo(write); write.fd.sync()
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            checkCancelled()
+                            val count = read.read(buffer)
+                            if (count < 0) break
+                            write.write(buffer, 0, count)
+                        }
+                        write.fd.sync()
                     } }
                 }
                 copy(source, File(working, name))
@@ -667,11 +682,13 @@ class ProjectStore(val root: File) {
             syncDirectory(working)
             Os.rename(working.absolutePath, destination.absolutePath)
             syncDirectory(media)
-            val copy = ProjectAssets.remap(saved, next, "${project.name} copy") { moved[it] ?: it }
+            val copy = ProjectAssets.remap(saved, next, name) { moved[it] ?: it }
             for ((old, path) in moved) {
+                checkCancelled()
                 val expected = trustedHash(project.id, old) ?: registerMedia(project.id, old)
                 check(registerMedia(next, path) == expected) { "An original changed during duplication" }
             }
+            checkCancelled()
             save(copy, false)
             published = true
             File(destination, ".myrec-copy").delete()
@@ -770,7 +787,7 @@ class ProjectStore(val root: File) {
             require(c.path.isNotBlank() && c.sourceIn.isFinite() && c.sourceOut.isFinite() &&
                 c.start.isFinite() && c.rate.isFinite() && c.gainDb.isFinite() &&
                 c.sourceIn >= 0 && c.sourceOut > c.sourceIn && c.start >= 0 &&
-                c.rate > 0 && c.rate <= 16 && c.track >= 0 &&
+                c.rate > 0 && c.rate <= 32 && c.track >= 0 &&
                 c.marks.all { it.isFinite() && it >= 0 } && c.bookmarks.size<=100000 && c.bookmarks.all { it.valid() } && c.bookmarks.map { it.id }.distinct().size==c.bookmarks.size) { "Invalid clip timing or format" }
             require(c.pauses?.valid() != false && c.frozen?.let { it.valid() && it.sourceTime >= c.sourceIn && it.sourceTime < c.sourceOut } != false) { "Invalid source timing edits" }
             require(c.fadeIn?.valid() != false && c.fadeOut?.valid() != false && c.censors.size <= 10000 &&

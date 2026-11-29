@@ -48,6 +48,21 @@ object TimelineMoveTests {
             check(TimelineLayout.lanes(e.project, 109f).count { !it.audio } == 4)
             checkRows(e.project)
         }
+        test("overlays occupy extra rows below primary picture and sound only during overlap") {
+            val main = Clip(path = "main.mp4", sourceOut = 4.0)
+            val overlay = Clip(path = "overlay.mp4", sourceOut = 4.0, start = 2.0, track = 1, audio = false)
+            val project = Project(clips = mutableListOf(main, overlay))
+            val slots = TimelineLayout.slots(project, 109f, emptySet())
+            val picture = slots.single { it.id == main.id && !it.audio && it.start == 0.0 }
+            val sound = slots.single { it.id == main.id && it.audio && it.start == 2.0 }
+            val parts = slots.filter { it.id == overlay.id }.sortedBy { it.start }
+            check(parts.size == 2)
+            near(parts.first().end, 4.0)
+            check(parts.first().top > sound.bottom)
+            check(parts.first().bottom <= 109f)
+            check(parts.last().top == picture.top)
+            near(parts.last().end, overlay.end)
+        }
         test("move companions stop at gaps and leave an overlapping overlay and music alone") {
             val e = sequence()
             e.project.clips.last().start += 1.0 / 240000

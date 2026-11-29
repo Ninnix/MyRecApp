@@ -393,7 +393,7 @@ object YouRecDocument {
             else -> unsupported(fx.kind)
         }
         if (effects.length()>0) out.put("videoEffects",effects)
-        require(clip.rate in .25..4.0) { "YouRec cannot preserve this speed setting" }
+        require(clip.rate in editSpeed) { "YouRec cannot preserve this speed setting" }
         if (abs(clip.rate-1)>.000001) out.put("speed",JSONObject().put("id",uuid(clip.id+":speed")).put("rate",clip.rate))
         clip.frozen?.let { out.put("frozenFrame",JSONObject().put("sourceTime",it.sourceTime).put("duration",it.duration).put("offset",it.offset)) }
         return out
@@ -558,6 +558,10 @@ object YouRecDocument {
                         ?: unsupported("unlinked held-frame audio")
                     item.put("followsVideo",uuid(owner.id))
                 }
+                else if (abs(clip.rate-1)>.000001) {
+                    require(clip.rate in editSpeed) { "YouRec cannot preserve this audio speed setting" }
+                    item.put("speed",JSONObject().put("id",uuid(clip.id+":speed")).put("rate",clip.rate))
+                }
                 clip.fadeIn?.let { item.put("fadeIn",JSONObject().put("seconds",it.seconds).put("elapsed",it.elapsed)) }
                 clip.fadeOut?.let { item.put("fadeOut",JSONObject().put("seconds",it.seconds).put("elapsed",it.elapsed)) }
                 item.put("enhancements",JSONArray(clip.effects.filter { it.kind in Effects.audio }.map { fx ->
@@ -687,9 +691,11 @@ object YouRecDocument {
 
     internal fun schema(snapshot: JSONObject): Int {
         val timeline=snapshot.getJSONObject("state").getJSONObject("timeline")
+        if (objects(array(timeline,"audio")).any { !it.isNull("speed") }) return 17
         return objects(array(timeline,"video")).maxOfOrNull { item ->
             val body=item.getJSONObject("content")
             when {
+                body.optJSONObject("speed")?.getDouble("rate")?.let { it !in .25..4.0 } == true -> 17
                 body.has("effectWindows") || body.has("framingVariants") -> 16
                 objects(array(body,"texts")).any { !it.isNull("playbackClock") } -> 16
                 listOf("crop","mirror","stabilization").any { body.optJSONObject(it)?.has("activeRange")==true } -> 15
@@ -722,6 +728,7 @@ object YouRecDocument {
             val source=sources.getValue(body.getString("sourceID"));val filename=source.getString("filename")
             var cursor=seconds(item.getJSONObject("start"));val owner=body.getString("id")
             val picture=if (video) body else objects(array(timeline,"video")).firstOrNull { it.getJSONObject("content").getString("id")==item.optString("followsVideo") }?.getJSONObject("content")
+            body.optJSONObject("speed")?.let { require(it.getDouble("rate") in editSpeed) { "Invalid YouRec speed setting" } }
             if (source.optJSONArray("videoEffects")?.length()?.let { it>0 }==true) unsupported("captured source processing")
             for ((index,run) in objects(item.getJSONObject("mapping").getJSONArray("runs")).withIndex()) {
                 val from=run.getDouble("sourceStart");val to=run.getDouble("sourceEnd");val duration=seconds(run.getJSONObject("duration"))

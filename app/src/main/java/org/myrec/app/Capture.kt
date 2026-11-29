@@ -162,6 +162,10 @@ class Capture(
     private val microphoneRoute = RecordingMicrophoneRoute()
     private var microphoneRecheck: Runnable? = null
     private var microphoneRecoveryAt = 0L
+    private var nextMicrophoneRecovery = 0L
+    private var microphoneRetries = 0
+    private var nextAudioModeCheck = 0L
+    private var callOwnsAudio = false
     private var recordingRequestedAt = 0L
     private var gainPopup: PopupWindow? = null
     private var gainReadout: TextView? = null
@@ -294,20 +298,15 @@ class Capture(
             override fun onRecordingConfigChanged(
                 configs: MutableList<AudioRecordingConfiguration>
             ) {
-                if (
-                    Build.VERSION.SDK_INT >= 29 &&
-                        recording &&
-                        !paused &&
-                        (microphoneRecoveryAt==0L || System.nanoTime()-microphoneRecoveryAt>3_000_000_000) &&
-                        configs.any {
-                            it.clientAudioSessionId == microphone.sessionId && it.isClientSilenced
-                        }
-                ) {
-                    pause()
-                    activity.message("No microphone available, recording paused.")
-                }
+                if (closed || Build.VERSION.SDK_INT < 29) return
+                if (configs.any { it.clientAudioSessionId == microphone.sessionId && it.isClientSilenced })
+                    checkAudioMode(System.nanoTime())
             }
         }
+    private val teleprompter = Teleprompter(activity, prefs) {
+        !closed && recording && !paused && !pendingStart && !activity.panels.isOpen &&
+            settingsPopup?.isShowing != true && horizonPopup?.isShowing != true
+    }
     internal var mediaStorage = MediaStorage()
     internal var thermalStatus: () -> Int = { MediaThermalGate.currentStatus() }
     private var lastPressureCheck = 0L
@@ -316,6 +315,8 @@ class Capture(
             override fun run() {
                 if (closed) return
                 val now = System.nanoTime()
+                if (now >= nextAudioModeCheck) checkAudioMode(now)
+                teleprompter.tick()
                 if (recording && !pendingStart && now - lastPressureCheck >= 1_000_000_000L) {
                     lastPressureCheck = now
                     val reason = when {
@@ -338,6 +339,7 @@ class Capture(
                         activity.message("No microphone audio is arriving. Recording paused; check the microphone before resuming.")
                     }
                 }
+                recoverMicrophone(now)
                 if ((liveEffects.any { it.enabled } || focusPeaking && dualLayout == 4) && texture.isAvailable && failedEffectGeneration!=effectGeneration.toLong())
                     updateLiveFrame()
                 overlay.invalidate()
@@ -349,6 +351,7 @@ class Capture(
         setBackgroundColor(Color.BLACK)
         addView(texture, LayoutParams(-1, -1, Gravity.CENTER))
         addView(overlay, LayoutParams(-1, -1))
+        addView(teleprompter, LayoutParams(0, 0, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         texture.surfaceTextureListener =
             object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) {
@@ -385,6 +388,13 @@ class Capture(
             MeasureSpec.makeMeasureSpec(previewWidth, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(previewHeight, MeasureSpec.EXACTLY),
         )
+        if (teleprompter.visibility == VISIBLE) {
+            val scale = min(w / (if (w > h) 640f else 294f), h / (if (w > h) 294f else 640f))
+            val top = if (w > h) 52f * scale else max(78f * scale, (h - previewHeight) / 2f + 32f * scale)
+            val bottom = if (w > h) 227f * scale else (h + previewHeight) / 2f - 104f * scale
+            teleprompter.place((previewWidth - 20f * scale).roundToInt().coerceAtLeast(0), top.roundToInt(), bottom.roundToInt())
+            measureChildWithMargins(teleprompter, widthMeasureSpec, 0, heightMeasureSpec, 0)
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -401,9 +411,16 @@ class Capture(
         if (horizonPopup?.isShowing==true) { horizonPopup?.dismiss(); post { if (!closed) horizonSettings() } }
     }
 
+    internal fun relayoutTeleprompter() = teleprompter.relayoutSettings()
+
     fun resumeCamera() {
         closed = false
         updateLight()
+        val now = System.nanoTime()
+        nextAudioModeCheck = now
+        nextMicrophoneRecovery = now + 1_000_000_000L
+        microphoneRetries = 0
+        checkAudioMode(now)
         microphoneRoute.retry()
         startMeter()
         if (texture.isAvailable) openDefault()
@@ -1128,8 +1145,48 @@ class Capture(
         if (!recording) activity.message(error.message ?: "Microphone is unavailable")
     }
 
+    private fun checkAudioMode(now: Long) {
+        nextAudioModeCheck = now + 250_000_000L
+        val mode = audioManager.mode
+        val inCall = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE ||
+            mode == AudioManager.MODE_CALL_SCREENING
+        if (inCall == callOwnsAudio) return
+        callOwnsAudio = inCall
+        if (inCall) {
+            if (recording && !paused) {
+                pause()
+                activity.message("Phone call interrupted the microphone. Recording paused.")
+            }
+            stopMeter()
+        } else {
+            microphoneRetries = 0
+            nextMicrophoneRecovery = now + 1_000_000_000L
+            microphoneRoute.retry()
+            startMeter()
+        }
+    }
+
+    private fun recoverMicrophone(now: Long) {
+        if (callOwnsAudio) return
+        if (microphone.running && microphone.readings.arriving(now) && microphone.actual != null) {
+            microphoneRetries = 0
+            nextMicrophoneRecovery = now + 1_000_000_000L
+            return
+        }
+        if (now < nextMicrophoneRecovery ||
+            activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        // AudioRecord can stay in RECORDSTATE_RECORDING while delivering silenced
+        // buffers after the phone releases its route. Reopen it until PCM returns.
+        val delay = 1_000_000_000L shl microphoneRetries.coerceAtMost(2)
+        nextMicrophoneRecovery = now + delay
+        microphoneRetries = (microphoneRetries + 1).coerceAtMost(3)
+        stopMeter()
+        microphoneRoute.retry()
+        startMeter()
+    }
+
     private fun resolveMicrophone() {
-        if (closed || activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED) return
+        if (closed || callOwnsAudio || activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED) return
         microphoneRecheck?.let { ui.removeCallbacks(it) }
         microphoneRecheck = null
         val devices = microphoneDevices()
@@ -1355,6 +1412,7 @@ class Capture(
     }
 
     private fun routeMicrophone(input: AudioDeviceInfo): Boolean {
+        if (callOwnsAudio) return false
         if (!bluetooth(input)) {
             releaseMicrophoneRoute()
             return true
@@ -1482,6 +1540,7 @@ class Capture(
             recordingSurface?.apply { analysisRotation=recordingOrientation;analysisFrame=masks::offer }
             recordingFile=file
             recording=true; paused=false; duration=0
+            teleprompter.rewind()
             lastPressureCheck = System.nanoTime()
             recordingMarks.clear(); effectHistory.clear(); effectSince=0.0
             since=SystemClock.elapsedRealtime()
@@ -1711,7 +1770,13 @@ class Capture(
                     )
                     return
                 }
-                if (!microphone.running) { microphoneRoute.retry(); startMeter(); activity.message("Waiting for the selected microphone"); return }
+                if (!microphone.running || microphone.actual?.id != input.id ||
+                    !microphone.readings.arriving(System.nanoTime())) {
+                    microphoneRoute.retry()
+                    startMeter()
+                    activity.message("Waiting for the selected microphone")
+                    return
+                }
                 recordingRequestedAt=System.nanoTime(); microphoneRecoveryAt=recordingRequestedAt
                 recorder?.resume()
                 since = SystemClock.elapsedRealtime()
@@ -2328,6 +2393,11 @@ class Capture(
             u.add(body, scroller, if (landscape) 169f else 224f)
             if (scrollY > 0) scroller.post { scroller.scrollTo(0, scrollY) }
             u.divider(body)
+            u.add(body, u.disclosure("Teleprompter", false) { popup.dismiss(); teleprompter.settings() }.apply {
+                (getChildAt(0) as TextView).setTextColor(Color.WHITE)
+                addView(u.text(if (teleprompter.enabled) "On" else "Off", 10f, Color.LTGRAY), 1,
+                    LinearLayout.LayoutParams(-2, -1).apply { rightMargin = u.px(8f) })
+            }, 34f)
             u.add(body, u.disclosure("More settings", false) { popup.dismiss(); moreSettings() }.apply {
                 (getChildAt(0) as TextView).setTextColor(Color.WHITE)
             }, 34f)
@@ -2801,6 +2871,7 @@ class Capture(
     }
 
     fun suspendCamera() {
+        teleprompter.dismissSettings()
         lightColorPicker?.dismiss()
         horizonPopup?.dismiss()
         settingsPopup?.dismiss()
@@ -2808,6 +2879,7 @@ class Capture(
         gainPopup?.dismiss()
         if (recording && !paused) pause()
         closed = true
+        teleprompter.tick()
         horizon.close()
         stopMeter()
         closeCamera()
@@ -2815,6 +2887,7 @@ class Capture(
     }
 
     fun destroy() {
+        teleprompter.dismissSettings()
         lightColorPicker?.dismiss()
         horizonPopup?.dismiss()
         settingsPopup?.dismiss()
@@ -2822,6 +2895,7 @@ class Capture(
         gainPopup?.dismiss()
         if (recording) stop()
         closed = true
+        teleprompter.tick()
         horizon.close()
         stopMeter()
         closeCamera()

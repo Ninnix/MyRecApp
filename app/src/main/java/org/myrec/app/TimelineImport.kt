@@ -74,7 +74,7 @@ object TimelineImport {
                 if (schema(ref)!="ExternalReference") unsupported("generated or missing media references")
                 val (start,duration)=range(o.getJSONObject("source_range"));var speed=1.0;var hold=false
                 for (fx in objects(o.optJSONArray("effects") ?: JSONArray())) when (schema(fx)) {
-                    "LinearTimeWarp" -> { require(speed==1.0 && !hold);speed=fx.getDouble("time_scalar");require(speed.isFinite() && speed in .1..16.0) }
+                    "LinearTimeWarp" -> { require(speed==1.0 && !hold);speed=fx.getDouble("time_scalar");require(speed.isFinite() && speed in minimumPlaybackRate..32.0) }
                     "FreezeFrame" -> { require(video && speed==1.0 && !hold && duration<=10.0);hold=true }
                     else -> unsupported("${fx.optString("name","clip")} effects")
                 }

@@ -32,13 +32,13 @@ class AudioCache(internal val root: File) {
 
     @Synchronized
     fun stretched(path: String, speed: Double, cancelled: () -> Boolean, progress: (Float) -> Unit): File {
-        require(speed.isFinite() && speed in .1..128.0)
+        require(speed.isFinite() && speed in minimumPlaybackRate..128.0)
         return stretchPcm(get(path, cancelled), speed, cancelled, progress)
     }
 
     @Synchronized
     fun stretchPcm(source: File, speed: Double, cancelled: () -> Boolean, progress: (Float) -> Unit): File {
-        require(speed.isFinite() && speed in .1..128.0)
+        require(speed.isFinite() && speed in minimumPlaybackRate..128.0)
         if (speed == 1.0 || source.length() == 0L) return source
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update("wsola-2:${SourceAudio.identity(source,cancelled)}:${speed.toBits()}".toByteArray())

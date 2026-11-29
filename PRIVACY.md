@@ -11,6 +11,11 @@ Camera and microphone permissions are used for recording. Bluetooth access
 supports accessory routing. Import uses the system picker. Sharing sends the
 chosen export to the app you select.
 
+Optional Remote editing opens an encrypted connection on the local network.
+The computer you approve can read timeline content and rendered media, edit
+the open project, and work with copies made during the session. Disconnect
+in the editor or leave the app to close the connection.
+
 Optional model downloads contact Hugging Face, GitHub, and their delivery
 providers. Those services receive ordinary request information, including an
 IP address. Model requests contain no recordings or transcripts. Development

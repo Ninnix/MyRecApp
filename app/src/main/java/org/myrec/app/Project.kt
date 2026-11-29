@@ -4,12 +4,13 @@ import java.util.UUID
 import kotlin.math.*
 
 fun uid() = UUID.randomUUID().toString()
+internal val editSpeed = .05..10.0
 
 fun timeLabel(seconds: Double, precise: Boolean = true): String {
-    val t = max(0.0, seconds)
-    val m = t.toInt() / 60
-    return if (precise) java.lang.String.format(java.util.Locale.US, "%d:%05.2f", m, t % 60)
-    else "%d:%02d".format(m, t.toInt() % 60)
+    val t = seconds.takeIf { it.isFinite() }?.coerceAtLeast(0.0) ?: 0.0
+    if (!precise) return "%d:%02d".format(t.toLong() / 60, t.toLong() % 60)
+    val ticks = (t * 100).roundToLong()
+    return "%d:%02d.%02d".format(java.util.Locale.US, ticks / 6000, ticks / 100 % 60, ticks % 100)
 }
 
 data class Effect(
@@ -717,9 +718,12 @@ class Editor(var project: Project = Project()) {
         return created
     }
 
-    fun split() {
-        if (cursor > 0 && cursor < project.duration)
-            change { splitAt(cursor, selected.takeIf { it.isNotEmpty() }?.toSet()) }
+    fun split(at: Double = cursor): Boolean {
+        val point = TimelineMove.time(at)
+        if (point <= 0 || point >= project.duration || !point.isFinite()) return false
+        var cut = false
+        change { cut = splitAt(point, selected.takeIf { it.isNotEmpty() }?.toSet()).isNotEmpty() }
+        return cut
     }
 
     fun targets(): List<Clip> {
@@ -737,29 +741,7 @@ class Editor(var project: Project = Project()) {
     fun applyEffect(effect: Effect, replaceId: String? = null) {
         val scope=range
         if (scope!=null && effect.kind in setOf("Color LUTs","Crop","Mirror","Stabilize")) {
-            change {
-                for (clip in targets().filter { it.video }) {
-                    val from=max(0.0,scope.start-clip.start)
-                    val to=min(clip.duration,scope.endInclusive-clip.start)
-                    val previous=clip.effects.firstOrNull { it.id==replaceId }
-                    if (to<=from || replaceId!=null && previous==null || effect.kind=="Stabilize" && clip.photo) continue
-                    val kept=clip.effects.flatMap { current ->
-                        val renew=current.id==effect.id
-                        if (current.kind!=effect.kind || current.from>=to || current.to<=from)
-                            listOf(if (renew) current.copyEffect(newId=true) else current)
-                        else listOfNotNull(
-                            current.takeIf { it.from<from }?.copyEffect(newId=renew)?.copy(to=from),
-                            current.takeIf { it.to>to }?.copyEffect(newId=renew || current.from<from)?.copy(from=to),
-                        )
-                    }
-                    clip.effects.clear()
-                    clip.effects.addAll(kept)
-                    val applied=effect.copyEffect().copy(from=from,to=to,
-                        motion=effect.motion?.let { if (it.clock.isEmpty()) it.anchored(clip,clip.start-scope.start) else it })
-                    if (StabilizationSettings.modern(applied)) StabilizationSettings.bind(applied,clip,previous)
-                    clip.effects.add(applied)
-                }
-            }
+            applyScopedVideoEffect(effect, scope, targets().map { it.id }.toSet(), replaceId)
             return
         }
         change {
@@ -852,6 +834,33 @@ class Editor(var project: Project = Project()) {
         }
     }
 
+    internal fun applyScopedVideoEffect(effect: Effect, scope: ClosedFloatingPointRange<Double>,
+                                        ids: Set<String>, replaceId: String? = null) {
+        change {
+            for (clip in project.clips.filter { it.video && it.id in ids }) {
+                val from=max(0.0,scope.start-clip.start)
+                val to=min(clip.duration,scope.endInclusive-clip.start)
+                val previous=clip.effects.firstOrNull { it.id==replaceId }
+                if (to<=from || replaceId!=null && previous==null || effect.kind=="Stabilize" && clip.photo) continue
+                val kept=clip.effects.flatMap { current ->
+                    val renew=current.id==effect.id
+                    if (current.kind!=effect.kind || current.from>=to || current.to<=from)
+                        listOf(if (renew) current.copyEffect(newId=true) else current)
+                    else listOfNotNull(
+                        current.takeIf { it.from<from }?.copyEffect(newId=renew)?.copy(to=from),
+                        current.takeIf { it.to>to }?.copyEffect(newId=renew || current.from<from)?.copy(from=to),
+                    )
+                }
+                clip.effects.clear()
+                clip.effects.addAll(kept)
+                val applied=effect.copyEffect().copy(from=from,to=to,
+                    motion=effect.motion?.let { if (it.clock.isEmpty()) it.anchored(clip,clip.start-scope.start) else it })
+                if (StabilizationSettings.modern(applied)) StabilizationSettings.bind(applied,clip,previous)
+                clip.effects.add(applied)
+            }
+        }
+    }
+
     internal fun isolateAudioScope(): Set<String> {
         val ids = targets().filter { it.audio }.map { it.id }.toMutableSet()
         val r = range ?: return ids
@@ -887,6 +896,22 @@ class Editor(var project: Project = Project()) {
             check(project == expected) { "The project changed while this tool was open. Reopen the tool to keep the newer edits." }
             project = edited.duplicate()
         }
+    }
+
+    internal fun commitStoredDraft(expected: Project, edited: Project, save: (EditSession) -> Unit) {
+        check(batch == null && move == null && project == expected && edited.id == project.id) {
+            "The project changed while the draft was open."
+        }
+        val next = Editor(edited.duplicate()).apply { normalize() }.project
+        if (next == project) return
+        val current = session()
+        val previous = EditRevision(current.project)
+        save(current.copy(project = next, undo = current.undo + previous, redo = emptyList()))
+        project = next
+        undo.addLast(previous)
+        redo.clear()
+        normalize()
+        onChange()
     }
 
     fun applyPlacements(placements: Map<String, Effect>, tracks: Map<String, Int>) {
@@ -1220,6 +1245,32 @@ class Editor(var project: Project = Project()) {
         deleteSelection()
     }
 
+    internal fun assemble(ranges: List<ClosedFloatingPointRange<Double>>): Project {
+        val source = Editor(project)
+        val result = Editor(project.copy(clips = mutableListOf(), transitions = mutableListOf(), bookmarks = mutableListOf()))
+        for (span in ranges) {
+            require(project.transitions.none { join ->
+                span.start > join.begin + .000001 && span.start < join.end - .000001 ||
+                    span.endInclusive > join.begin + .000001 && span.endInclusive < join.end - .000001
+            }) { "A passage edge is inside a transition." }
+            source.range = span
+            source.copySelection()
+            val duration = span.endInclusive - span.start
+            require(source.clipboard.isNotEmpty() && abs(source.clipboard.maxOf { it.end } - duration) < .000005) {
+                "Choose passage edges on media."
+            }
+            require(result.project.duration + duration <= 604800 && result.project.clips.size + source.clipboard.size <= 100000) {
+                "The assembly exceeds the timeline limit."
+            }
+            result.clipboard = source.clipboard
+            result.clipboardTransitions = source.clipboardTransitions
+            result.clipboardBookmarks = source.clipboardBookmarks
+            result.cursor = result.project.duration
+            result.paste(PasteTarget(result.cursor, PasteKind.PROJECT, "End"))
+        }
+        return result.project
+    }
+
     fun pasteTargets(): List<PasteTarget> {
         val result = mutableListOf<PasteTarget>()
         fun at(time: Double): Boolean {
@@ -1489,13 +1540,22 @@ class Editor(var project: Project = Project()) {
     }
 
     fun setRate(rate: Double) {
-        val items = targets().sortedByDescending { it.start }
+        require(rate.isFinite()) { "Invalid playback speed" }
         change {
+            val scope = range
+            val ids = targets().filter { it.frozen == null }.map { it.id }.toMutableSet()
+            if (scope != null && rate in editSpeed && project.clips.any { it.id in ids && it.rate != rate }) {
+                ids.addAll(splitAt(scope.endInclusive, ids).values)
+                ids.addAll(splitAt(scope.start, ids).values)
+            }
+            val items = project.clips.filter {
+                it.id in ids && (scope == null || it.start < scope.endInclusive && it.end > scope.start)
+            }.sortedByDescending { it.start }
             val retimed = mutableSetOf<Pair<Double, Double>>()
             for (c in items) {
                 val oldEnd = c.end
                 val oldDuration = c.duration
-                c.rate = rate.coerceIn(0.1, 8.0)
+                c.rate = rate.coerceIn(editSpeed)
                 retime(c, oldDuration, oldEnd, retimed.add(c.start to oldEnd))
             }
         }

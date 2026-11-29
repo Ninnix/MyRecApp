@@ -1254,6 +1254,7 @@ class Panels(private val a: MainActivity) {
     }
 
     fun projects(deleted: Boolean = false) {
+        a.remoteEditor.stop()
         close(false)
         coveredEditor = a.editorView.visibility == View.VISIBLE
         if (coveredEditor) a.editorView.visibility = View.INVISIBLE
@@ -1749,8 +1750,20 @@ class Panels(private val a: MainActivity) {
         add(content, settings)
         space(content,8f)
         toolRow(content,"Fonts","Fonts",Color.WHITE,chevron=true) { FontLibraryDialog(a,InspectorUi(a,factor)).show() }
+        toolRow(content,"AI Server","Link",Color.WHITE,chevron=true) { a.remoteEditor.show() }
         toolRow(content,"Bookmarks","Bookmarks",Color.WHITE,chevron=true) { bookmarks() }
         hint(content,"Touch and hold a setting for an explanation.")
+    }
+
+    internal val remoteSettingsOpen get() = isOpen && title == "AI Server"
+
+    internal fun remoteSettings(build: (InspectorUi, LinearLayout) -> Unit, closed: () -> Unit) {
+        val body = setup("AI Server", tools = true)
+        panelClosed = closed
+        val u = InspectorUi(a, factor)
+        val content = u.column().apply { setPadding(u.px(16f), u.px(8f), u.px(16f), u.px(12f)) }
+        add(body, ScrollView(a).apply { addView(content) }, -1f)
+        build(u, content)
     }
 
     fun voiceover(work: VoiceDraft) {
@@ -4485,27 +4498,72 @@ class Panels(private val a: MainActivity) {
     }
 
     fun speed() {
-        var rate = editor.targets().firstOrNull()?.rate ?: 1.0
-        val body =
-            setup(
-                "Speed",
-                {
-                    editor.setRate(rate)
-                    close()
-                },
-            )
+        val rates = editor.targets().filter { it.frozen == null }.map { it.rate }.distinct()
+        var rate = (rates.firstOrNull() ?: 1.0).coerceIn(editSpeed)
+        var mixed = rates.size > 1
+        val body = setup("Speed", {
+            if (!mixed) editor.setRate(rate)
+            close()
+        })
         val controls = contentWithPreview(body)
-        draftRate = rate
-        slider(controls, "Speed", rate.toFloat(), 0.1f, 4f, format = { "%.2f×".format(it) }) {
-            rate = it.toDouble()
+        val u = InspectorUi(a, factor)
+        val header = row()
+        val percent = text("", 23f, Color.WHITE, true).apply { typeface = android.graphics.Typeface.MONOSPACE }
+        header.addView(percent, LinearLayout.LayoutParams(0, px(40f), 1f))
+        val bar = ReferenceSlider(a, factor).apply {
+            max = 1000
+            contentDescription = "Playback speed"
+            progressTintList = android.content.res.ColorStateList.valueOf(RED)
+        }
+        val presets = listOf(.05, .5, 1.0, 1.5, 2.0, 10.0)
+        val presetViews = row()
+        fun displayRate() = (rate * 100).roundToInt()
+        fun updateControls() {
+            percent.text = if (mixed) "Mixed" else "${displayRate()}%"
+            if (android.os.Build.VERSION.SDK_INT >= 30) bar.stateDescription = if (mixed) "Mixed speeds" else "${displayRate()} percent"
+            val scale = if (rate < 1) -ln(editSpeed.start) else ln(editSpeed.endInclusive)
+            bar.progress = (500 + 500 * ln(rate) / scale).roundToInt()
+            for (i in presets.indices) presetViews.getChildAt(i)?.apply {
+                isSelected = !mixed && rate == presets[i]
+                background = shape(if (isSelected) Color.rgb(73, 47, 49) else Color.rgb(37, 37, 39), 10f)
+            }
+        }
+        fun change(value: Double) {
+            rate = ((value * 100).roundToInt() / 100.0).coerceIn(editSpeed)
+            mixed = false
             draftRate = rate
+            updateControls()
             renderDraft()
         }
-        choices(controls, listOf("0.5×", "1×", "1.5×", "2×", "3×"), "${rate}×") {
-            rate = listOf(0.5, 1.0, 1.5, 2.0, 3.0)[it]
-            draftRate = rate
-            renderDraft()
+        for ((direction, symbol) in listOf(-1 to "−", 1 to "+")) {
+            val control = u.action(symbol) { change((displayRate() + direction) / 100.0) }.apply {
+                contentDescription = if (direction < 0) "Decrease speed by one percent" else "Increase speed by one percent"
+            }
+            header.addView(control, LinearLayout.LayoutParams(px(34f), px(38f)).apply { leftMargin = px(4f) })
         }
+        add(controls, header)
+        add(controls, bar, 30f)
+        for (preset in presets) {
+            val value = if (preset % 1 == 0.0) preset.toInt().toString() else preset.toString()
+            presetViews.addView(u.text("$value×", 9f).apply {
+                gravity = Gravity.CENTER
+                setOnClickListener { change(preset) }
+                isFocusable = true
+            }, LinearLayout.LayoutParams(0, px(34f), 1f).apply { rightMargin = px(4f) })
+        }
+        add(controls, presetViews)
+        hint(controls, "Voice pitch is preserved. Text follows the footage, so its duration changes too. Slow motion repeats source frames.")
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(view: SeekBar) {}
+            override fun onStopTrackingTouch(view: SeekBar) {}
+            override fun onProgressChanged(view: SeekBar, value: Int, user: Boolean) {
+                if (!user) return
+                val position = value / 1000.0
+                change(if (position < .5) editSpeed.start.pow(1 - 2 * position) else editSpeed.endInclusive.pow(2 * position - 1))
+            }
+        })
+        draftRate = rate.takeUnless { mixed }
+        updateControls()
         renderDraft()
     }
 

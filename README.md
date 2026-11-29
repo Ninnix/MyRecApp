@@ -37,10 +37,17 @@ You can switch cameras during a take, use a timed zoom, lock focus, and choose a
 microphone. Phones with the required camera support can record front and rear
 views together or capture 10-bit HLG video.
 
+Open **Camera settings → Teleprompter** to paste a script and choose manual or
+timed scrolling. Drag the lower handle to resize the reading area. Timed
+scrolling follows the take and pauses when recording pauses. The script appears
+only in the camera preview. If a phone call interrupts a take, MyRec pauses
+recording and reacquires the microphone when the route becomes available.
+Tap **Resume recording** once the microphone meter is active.
+
 The editor has separate video and audio tracks. Split, trim, copy, paste, move,
 and arrange clips; add text, images, transitions, color effects, and stabilization.
-Timeline rows adjust automatically: sequential clips share a row, while overlaps
-stay separately selectable. Move offers Selected only, With left, With right,
+Sequential clips share a row. During overlaps, extra tracks appear below the
+primary picture and sound. Move offers Selected only, With left, With right,
 and Both sides; connected neighbors stop at gaps. Drag with edge snapping or
 choose an exact cut, then Done or Cancel. Use Placement to arrange overlapping
 pictures and change their front/back order. Long-press clips to extend a selection.
@@ -48,8 +55,10 @@ The Snap to cuts button remembers its setting. Scrubbing
 snaps to nearby clip edges or bookmarks when released. Selection marks align to
 cuts, quiet waveform points and the 30 fps edit grid; marks within a transition
 align to its join.
-Audio filters run in order. Clip speed preserves pitch; Volume offers separate
-edge fades, and Censor audio replaces selected sound with a generated tone.
+Audio filters run in order. **Speed** preserves pitch from 5% to 1000% on
+picture and independent audio. **Split** uses the stopped timeline time.
+Volume offers separate edge fades, and Censor audio replaces selected sound
+with a generated tone.
 Captions and neural audio restoration work offline after their models have been
 downloaded. Titles and captions share a font library with TTF, OTF, TTC and OTC
 support. Projects retain their fonts through duplication and ZIP transfer, even
@@ -67,6 +76,13 @@ trimmed tracks, can copy media from a selected folder, and can restore the
 complete MyRec edit embedded in its metadata.
 Noise reduction processes complete stereo sources continuously and can resume
 interrupted preparation. Long undo histories load on demand.
+
+Open **Tools → AI Server** to enable remote editing on Wi-Fi or Ethernet.
+Copy the connection instructions to a computer on the same network and
+approve its request on the phone. The API supports timeline inspection,
+rendered previews, project copies, edit drafts, and commits that can be undone
+in one step. Tap the connection indicator to disconnect. Leaving the editor
+for the recorder or backgrounding the app closes the session.
 
 Export writes H.264 SDR or, on capable devices, HEVC 10-bit HLG with
 AAC audio to `Movies/MyRec`. HDR and Log editing use half-float working images;

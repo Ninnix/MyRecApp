@@ -29,6 +29,7 @@ class LiveMicrophone(
     @Volatile var requested: AudioDeviceInfo? = null
         private set
     private var source = MediaRecorder.AudioSource.CAMCORDER
+    @Volatile private var starting = false
     val running get() = input?.recordingState == AudioRecord.RECORDSTATE_RECORDING
     val sessionId get() = input?.audioSessionId
     val configuration get() = if (Build.VERSION.SDK_INT >= 29) input?.activeRecordingConfiguration else null
@@ -49,6 +50,7 @@ class LiveMicrophone(
 
     fun start(device: AudioDeviceInfo?, source: Int) {
         if (closed) return
+        if (starting && this.source == source && requested?.id == device?.id) return
         if (running && this.source == source) {
             if (requested?.id != device?.id || actual?.id != device?.id) {
                 check(input?.setPreferredDevice(device) == true) { "The selected microphone could not be requested" }
@@ -60,9 +62,11 @@ class LiveMicrophone(
         val ticket = synchronized(stateLock) {
             this.source = source
             requested = device
+            starting = true
             ++generation
         }
         worker.execute {
+            if (ticket != generation || closed) return@execute
             var record: AudioRecord? = null
             var routing: AudioRouting.OnRoutingChangedListener? = null
             var problem: Throwable? = null
@@ -91,6 +95,7 @@ class LiveMicrophone(
                 synchronized(stateLock) {
                     if (ticket != generation || closed) return@execute
                     input = current
+                    starting = false
                 }
                 routing = AudioRouting.OnRoutingChangedListener { route ->
                     val reported = route.routedDevice ?: routedInput(current, configuration)
@@ -159,6 +164,7 @@ class LiveMicrophone(
                 problem = e
             } finally {
                 synchronized(stateLock) {
+                    if (ticket == generation) starting = false
                     if (input === record) { input = null; actual = null }
                 }
                 routing?.let { listener -> runCatching { record?.removeOnRoutingChangedListener(listener) } }
@@ -174,6 +180,7 @@ class LiveMicrophone(
     fun stop() {
         val old = synchronized(stateLock) {
             generation++
+            starting = false
             input.also { input = null; actual = null; readings.reset() }
         }
         runCatching { old?.stop() }

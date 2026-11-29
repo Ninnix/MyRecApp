@@ -38,6 +38,25 @@ fun main() {
     BackgroundTests.run(::test)
     FrameEffectsTests.run(::test)
     ExistingEffectsTests.run(::test)
+    test("precise cuts and speed edits preserve the stopped clock and the scope of a range") {
+        val editor = fixture()
+        val stopped = 2.014875
+        check(editor.split(stopped))
+        near(editor.project.clips[0].end, stopped)
+        near(editor.project.clips[1].sourceIn, stopped)
+        editor.range = 3.0..4.0
+        editor.setRate(.05)
+        val changed = editor.project.clips.single { it.rate == .05 }
+        near(changed.sourceIn, 3.0)
+        near(changed.sourceOut, 4.0)
+        near(changed.duration, 20.0)
+        editor.undo()
+        editor.clearSelection()
+        editor.selected.add(editor.project.clips[1].id)
+        editor.setRate(10.0)
+        near(editor.project.clips[1].duration, (10 - stopped) / 10)
+        check(timeLabel(59.9999) == "1:00.00")
+    }
     test("ranged grading leaves linked cuts intact and preserves the original grade outside the range") {
         val first=Clip(path="first.mp4",sourceOut=4.0,effects=mutableListOf(
             Effect(kind="Color LUTs",values=mutableMapOf("lut" to "Warm"))))
