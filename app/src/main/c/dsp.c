@@ -164,6 +164,17 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_noiseFree(JNIEnv *env, jobject 
     (void)env; (void)self;
     if (handle && rn_destroy) rn_destroy((void *)(intptr_t)handle);
 }
+JNIEXPORT jfloat JNICALL Java_org_myrec_app_Native_speechProbability(JNIEnv *env, jobject self,
+    jlong handle, jfloatArray input) {
+    (void)self;
+    if (!handle || !rn_process || (*env)->GetArrayLength(env, input) != 480) return 0;
+    float samples[480], output[480];
+    (*env)->GetFloatArrayRegion(env, input, 0, 480, samples);
+    if ((*env)->ExceptionCheck(env)) return 0;
+    for (int i = 0; i < 480; i++) samples[i] *= 32768;
+    return rn_process((void *)(intptr_t)handle, output, samples);
+}
+
 JNIEXPORT jfloatArray JNICALL Java_org_myrec_app_Native_noiseProcess(JNIEnv *env, jobject self,
     jlong handle, jfloatArray input) {
     (void)self;

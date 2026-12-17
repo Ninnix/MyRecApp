@@ -24,6 +24,50 @@ object EffectAuditTests {
         fun difference(a: Bitmap,b: Bitmap)=pixels(a).zip(pixels(b)).count { (a,b) -> a!=b }
         fun linear(v: Int): Double { val x=v/255.0;return if (x<=.04045) x/12.92 else ((x+.055)/1.055).pow(2.4) }
         fun encoded(v: Double)=((if (v<=.0031308) v*12.92 else 1.055*v.pow(1/2.4)-.055)*255).roundToInt().coerceIn(0,255)
+        test("locked scene swatches survive source changes and Bayer modes differ") {
+            val fx=Effect(kind="Quantization",values=mutableMapOf("colors" to "4","smoothing" to "0"))
+            val original=pattern()
+            val swatches=Quantization.sample(original,fx)
+            check(Quantization.colors(swatches)!!.size==4)
+            fx.values["lockedColors"]=swatches
+            val modes=(0..2).map { mode ->
+                val copy=original.copy(Bitmap.Config.ARGB_8888,true)
+                fx.values["dither"]=mode.toString()
+                Quantization.apply(copy,fx,1f)
+                check(pixels(copy).all { (it and 0xffffff) in Quantization.colors(swatches)!! })
+                copy
+            }
+            check(difference(modes[0],modes[1])>0 && difference(modes[1],modes[2])>0)
+            modes.forEach { it.recycle() };original.recycle()
+        }
+        test("disparity drives oval bokeh in preview and export while preserving the subject") {
+            val file=File(root,"disparity.mp4")
+            i.context.assets.open(file.name).use { input -> file.outputStream().use { input.copyTo(it) } }
+            check(Mp4Audio.depth(file)==Mp4Audio.Depth(2,1,true))
+            val fx=Effect.create("Widescreen 1953")
+            fx.setNumber("flares",0f)
+            val p=Project(width=160,height=90,fps=15,clips=mutableListOf(
+                Clip(path=file.path,sourceOut=1.0,audio=false,effects=mutableListOf(fx))))
+            Frames().use { frames ->
+                val before=frames.render(p,.2,160,90)
+                fx.values["ovalBokeh"]="1"
+                val after=frames.render(p,.2,160,90)
+                fun changes(area: IntRange)=area.sumOf { x -> (18..71).count { y -> before.getPixel(x,y)!=after.getPixel(x,y) } }
+                check(changes(55..105)==0 && changes(0..40)>150)
+                val movie=File(root,"bokeh.mp4")
+                Export(a.audioCache).run(p,movie,160,90) {}
+                check(Mp4Audio.depth(movie)==null)
+                VideoDecoder(movie.path).use { decoder ->
+                    val exported=decoder.frame(.2,160,90) ?: error("No exported depth frame")
+                    fun errorFrom(source: Bitmap)=(0..42).sumOf { x -> (18..71).sumOf { y ->
+                        abs(Color.green(source.getPixel(x,y))-Color.green(exported.getPixel(x,y)))
+                    } }
+                    check(errorFrom(after)<errorFrom(before))
+                    exported.recycle()
+                }
+                before.recycle();after.recycle()
+            }
+        }
         test("Gaussian blur has visible adjustable strength exact neutral bypass and linear intensity") {
             val source=pattern();val full=source.copy(Bitmap.Config.ARGB_8888,true);val half=source.copy(Bitmap.Config.ARGB_8888,true)
             Native.frameBlur(full,1f,2f);Native.frameBlur(half,.5f,2f)

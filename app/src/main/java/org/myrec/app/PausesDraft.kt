@@ -34,29 +34,43 @@ class PausesDraft(source: Editor) {
     @Volatile var cancelled = false
 
     fun analyze(cache: AudioCache, progress: (Float) -> Unit) {
-        val waves = mutableMapOf<String, List<Float>>()
+        val waves = mutableMapOf<String, Pair<List<Float>, ByteArray>>()
         val analyzed = mutableMapOf<String, PauseReview>()
         for ((index, clip) in clips.withIndex()) {
             if (cancelled) throw InterruptedIOException("Pause analysis cancelled")
-            val levels = waves.getOrPut(clip.path) {
+            val (levels, speech) = waves.getOrPut(clip.path) {
                 val values = mutableListOf<Float>()
-                RandomAccessFile(cache.get(clip.path) { cancelled }, "r").use { input ->
-                    val bytes = ByteArray(480 * 8)
-                    while (input.filePointer < input.length()) {
-                        if (cancelled) throw InterruptedIOException("Pause analysis cancelled")
-                        val count = min(bytes.size.toLong(), input.length() - input.filePointer).toInt()
-                        input.readFully(bytes, 0, count)
-                        val pcm = ByteBuffer.wrap(bytes, 0, count).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-                        var sum = 0.0
-                        while (pcm.hasRemaining()) { val v = pcm.get().toDouble(); sum += v * v }
-                        values.add(sqrt(sum / (count / 4)).toFloat())
+                val state = if (reviews.values.any { it.automatic }) Native.noiseCreate() else 0L
+                val probabilities = java.io.ByteArrayOutputStream()
+                val mono = FloatArray(480)
+                try {
+                    RandomAccessFile(cache.get(clip.path) { cancelled }, "r").use { input ->
+                        val bytes = ByteArray(480 * 8)
+                        while (input.filePointer < input.length()) {
+                            if (cancelled) throw InterruptedIOException("Pause analysis cancelled")
+                            val count = min(bytes.size.toLong(), input.length() - input.filePointer).toInt()
+                            input.readFully(bytes, 0, count)
+                            val pcm = ByteBuffer.wrap(bytes, 0, count).order(ByteOrder.LITTLE_ENDIAN)
+                            var sum = 0.0
+                            for (i in 0 until count/8) {
+                                val l = pcm.float
+                                val r = pcm.float
+                                sum += l*l+r*r
+                                mono[i] = (l+r)*.5f
+                            }
+                            values.add(sqrt(sum / (count / 4)).toFloat())
+                            if (state != 0L) {
+                                mono.fill(0f,count/8)
+                                probabilities.write((Native.speechProbability(state,mono)*255).roundToInt().coerceIn(0,255))
+                            }
+                        }
                     }
-                }
-                values
+                } finally { if (state != 0L) Native.noiseFree(state) }
+                values to probabilities.toByteArray()
             }
             val settings = reviews.getValue(clip.id)
             val key = "${clip.path}:${clip.sourceIn}:${clip.sourceOut}:${clip.copy(pauses = null, frozen = null).playbackSpans}:${settings.copy(candidates = emptyList())}"
-            reviews[clip.id] = analyzed.getOrPut(key) { PauseDetector.detect(levels, .01, clip, settings) }
+            reviews[clip.id] = analyzed.getOrPut(key) { PauseDetector.detect(levels, .01, clip, settings, speech) }
             progress((index + 1f) / clips.size)
         }
     }

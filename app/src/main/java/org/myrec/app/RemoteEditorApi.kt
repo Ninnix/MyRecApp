@@ -135,7 +135,7 @@ internal class RemoteEditorApi(private val activity: MainActivity, original: Pro
                 }
             return remoteJson("id" to if (sound) clip.remoteAudioId() else clip.id, "source" to RemoteEditorMedia.sourceId(clip),
                 "start" to clip.start, "end" to clip.end, "layer" to clip.track, "rate" to clip.rate,
-                "db" to clip.gainDb, "muted" to (clip.gainDb <= -60), "link" to clip.link, "runs" to JSONArray(runs))
+                "db" to clip.volumeDb, "muted" to (clip.gainDb <= -60), "link" to clip.link, "runs" to JSONArray(runs))
         }
         fun ids(clips: List<Clip>) = clips.flatMap { clip -> listOfNotNull(clip.id.takeIf { clip.video }, clip.remoteAudioId().takeIf { clip.audio }) }
         fun region(id: String, item: String, tool: String, label: String, start: Double, end: Double) =

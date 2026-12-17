@@ -57,7 +57,7 @@ object PauseDetector {
         return max(-56.0, min(-27.0, min(floor + 8, speech - 18))).roundToInt().toDouble()
     }
 
-    fun detect(levels: List<Float>, step: Double, clip: Clip, settings: PauseReview): PauseReview {
+    fun detect(levels: List<Float>, step: Double, clip: Clip, settings: PauseReview, speech: ByteArray? = null): PauseReview {
         require(step > 0 && step.isFinite() && levels.all { it.isFinite() && it >= 0 })
         val db = threshold(levels, step, settings)
         val threshold = 10.0.pow(db / 20)
@@ -66,15 +66,44 @@ object PauseDetector {
         val result = mutableListOf<PauseCandidate>()
         val clock = clip.copy(pauses = null, frozen = null,
             sourceIn = min(clip.sourceIn, settings.analyzed.start), sourceOut = max(clip.sourceOut, settings.analyzed.end))
-        var begin: Int? = null
-        fun close(end: Int) {
-            val start = begin ?: return
-            begin = null
+        var voiced = 0
+        val dialogue = settings.automatic && speech?.size == levels.size && (first until last).any {
+            voiced = if ((speech[it].toInt() and 255) >= 179) voiced + 1 else 0
+            voiced * step >= .16
+        }
+        val noise = min(.177828, threshold*3.981072)
+        fun append(start: Int, end: Int) {
             if (clock.timelineOffset(end * step) - clock.timelineOffset(start * step) >= settings.minimum - .000001)
                 result.add(PauseCandidate(raw = SourceInterval(start * step, min(settings.analyzed.end, end * step))))
         }
+        var begin = -1
+        fun close(end: Int) {
+            val start = begin
+            begin = -1
+            if (start < 0) return
+            val gap = levels.subList(start,end)
+            if (!dialogue || gap.size < 5 || gap.none { it > threshold }) return append(start,end)
+            // Protect weak word onsets that RNNoise missed. A single spike is not a syllable.
+            val rise = max(threshold,gap.sorted()[gap.size/2]*2.23872)
+            var cursor = start
+            var count = 0
+            for (i in start until end+2) {
+                if (i < end && levels[i] > rise) count++
+                if (i >= start+5 && levels[i-5] > rise) count--
+                if (count >= 3) {
+                    if (cursor < i-2) append(cursor,i-2)
+                    cursor = i-1
+                }
+            }
+            if (cursor < end) append(cursor,end)
+        }
         for (i in first until last) {
-            if (levels[i] <= threshold) { if (begin == null) begin = i } else close(i)
+            val level = levels[i]
+            val probability = if (dialogue) speech!![i].toInt() and 255 else 255
+            // A classifier can retain voice confidence into digital silence.
+            val quiet = if (!dialogue || level==0f) level <= threshold else
+                level <= threshold && probability < 102 || level <= noise && probability < 31
+            if (!quiet) close(i) else if (begin < 0) begin = i
         }
         close(last)
         return settings.copy(thresholdDb = db, candidates = result)

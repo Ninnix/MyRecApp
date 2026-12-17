@@ -125,7 +125,9 @@ data class Clip(
     var photo: Boolean = false,
     val bookmarks: MutableList<SourceBookmark> = mutableListOf(),
     var speedId: String? = null,
+    var mutedGainDb: Float? = null,
 ) {
+    val volumeDb get()=if (gainDb<=-60f) mutedGainDb ?: gainDb else gainDb
     val speedEditId: String?
         get() = if (frozen == null && abs(rate - 1) > .000001)
             speedId ?: UUID.nameUUIDFromBytes("$id:speed".toByteArray()).toString() else null
@@ -725,6 +727,26 @@ class Editor(var project: Project = Project()) {
             if (clip.id in selected) selected.add(right.id)
         }
         return created
+    }
+
+    fun trimEdges(id: String, from: Double, to: Double) {
+        val clip = project.clips.single { it.id==id }
+        require(from>=clip.start && to<=clip.end && to-from>=1.0/project.fps-.000001)
+        if (from==clip.start && to==clip.end) return
+        val ids = TimelineMove.linked(project,setOf(id)).toMutableSet()
+        require(project.clips.filter { it.id in ids }.all {
+            abs(it.start-clip.start)<.00001 && abs(it.end-clip.end)<.00001
+        }) { "Unlink tracks with different edges before trimming" }
+        change {
+            ids.addAll(splitAt(to,ids,precise=true).values)
+            ids.addAll(splitAt(from,ids,precise=true).values)
+            val removed=project.clips.filter { it.id in ids && (it.start>=to-.000001 || it.end<=from+.000001) }.map { it.id }.toSet()
+            project.clips.removeAll { it.id in removed }
+            project.transitions.removeAll { it.leftId in removed || it.rightId in removed }
+            clearSelection()
+            selected.addAll(ids-removed)
+            cursor=from
+        }
     }
 
     fun split(at: Double = cursor): Boolean {
@@ -1548,8 +1570,7 @@ class Editor(var project: Project = Project()) {
     }
 
     fun setGain(db: Float) {
-        val items = targets()
-        change { items.forEach { it.gainDb = db.coerceIn(-60f, 24f) } }
+        AudioEditsDraft(this).apply { gain(db) }.commit(this)
     }
 
     internal fun speedTargets(existing: String? = null, owner: String? = null): List<Clip> {

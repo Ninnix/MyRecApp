@@ -61,7 +61,12 @@ class EditorView(
     private var longPressed = false
     private val longPress = Runnable {
         val clip = gestureClip
-        if (!moved && !moving && previewBounds.contains(downX,downY)) {
+        val chip = hits.lastOrNull { (r,id) -> id.startsWith("effect:") && r.contains(downX,downY) }
+        if (!moved && !moving && chip!=null) {
+            longPressed=true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            action("timing:"+chip.second.substringAfter(':'))
+        } else if (!moved && !moving && previewBounds.contains(downX,downY)) {
             bitmap?.let {
                 longPressed=true
                 performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -72,7 +77,9 @@ class EditorView(
             longPressed=true;performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);action("bookmarks")
         } else if (!moved && !moving && clip != null && editor.range == null && editor.mark == null) {
             longPressed = true
-            editor.toggleSelection(clip)
+            if (min(abs(xFor(clip.start)-downX),abs(xFor(clip.end)-downX))<7f &&
+                (clip.duration*pointsPerSecond)>24) action("trim:"+clip.id)
+            else editor.toggleSelection(clip)
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         }
     }
@@ -101,7 +108,20 @@ class EditorView(
     private var downChipScroll = 0f
     private var chipBounds = RectF()
     private var downGain = 0f
-    private var gainChanged = false
+    private var gainDraft: AudioEditsDraft? = null
+    var onGainPreview: (Project?) -> Unit = {}
+
+    private fun finishGain(commit: Boolean) {
+        val draft = gainDraft ?: return
+        gainDraft = null
+        try {
+            if (commit && draft.clips.any { it.gainDb != downGain } &&
+                editor.project.clips.any { it === gestureClip }) draft.commit(editor)
+        } finally {
+            onGainPreview(null)
+            invalidate()
+        }
+    }
     private var audioGesture = false
     private var rangeHandle = 0
     private var lastPlayTap = 0L
@@ -166,6 +186,11 @@ class EditorView(
 
     private fun activate(id: String) {
         when {
+            id.startsWith("insert:") -> {
+                editor.clearSelection()
+                seek(id.substringAfter(':').toDouble())
+                action("addVideo")
+            }
             id == "resetPreviewZoom" -> { inspection.reset(); onInspection(1f) }
             id == "preview" -> action("play")
             id == "moveChoose" -> pickingMoveBoundary = true
@@ -867,6 +892,8 @@ class EditorView(
                     val audioTop = top + 1
                     val mid = (audioTop + bottom) / 2
                     val wave = index.waves[clip.path]
+                    val edited = wave==null || wave.isEmpty() || clip.rate!=1.0 || clip.pauses!=null || clip.fadeIn!=null || clip.fadeOut!=null || clip.censors.isNotEmpty() ||
+                        clip.effects.any { it.enabled && (it.kind in Effects.audio || it.kind in TimeEffects.kinds) }
                     p.color = cyan
                     p.strokeWidth = 0.8f
                     val gain = if (clip.gainDb<=-60f) 0f else 10f.pow(clip.gainDb / 20)
@@ -884,12 +911,13 @@ class EditorView(
                             if (i >= 0)
                                 min(1f, sqrt(wave!![i]*gain)) * (clipR.bottom - audioTop) / 2
                             else 0.6f
-                        val signed=if (span<=2.0 && wave?.isNotEmpty()==true) index.waveDetail(clip.path,source) else null
+                        val local=start+(x-timeline.left)/timeline.width()*span-clip.start
+                        val signed=if (edited || span<=2.0) index.waveform(clip,local,span<=2.0) else null
                         if (signed==null) c.drawLine(x,mid-amplitude,x,mid+amplitude,p)
                         else {
                             val height=(clipR.bottom-audioTop)/2
-                            val low=sqrt((-signed.first*gain).coerceIn(0f,1f))*height
-                            val high=sqrt((signed.second*gain).coerceIn(0f,1f))*height
+                            val low=sqrt((-signed.first).coerceIn(0f,1f))*height
+                            val high=sqrt((signed.second).coerceIn(0f,1f))*height
                             c.drawLine(x,mid-high,x,mid+low,p)
                         }
                         x += 1f
@@ -946,6 +974,17 @@ class EditorView(
             c.drawLine(x, timeline.top + 15, x, timeline.bottom, p)
             icon(c, "bookmark", x, timeline.top + 10, 4f, yellow)
         }
+        if (!moving && editor.range==null && editor.mark==null) {
+            for (time in insertionSites()) {
+                val x=xFor(time)
+                if (x !in timeline.left..timeline.right) continue
+                val center=x.coerceIn(timeline.left+7,timeline.right-7)
+                val box=RectF(center-7,timeline.top,center+7,timeline.top+14)
+                rect(c,box,Color.rgb(52,54,59),6f)
+                text(c,"+",center,timeline.top+11,12f,Color.WHITE,Paint.Align.CENTER)
+                hit(box,"insert:$time")
+            }
+        }
         editor.range?.let { r ->
             val rr = RectF(xFor(r.start), timeline.top + 16, xFor(r.endInclusive), timeline.bottom)
             rect(c, rr, Color.argb(55, 255, 212, 0))
@@ -987,8 +1026,8 @@ class EditorView(
             RectF(timeline.right - 32, timeline.top + 13, timeline.right, timeline.top + 45),
             "scale",
         )
-        if (gainChanged) {
-            val gain = gestureClip?.gainDb ?: 0f
+        gainDraft?.let { draft ->
+            val gain = draft.clips.firstOrNull()?.gainDb ?: 0f
             val r =
                 RectF(
                     timeline.centerX() - 30,
@@ -1018,6 +1057,11 @@ class EditorView(
                 ?: editor.project.clips.filter { it.path == path }.maxOfOrNull { it.sourceOut }
                 ?: 1.0,
         )
+
+    private fun insertionSites(): List<Double> {
+        val picture=TimelineRules.union(editor.project.clips.filter { it.video }.map { TimelineSpan(it.start,it.end) })
+        return (listOf(0.0)+picture.map { it.end }).distinct()
+    }
 
     private fun xFor(t: Double) = timeline.left + ((t - start) / span * timeline.width()).toFloat()
 
@@ -1105,7 +1149,7 @@ class EditorView(
                     .flatMap { clip ->
                         clip.effects.filter { it.active(editor.cursor - clip.start) }
                     }
-                    .distinctBy { it.kind }
+                    .distinctBy { it.id }
             val left = if (landscape) timeline.left + 4 else 8f
             val right = if (landscape) timeline.right else bw - 8f
             chipScroll = chipScroll.coerceIn(0f, chipLimit)
@@ -1205,14 +1249,14 @@ class EditorView(
                 downSpan = span
                 scrubbing = false
                 downChipScroll = chipScroll
-                gainChanged = false
+                finishGain(false)
                 gestureClip = clipAt(x, y)
                 audioGesture = slotAt(x, y)?.audio == true
                 downMoveOffset = editor.move?.offset ?: 0.0
                 downLaneScroll = laneScroll
                 longPressed = false
                 removeCallbacks(longPress)
-                if (!moving && (timeline.contains(x,y) || previewGesture &&
+                if (!moving && (chipBounds.contains(x,y) || timeline.contains(x,y) || previewGesture &&
                         hits.none { (rect,id) -> id!="preview" && rect.contains(x,y) }))
                     postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                 downGain = gestureClip?.gainDb ?: 0f
@@ -1269,13 +1313,13 @@ class EditorView(
                         !scrubbing && !moving && abs(dy) > abs(dx) * 1.4f && audioGesture && gestureClip?.audio == true
                     ) {
                         scrubbing = false
-                        if (!gainChanged) {
-                            if (gestureClip!!.id !in editor.selected) editor.select(gestureClip!!)
-                            gainChanged = true
-                        }
-                        gestureClip!!.gainDb = (downGain - dy * 0.25f).coerceIn(-60f, 24f)
+                        val draft = gainDraft ?: AudioEditsDraft(editor, gestureClip!!.id).also { gainDraft = it }
+                        val value = (downGain - dy * .25f).coerceIn(-60f, 24f)
+                        draft.gain(if (abs(value) < .35f) 0f else value)
+                        onGainPreview(draft.snapshot())
                         invalidate()
                     } else {
+                        finishGain(false)
                         scrubbing = true
                         onScrub(scrubTime(x))
                         invalidate()
@@ -1286,11 +1330,8 @@ class EditorView(
                 removeCallbacks(longPress)
                 if (longPressed) return true
                 if (pinch.isInProgress) return true
-                if (gainChanged) {
-                    val value = gestureClip!!.gainDb
-                    gestureClip!!.gainDb = downGain
-                    gainChanged = false
-                    editor.setGain(value)
+                if (gainDraft != null) {
+                    finishGain(true)
                     return true
                 }
                 if (moved && moving) {
@@ -1343,11 +1384,13 @@ class EditorView(
                 performClick()
             }
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> {
+                finishGain(false)
                 removeCallbacks(longPress)
                 moved = true
                 panAnchored = false
             }
             MotionEvent.ACTION_CANCEL -> {
+                finishGain(false)
                 removeCallbacks(longPress)
                 finishScrub()
                 if (moving && moved && gestureClip?.id in editor.selected)
@@ -1416,7 +1459,10 @@ class EditorView(
                 "preview" -> "${inspection.zoom}×"
                 else -> null
             }
-            add(EditorAccessibility.Item("control:$id", label(id), box, value, click = { activate(id) }))
+            if (id.startsWith("insert:")) {
+                val time = id.substringAfter(':').toDouble()
+                add(EditorAccessibility.Item(id, "Insert video at ${timeLabel(time)}", box, click = { activate(id) }))
+            } else add(EditorAccessibility.Item("control:$id", label(id), box, value, click = { activate(id) }))
         }
         if (fullscreen || timeline.isEmpty) return@buildList
         val duration = editor.project.duration
@@ -1451,7 +1497,7 @@ class EditorView(
                     interval + gain, clip.id in editor.selected,
                     click = { editor.select(clip); invalidate() }, longClick = { editor.toggleSelection(clip); invalidate() },
                     range = if (audio) -60f..24f else null, progress = clip.gainDb.coerceIn(-60f, 24f),
-                    adjust = if (audio) ({ value -> editor.change { clip.gainDb = value } }) else null, increment = .5f))
+                    adjust = if (audio) ({ value -> AudioEditsDraft(editor, clip.id).apply { gain(value) }.commit(editor) }) else null, increment = .5f))
             }
         }
         for (transition in editor.project.transitions) {
@@ -1461,17 +1507,6 @@ class EditorView(
                 add(EditorAccessibility.Item("transition:${transition.id}", "${transition.kind} transition", box,
                     timeLabel(transition.cut), abs(transition.cut - editor.cursor) < .001,
                     click = { editor.clearSelection(); seek(transition.cut); action("transition:${transition.id}") }))
-            }
-        }
-        val picture = TimelineRules.union(editor.project.clips.filter { it.video }.map { TimelineSpan(it.start, it.end) })
-        val sites = listOf(0.0) + picture.zipWithNext().map { (left, _) -> left.end } + (picture.lastOrNull()?.end ?: duration)
-        for (time in sites.distinct()) {
-            val x = xFor(time)
-            if (x !in timeline.left..timeline.right) continue
-            bounds(RectF(x - 10, timeline.top, x + 10, timeline.top + 16))?.let { box ->
-                add(EditorAccessibility.Item("insert:$time", "Insert video at ${timeLabel(time)}", box, click = {
-                    editor.clearSelection(); seek(time); action("addVideo")
-                }))
             }
         }
     }

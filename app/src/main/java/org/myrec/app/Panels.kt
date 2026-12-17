@@ -411,7 +411,7 @@ class Panels(private val a: MainActivity) {
                     setText(value(bar.progress / 1000f).toString())
                     setSelectAllOnFocus(true)
                 }
-            android.app.AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
+            android.app.AlertDialog.Builder(a)
                 .setTitle(name.ifEmpty { "Value" })
                 .setView(input)
                 .setNegativeButton("Cancel", null)
@@ -1174,7 +1174,7 @@ class Panels(private val a: MainActivity) {
 
     private fun privacy() {
         val message = a.assets.open("privacy.txt").bufferedReader().use { it.readText() }
-        android.app.AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
+        android.app.AlertDialog.Builder(a)
             .setTitle("Privacy policy")
             .setMessage(message)
             .setPositiveButton("Done", null)
@@ -1357,8 +1357,10 @@ class Panels(private val a: MainActivity) {
         actions.addView(View(a), LinearLayout.LayoutParams(0, 1, 1f))
         actions.addView(
             pill("⇩ Import", Color.rgb(50, 18, 24), RED) {
-                close(false)
-                a.importProject()
+                a.choose("Import", listOf("Videos or photos as a new project", "Project ZIP or timeline")) {
+                    close(false)
+                    if (it == 0) a.importVideo(asProject = true) else a.importProject()
+                }
             },
             LinearLayout.LayoutParams(px(75f), px(28f)),
         )
@@ -1428,7 +1430,7 @@ class Panels(private val a: MainActivity) {
                         setText(project.name)
                         setSelectAllOnFocus(true)
                     }
-                android.app.AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
+                android.app.AlertDialog.Builder(a)
                     .setTitle("Rename project")
                     .setView(input)
                     .setNegativeButton("Cancel", null)
@@ -1646,6 +1648,21 @@ class Panels(private val a: MainActivity) {
         hint(content, "Add media at ${timeLabel(editor.cursor)}")
         toolsGrid(content,listOf("Add video","Add audio")) {
             if (it==0) { close();a.importVideo() } else addAudio()
+        }
+        if (editor.project.duration >= 1.0/editor.project.fps) {
+            toolRow(content,"Range","Mark",RED,chevron=true) {
+                val duration=editor.project.duration
+                val range=editor.range
+                val from=range?.start ?: editor.mark ?: 0.0
+                close()
+                a.playback.pause()
+                RangeDialog.show(a,"Range",0.0,duration,from,range?.endInclusive ?: duration) { start,end ->
+                    editor.clearSelection()
+                    editor.range=start..end
+                    a.playback.seek(start)
+                    a.editorView.invalidate()
+                }
+            }
         }
         toolRow(content,"Select cover","Select cover",toolColor("Select cover"),chevron=true) { cover() }
         toolsGrid(content,listOf("Add video layer","Record here","Voiceover here","Transition"),if (landscape) 4 else 2) {
@@ -1921,8 +1938,38 @@ class Panels(private val a: MainActivity) {
         }
             ?: "${editor.targets().size} clip${if(editor.targets().size==1)""else"s"} · ${timeLabel(editor.cursor)}"
 
+    fun effectTiming(id: String) {
+        val clip = editor.project.clips.firstOrNull { c -> c.contains(editor.cursor) && c.effects.any {
+            it.id==id && it.active(editor.cursor-c.start)
+        } } ?: return
+        val fx = clip.effects.first { it.id==id }
+        val range = EffectRange(editor.project,clip,fx)
+        val options = mutableListOf("Edit this part")
+        if (range.shared) options.add("Edit shared effect")
+        if (range.movable) options.add("Move or trim effect")
+        options.addAll(listOf("Go to start","Go to end","Remove this part"))
+        if (range.shared) options.add("Remove shared effect")
+        a.playback.pause()
+        a.choose(fx.kind,options) { choice ->
+            val option=options[choice]
+            when (option) {
+                "Move or trim effect" -> RangeDialog.show(a,fx.kind,0.0,editor.project.duration,range.start,range.end) { from,to ->
+                    range.apply(editor,from,to)
+                }
+                "Go to start" -> a.playback.seek(range.start)
+                "Go to end" -> a.playback.seek(range.end)
+                else -> {
+                    range.select(editor,option.contains("shared"))
+                    if (option.startsWith("Edit")) editExisting(id) else editor.removeEffect(id)
+                    a.editorView.invalidate()
+                }
+            }
+        }
+    }
+
     fun editExisting(id: String) {
-        val fx = editor.project.clips.flatMap { it.effects }.firstOrNull { it.id == id } ?: return
+        val fx = editor.targets().flatMap { it.effects }.firstOrNull { it.id==id }
+            ?: editor.project.clips.flatMap { it.effects }.firstOrNull { it.id == id } ?: return
         when {
             fx.subtitle != null -> reviewSubtitles(SubtitlesDraft(editor))
             Effects.audio.contains(fx.kind) -> audio(fx)
@@ -2776,7 +2823,7 @@ class Panels(private val a: MainActivity) {
                         setText(timeLabel(base + if (start) fx.from else fx.to))
                         setSelectAllOnFocus(true)
                     }
-                android.app.AlertDialog.Builder(a, android.R.style.Theme_Material_Dialog_Alert)
+                android.app.AlertDialog.Builder(a)
                     .setTitle(if (start) "Start" else "End")
                     .setView(input)
                     .setNegativeButton("Cancel", null)
@@ -3386,6 +3433,21 @@ class Panels(private val a: MainActivity) {
             } else hint(parent, "Repeat actual source frames and blend motion within each group. Speed applies to the selection.")
         } else if (FilmColor.definition(fx) != null) {
             val definition = FilmColor.definition(fx)!!
+            if (captureDraft==null && fx.kind=="Widescreen 1953") {
+                val checked=fx.values["ovalBokeh"]=="1"
+                val control=toggle(parent,"Oval bokeh",checked) { enabled ->
+                    if (enabled) fx.values["ovalBokeh"]="1" else fx.values.remove("ovalBokeh")
+                    renderDraft()
+                }
+                control.isEnabled=checked
+                control.alpha=if (checked) 1f else .4f
+                val path=sourceClip()?.takeUnless { it.photo }?.path
+                if (path!=null) a.checkDepth(path) { supported ->
+                    control.isEnabled=supported || checked
+                    control.alpha=if (control.isEnabled) 1f else .4f
+                }
+                hint(parent,"Oval bokeh uses an embedded depth or disparity track to keep the foreground sharp.")
+            }
             if (captureDraft!=null && fx.kind=="Crash Zoom") {
                 button(parent,"Zoom now") { a.triggerZoom() }
                 button(parent,"Return") { a.triggerZoom(true) }
@@ -3747,24 +3809,80 @@ class Panels(private val a: MainActivity) {
                     renderDraft()
                 }
                 label(parent, "Palette")
-                val palettes = listOf("From scene", "Pop 1", "Pop 2", "Pop 3")
-                val palette =
-                    text(
-                        palettes[fx.number("palette").toInt().coerceIn(0, 3)] +
-                            "                       ⌃",
-                        10f,
-                        orange,
-                    )
-                palette.background = shape(Color.rgb(28, 28, 30), 5f)
-                palette.setPadding(px(8f), 0, px(8f), 0)
+                val presets = a.toolLibrary
+                val palettes = Quantization.palettes
+                val palette = text("",10f,orange)
+                fun paletteName() {
+                    val choice = fx.number("palette").toInt().coerceIn(0,4)
+                    val name = if (choice==4) fx.values["paletteName"] ?: "Saved" else palettes[choice]
+                    palette.text = "$name                       ⌃"
+                }
+                paletteName()
+                fun saved(name: String, colors: String) {
+                    fx.values["savedColors"] = colors
+                    fx.values["paletteName"] = name
+                    fx.values["palette"] = "4"
+                    paletteName()
+                    renderDraft()
+                }
+                fun sample(): String? {
+                    fx.values["lockedColors"]?.let { return it }
+                    val image = bitmap ?: a.editorView.bitmap
+                    if (image==null || image.isRecycled) {
+                        a.message("Wait for a preview frame")
+                        return null
+                    }
+                    return Quantization.sample(image,fx)
+                }
+                palette.background = shape(Color.rgb(28,28,30),5f)
+                palette.setPadding(px(8f),0,px(8f),0)
                 palette.setOnClickListener {
-                    a.choose("Palette", palettes, fx.number("palette").toInt(), palette) {
-                        fx.values["palette"] = it.toString()
-                        palette.text = palettes[it] + "                       ⌃"
-                        renderDraft()
+                    if ("lockedColors" in fx.values) {
+                        a.message("Unlock the palette before switching colors")
+                        return@setOnClickListener
+                    }
+                    a.choose("Palette",palettes,fx.number("palette").toInt(),palette) { choice ->
+                        if (choice==4) {
+                            val items = presets.all.keys.filter { it.startsWith("palette:") }.map { it.removePrefix("palette:") }.sorted()
+                            if (items.isEmpty()) a.message("Save a palette from a preview first")
+                            else a.choose("Saved palettes",items) { i ->
+                                val name = items[i]
+                                presets.getString("palette:$name",null)?.let { saved(name,it) }
+                            }
+                        } else {
+                            fx.values["palette"]=choice.toString()
+                            paletteName()
+                            renderDraft()
+                        }
                     }
                 }
-                add(parent, palette, 32f)
+                add(parent,palette,32f)
+                button(parent,"Save palette",orange) {
+                    val colors=sample() ?: return@button
+                    val name=EditText(a).apply { hint="Palette name"; setSingleLine() }
+                    android.app.AlertDialog.Builder(a).setTitle("Save palette").setView(name)
+                        .setNegativeButton("Cancel",null).setPositiveButton("Save") { _,_ ->
+                            val key=name.text.toString().trim().take(64)
+                            if (key.isEmpty() || presets.contains("palette:$key")) a.message("Choose a new palette name")
+                            else {
+                                presets.edit().putString("palette:$key",colors).apply()
+                                saved(key,colors)
+                            }
+                        }.show()
+                }
+                val lock=button(parent,if ("lockedColors" in fx.values) "Unlock palette" else "Lock palette",orange) {}
+                lock.setOnClickListener {
+                    if (fx.values.remove("lockedColors")==null) {
+                        fx.values["lockedColors"]=sample() ?: return@setOnClickListener
+                        lock.text="Unlock palette"
+                    } else {
+                        fx.values.remove("thresholds")
+                        lock.text="Lock palette"
+                    }
+                    lock.contentDescription=lock.text
+                    renderDraft()
+                }
+                hint(parent,"Lock keeps the current colors through scene changes. Unlock before switching palettes.")
                 space(parent, 7f)
                 slider(
                     parent,
@@ -3778,8 +3896,18 @@ class Panels(private val a: MainActivity) {
                     fx.values["smoothing"] = it.toString()
                     renderDraft()
                 }
-                toggle(parent, "Dithering", fx.number("dither") == 1f) {
-                    fx.values["dither"] = if (it) "1" else "0"
+                val patterns=Quantization.dithering
+                val dithering=button(parent,"Dithering · "+patterns[fx.number("dither").toInt().coerceIn(0,2)],orange) {}
+                dithering.setOnClickListener {
+                    a.choose("Dithering",patterns,fx.number("dither").toInt(),dithering) {
+                        fx.values["dither"]=it.toString()
+                        dithering.text="Dithering · "+patterns[it]
+                        dithering.contentDescription=dithering.text
+                        renderDraft()
+                    }
+                }
+                toggle(parent,"Face detail",fx.number("faceDetail")==1f) {
+                    fx.values["faceDetail"]=if (it) "1" else "0"
                     renderDraft()
                 }
             }
@@ -4358,7 +4486,6 @@ class Panels(private val a: MainActivity) {
         if (work.clips.isEmpty()) { a.message("Select an audio section first"); return }
         val initial = work.clips.first().gainDb
         var gain = initial
-        var audible = if (initial > -60f) initial else 0f
         var mute: ReferenceToggle? = null
         val body =
             setup(
@@ -4375,11 +4502,10 @@ class Panels(private val a: MainActivity) {
         add(controls, value, 30f)
         space(controls, 14f)
         var bar: SeekBar? = null
-        fun update(level: Float) {
+        fun update(level: Float, changeGain: Boolean=true) {
             gain = level.coerceIn(-60f, 24f)
-            if (gain > -60f) audible = gain
             mute?.checked = gain <= -60f
-            work.gain(gain)
+            if (changeGain) work.gain(gain)
             value.text = "%+.1f dB".format(java.util.Locale.US, gain)
             bar?.progress = ((gain + 60) / 84 * 1000).roundToInt()
             renderDraft()
@@ -4411,7 +4537,10 @@ class Panels(private val a: MainActivity) {
             adjustment.addView(step, LinearLayout.LayoutParams(px(29f), px(25f)))
         }
         add(controls, adjustment, 34f)
-        mute = toggle(controls, "Mute", gain <= -60) { update(if (it) -60f else audible) }
+        mute = toggle(controls, "Mute", gain <= -60) {
+            work.mute(it)
+            update(work.clips.first().gainDb,false)
+        }
         val reset = text("Reset to 0 dB", 10f, RED)
         reset.setOnClickListener { update(0f) }
         add(controls, reset, 30f)

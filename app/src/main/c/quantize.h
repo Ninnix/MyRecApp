@@ -9,5 +9,5 @@ typedef struct {
 } YrQuantizer;
 
 void yr_quantizer_init(YrQuantizer *q, const uint8_t *pixels, int width, int height, int stride,
-                       int count, int palette, int monochrome);
+                       int count, int palette, int monochrome, const int32_t *saved, int length);
 #endif

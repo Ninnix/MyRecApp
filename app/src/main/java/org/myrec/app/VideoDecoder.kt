@@ -9,7 +9,7 @@ import kotlin.math.*
 
 class VideoDecoder(path: String, private val rawColor: Boolean = false, private val linear: Boolean = false,
     private val tenBit: Boolean = false, softwareOnly: Boolean = false, private val surface: Surface? = null,
-    surfaceAspect: Double = 0.0) : Closeable {
+    surfaceAspect: Double = 0.0, private val depthId: Int? = null, depthIndex: Int = 0) : Closeable {
     private val mirrored = SourceMirror.enabled(path)
     private val extractor = MediaExtractor()
     private val codec: MediaCodec
@@ -36,13 +36,14 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
     init {
         val format = try {
             extractor.setDataSource(path)
-            val track =
-            (0 until extractor.trackCount).firstOrNull {
-                extractor
-                    .getTrackFormat(it)
-                    .getString(MediaFormat.KEY_MIME)
-                    ?.startsWith("video/") == true
-            } ?: error("No video track")
+            val videos = (0 until extractor.trackCount).filter {
+                extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/")==true
+            }
+            val track = if (depthId==null) videos.firstOrNull() ?: error("No video track")
+            else videos.firstOrNull {
+                val f=extractor.getTrackFormat(it)
+                if (f.containsKey("track-id")) f.getInteger("track-id")==depthId else videos.getOrNull(depthIndex)==it
+            } ?: error("No decodable depth track")
             extractor.selectTrack(track)
             extractor.getTrackFormat(track)
         } catch (e: Exception) {

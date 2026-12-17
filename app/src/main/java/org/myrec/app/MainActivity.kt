@@ -98,11 +98,13 @@ class MainActivity : Activity() {
         private set
     internal var lastMessage = ""
         private set
+    private var notice: TextView?=null
     private var lastMessageAt = 0L
     private var saveWarning: TextView? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        importAsProject=state?.getBoolean("importAsProject")==true
         pendingTimeline=state?.getString("timelineMediaDocument")?.let(Uri::parse)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.TRANSPARENT
@@ -203,6 +205,7 @@ class MainActivity : Activity() {
             )
         panels = Panels(this)
         editorView.onScrub = playback::scrub
+        editorView.onGainPreview = { playback.previewProject = it }
         editorView.onInspection = { if (!panels.isOpen) playback.inspect(it) }
         editorView.onCopyFrame = ::copyFrame
         root.addView(editorView, FrameLayout.LayoutParams(-1, -1))
@@ -232,6 +235,15 @@ class MainActivity : Activity() {
     }
 
     private fun action(id: String) {
+        if (id.startsWith("timing:")) { panels.effectTiming(id.substringAfter(':')); return }
+        if (id.startsWith("trim:")) {
+            val clip = editor.project.clips.firstOrNull { it.id==id.substringAfter(':') } ?: return
+            playback.pause()
+            RangeDialog.show(this,"Trim clip",clip.start,clip.end,clip.start,clip.end) { from,to ->
+                editor.trimEdges(clip.id,from,to)
+            }
+            return
+        }
         if (id.startsWith("censor:")) { panels.censor(id.substringAfter(':')); return }
         if (id.startsWith("transition:")) {
             editor.project.transitions.firstOrNull { it.id == id.substringAfter(':') }?.let { panels.transition(it.copy()) }
@@ -333,7 +345,7 @@ class MainActivity : Activity() {
                             val original = editor.project.duplicate()
                             val interval = plan.intersection!!
                             linkDialog = AlertDialog.Builder(this).setTitle("Link shared interval?")
-                                .setMessage("Split at ${timeLabel(interval.start)} and ${timeLabel(interval.end)}, then link only the shared interval? Outside parts stay separate. Nothing is moved or deleted.")
+                                .setMessage("Link the picture and sound between ${timeLabel(interval.start)} and ${timeLabel(interval.end)}? MyRec will split both clips at those points and leave the rest separate.")
                                 .setNegativeButton("Cancel", null)
                                 .setPositiveButton("Link intersection") { _, _ ->
                                     try { editor.linkSelection(true, original) }
@@ -393,10 +405,10 @@ class MainActivity : Activity() {
                     editorView.invalidate()
                 }
             "playbackSpeed" ->
-                choose("Playback speed", listOf("0.5×", "1×", "1.5×", "2×", "3×")) {
+                choose("Playback speed", listOf("0.5×", "1×", "1.5×", "2×", "2.5×", "3×")) {
                     val playing = playback.playing
                     playback.pause()
-                    editor.playbackRate = listOf(0.5f, 1f, 1.5f, 2f, 3f)[it]
+                    editor.playbackRate = listOf(0.5f, 1f, 1.5f, 2f, 2.5f, 3f)[it]
                     if (playing) playback.play()
                     editorView.invalidate()
                 }
@@ -855,10 +867,51 @@ class MainActivity : Activity() {
         if (lastMessage == text && SystemClock.elapsedRealtime() - lastMessageAt < 5000) return
         lastMessage = text
         lastMessageAt = SystemClock.elapsedRealtime()
-        Toast.makeText(this, text, Toast.LENGTH_LONG).show()
+        if (isFinishing || isDestroyed || !::root.isInitialized) return
+        notice?.let { root.removeView(it) }
+        val dp=resources.displayMetrics.density
+        fun px(n: Int)=(dp*n).toInt()
+        val label=TextView(this).apply {
+            accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE
+            gravity=Gravity.CENTER
+            setPadding(px(18),px(12),px(18),px(12))
+            setTextColor(Color.WHITE)
+            textSize=14f
+            maxWidth=minOf(px(420),root.width.takeIf { it>0 }?.minus(px(32)) ?: px(340))
+            background=android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius=18*dp
+                setColor(Color.rgb(35,35,37))
+                setStroke(px(1),Color.rgb(65,65,68))
+            }
+            elevation=px(8).toFloat()
+        }
+        notice=label
+        root.addView(label,FrameLayout.LayoutParams(-2,-2,Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM).apply {
+            bottomMargin=px(if (root.width>root.height) 48 else 88)
+        })
+        label.text=text
+        val duration=(2500+text.length*45).coerceIn(4000,12000)
+        val delay=if (Build.VERSION.SDK_INT>=29)
+            getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+                .getRecommendedTimeoutMillis(duration,android.view.accessibility.AccessibilityManager.FLAG_CONTENT_TEXT)
+            else duration
+        label.postDelayed({
+            if (notice===label) {
+                notice=null
+                root.removeView(label)
+            }
+        },delay.toLong())
     }
 
-    fun importVideo(layer: Boolean = false) {
+    fun checkDepth(path: String, result: (Boolean) -> Unit) {
+        worker.execute {
+            val available=Mp4Audio.depth(File(path))!=null
+            ui.post { if (!isDestroyed) result(available) }
+        }
+    }
+
+    fun importVideo(layer: Boolean = false, asProject: Boolean = false) {
+        importAsProject = asProject
         pendingImport = MediaImport(editor.project.id, editor.cursor, layer, false, editor.project.duplicate())
         startActivityForResult(
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -890,11 +943,14 @@ class MainActivity : Activity() {
         }, 23)
     }
 
-    private fun documentName(uri: Uri): String = try {
-        contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-            if (it.moveToFirst()) it.getString(0) else null
-        } ?: "Imported project"
-    } catch (_: Exception) { "Imported project" }
+    private fun documentName(uri: Uri): String {
+        if (uri.scheme=="file") return uri.lastPathSegment ?: "Imported file"
+        return try {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        } catch (_: Exception) { null } ?: "Imported file"
+    }
 
     fun saveDocument(file: File, type: String, name: String = file.name) {
         if (!file.isFile) { message("The original file is missing"); return }
@@ -984,6 +1040,7 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(state: Bundle) {
         pendingTimeline?.let { state.putString("timelineMediaDocument",it.toString()) }
+        state.putBoolean("importAsProject",importAsProject)
         super.onSaveInstanceState(state)
     }
 
@@ -1311,30 +1368,40 @@ class MainActivity : Activity() {
         }
         if (uris.size == 1) { start(uris); return }
         val ordered = uris.toMutableList()
-        val scroll = ScrollView(this)
+        val names=uris.associateWith(::documentName)
+        val dp=resources.displayMetrics.density
+        fun px(n: Int)=(dp*n).toInt()
+        val scroll = ScrollView(this).apply { setPadding(px(16),px(8),px(16),0) }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         scroll.addView(list)
         fun update() {
             list.removeAllViews()
             for ((index, uri) in ordered.withIndex()) {
-                val row = LinearLayout(this)
+                val row = LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL }
                 row.addView(TextView(this).apply {
-                    text = "${index + 1}. ${documentName(uri)}"; setPadding(16, 12, 8, 12)
+                    text = "${index + 1}. ${names.getValue(uri)}"
+                    setPadding(px(8), px(8), px(8), px(8))
+                    setTextColor(Color.WHITE)
+                    maxLines=2
+                    ellipsize=android.text.TextUtils.TruncateAt.END
                 }, LinearLayout.LayoutParams(0, -2, 1f))
-                for (direction in listOf(-1, 1)) row.addView(Button(this).apply {
+                for (direction in listOf(-1, 1)) row.addView(Button(this,null,0,R.style.DialogAction).apply {
+                    textSize=22f
+                    setPadding(0,0,0,0)
                     text = if (direction < 0) "↑" else "↓"
                     contentDescription = "Move item ${index + 1} ${if (direction < 0) "up" else "down"}"
                     isEnabled = index + direction in ordered.indices
+                    alpha=if (isEnabled) 1f else .25f
                     setOnClickListener {
                         val item = ordered.removeAt(index); ordered.add(index + direction, item); update()
                     }
-                }, LinearLayout.LayoutParams(64, -2))
+                }, LinearLayout.LayoutParams(px(48), px(48)))
                 list.addView(row)
             }
         }
         update()
         importDialog = AlertDialog.Builder(this).setTitle("Import order").setView(scroll)
-            .setNegativeButton("Cancel", null).setPositiveButton("Import") { _, _ -> start(ordered.toList()) }
+            .setNegativeButton("Cancel", null).setPositiveButton(if (asProject) "Create project" else "Import") { _, _ -> start(ordered.toList()) }
             .create().also { dialog -> dialog.setOnDismissListener { importDialog = null }; dialog.show() }
     }
 

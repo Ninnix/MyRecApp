@@ -8,6 +8,44 @@ import kotlin.math.abs
 
 object ProcessingTests {
     fun run(test: (String, () -> Unit) -> Unit) {
+        test("caption timing selects its owning sound clip") {
+            val clip=Clip(path="audio",video=false,sourceOut=2.0)
+            val fx=Effect(kind="Text",from=.2,to=1.5)
+            clip.effects.add(fx)
+            val editor=Editor(Project(clips=mutableListOf(clip)))
+            val range=EffectRange(editor.project,clip,fx)
+            check(range.start==.2 && range.end==1.5)
+            range.select(editor,true)
+            check(editor.selected.single()==clip.id)
+        }
+        test("range trim keeps linked sound aligned and restores both edges in one undo") {
+            val video=Clip(path="movie",sourceOut=6.0,start=1.0,audio=false,link=uid())
+            val sound=video.copy(id=uid(),video=false,audio=true,track=1)
+            val editor=Editor(Project(clips=mutableListOf(video,sound)))
+            editor.trimEdges(video.id,2.0,5.0)
+            val parts=editor.project.clips
+            check(parts.size==2 && parts.all { it.sourceIn==1.0 && it.sourceOut==4.0 && it.start==2.0 })
+            check(parts[0].link!=null && parts[0].link==parts[1].link)
+            editor.undo()
+            check(editor.project.clips.size==2 && editor.project.clips.all { it.start==1.0 && it.duration==6.0 })
+        }
+        test("move an effect across a cut and reject collisions without touching the old range") {
+            val fx=Effect(kind="Blur",from=.25,to=.75)
+            val a=Clip(path="a",sourceOut=2.0,effects=mutableListOf(fx))
+            val b=Clip(path="b",sourceOut=2.0,start=2.0)
+            val editor=Editor(Project(clips=mutableListOf(a,b)))
+            EffectRange(editor.project,a,fx).apply(editor,1.5,2.5)
+            val first=a.effects.single()
+            val last=b.effects.single()
+            check(first.id==fx.id && last.id==fx.id && first.from==1.5 && first.to==2.0 && last.from==0.0 && last.to==.5)
+            val range=EffectRange(editor.project,b,last)
+            check(range.shared && range.start==1.5 && range.end==2.5)
+            b.effects.add(Effect(kind="Blur",from=.75,to=1.5))
+            check(runCatching { range.apply(editor,1.5,3.0) }.isFailure)
+            check(a.effects.single()==first && b.effects.first()==last)
+            editor.undo()
+            check(editor.project.clips.first().effects.single()==fx && editor.project.clips.last().effects.isEmpty())
+        }
         fun cube(text: String) = CubeLut.parse(text.trimIndent().toByteArray())
         fun near(a: Float, b: Float) = check(abs(a - b) < .00001f) { "$a != $b" }
         test("speech planning bounds continuous speech and word timing avoids silence") {
@@ -72,6 +110,29 @@ object ProcessingTests {
             val next = draft.snapshot()
             check(next.clips.all { abs(it.duration - 3) < .000001 } && editor.project.clips.all { it.duration == 4.0 })
             draft.commit(editor); editor.undo(); check(editor.project.clips.all { it.duration == 4.0 })
+        }
+        test("voice probability cannot shorten a fully silent pause") {
+            val clip=Clip(path="a",sourceOut=3.0)
+            val rms=List(300) { if (it in 100..199) 0f else .1f }
+            val speech=ByteArray(300) { if (it<112 || it>=200) 240.toByte() else 0 }
+            val review=PauseDetector.detect(rms,.01,clip,PauseReview(analyzed=SourceInterval(0.0,3.0)),speech)
+            check(review.candidates.single().raw==SourceInterval(1.0,2.0))
+        }
+        test("dialogue detection protects quiet speech and unclassified onsets above room tone") {
+            val clip = Clip(path="a", sourceOut=5.0)
+            val settings = PauseReview(analyzed=SourceInterval(0.0,5.0), minimum=.25)
+            val rms = List(500) { when (it) {
+                in 0..79 -> .1f
+                in 80..159 -> .001f
+                in 282..287 -> .009f
+                else -> .003f
+            } }
+            val speech = ByteArray(500) { if (it < 80 || it in 180..209) 220.toByte() else 0 }
+            val review = PauseDetector.detect(rms,.01,clip,settings,speech)
+            check(review.candidates.size == 3)
+            check(review.candidates.none { it.raw.start < 1.95 && it.raw.end > 1.95 || it.raw.start < 2.85 && it.raw.end > 2.85 })
+            val manual = settings.copy(automatic=false,thresholdDb=-52.0)
+            check(PauseDetector.detect(rms,.01,clip,manual,speech).candidates.size == 1)
         }
         test("pause detector uses RMS with reference defaults and adaptive floor") {
             val clip = Clip(path = "a", sourceOut = 4.0)

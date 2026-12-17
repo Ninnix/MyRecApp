@@ -134,7 +134,7 @@ class LiveMicrophone(
                     val preferred = requested?.takeIf {
                         reported == null && source == MediaRecorder.AudioSource.CAMCORDER &&
                             it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC && it.address.isNotEmpty() &&
-                            configuration?.isClientSilenced != true
+                            (Build.VERSION.SDK_INT < 29 || configuration?.isClientSilenced != true)
                     }
                     if (preferred == null) {
                         fallback = null

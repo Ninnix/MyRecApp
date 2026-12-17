@@ -180,7 +180,11 @@ not establish the same color rendering as iOS.
 The editor uses half-float HDR working images. Export offers H.264 SDR and, on
 capable hardware, HEVC 10-bit HLG. A device must expose ten-bit decoder samples
 and recording/encoding support; unsupported paths report the missing capability.
-The original recording stays HDR. Identified native Log capture remains open.
+The original recording stays HDR. Native Log capture remains unverified. On the
+OnePlus 15, switching the vendor Log request through all tested values produced
+the same sensor-pattern output as leaving the request unset, within both standard
+and HLG profiles. Use the Log controls in Color LUTs for imported footage with a
+known encoding.
 
 ## Camera effects
 

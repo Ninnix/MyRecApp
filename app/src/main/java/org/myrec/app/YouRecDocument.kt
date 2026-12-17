@@ -52,6 +52,57 @@ object YouRecDocument {
         return JSONObject().put("id",p.id).put("title",p.id).put("kind",kind).put("value",nativeValue(p.value)).put("animatable",animatable)
             .put("keyframes",JSONArray(p.keyframes.map { JSONObject().put("id",uuid(it.id)).put("time",it.time).put("value",nativeValue(it.value)) }))
     }
+    private fun quantization(fx: Effect, out: JSONObject) {
+        fun colors(list: IntArray) = JSONArray(list.map { rgb ->
+            JSONObject().put("red",(rgb shr 16 and 255)/255.0).put("green",(rgb shr 8 and 255)/255.0).put("blue",(rgb and 255)/255.0)
+        })
+        Quantization.colors(fx.values["savedColors"])?.let { out.put("palette",colors(it)) }
+        Quantization.colors(fx.values["lockedColors"])?.let { list ->
+            val thresholds=fx.values["thresholds"]?.split(',')?.map { it.toDouble() }
+                ?: (1 until list.size).map { it.toDouble()/list.size }
+            require(thresholds.size==list.size-1 && thresholds.all { it in 0.0..1.0 } && thresholds.zipWithNext().all { it.first<=it.second })
+            out.put("lockedPalette",JSONObject().put("colors",colors(list)).put("thresholds",JSONArray(thresholds)))
+        }
+    }
+
+    private fun readQuantization(o: JSONObject, result: Effect) {
+        fun colors(array: JSONArray): String {
+            require(array.length() in 2..16)
+            return objects(array).joinToString("") { rgb ->
+                listOf("red","green","blue").joinToString("") {
+                    val value=rgb.getDouble(it)
+                    require(value in 0.0..1.0)
+                    (value*255).roundToInt().toString(16).padStart(2,'0')
+                }
+            }
+        }
+        o.optJSONArray("palette")?.let { result.values["savedColors"]=colors(it) }
+        o.optJSONObject("lockedPalette")?.let {
+            val thresholds=it.getJSONArray("thresholds")
+            val list=it.getJSONArray("colors")
+            require(thresholds.length()==list.length()-1)
+            val bounds=(0 until thresholds.length()).map { i -> thresholds.getDouble(i) }
+            require(bounds.all { b -> b in 0.0..1.0 } && bounds.zipWithNext().all { pair -> pair.first<=pair.second })
+            result.values["lockedColors"]=colors(list)
+            result.values["thresholds"]=bounds.joinToString(",")
+        }
+        val fields=Quantization.parameters().associateBy { it.id }
+        for (p in objects(o.getJSONArray("parameters"))) {
+            if (array(p,"keyframes").length()!=0) unsupported("animated quantization")
+            val id=p.getString("id")
+            val v=value(p.getJSONObject("value"))
+            require(fields.getValue(id).kind.accepts(v))
+            val key=when(id) { "intensity" -> "strength"; "monochrome" -> "bw"; "dithering" -> "dither"; else -> id }
+            result.values[key]=when(v) {
+                is EffectValue.Number -> v.value.toString()
+                is EffectValue.Toggle -> if (v.value) "1" else "0"
+                is EffectValue.Choice -> (fields.getValue(id).kind as ParameterKind.Picker).values.indexOf(v.value).toString()
+                else -> unsupported("quantization value")
+            }
+        }
+        if (result.values["lockPalette"]!="1") result.values.remove("lockedColors")
+    }
+
     private fun nativeEffect(fx: Effect,clip: Clip): JSONObject {
         if (fx.kind=="Freeze Frame") {
             require(clip.frozen!=null && fx.enabled && fx.from==0.0 && fx.to>=clip.duration && fx.number("pushIn") in 0f.. .15f) { "This held-frame style needs a MyRec ZIP" }
@@ -66,16 +117,24 @@ object YouRecDocument {
                 .put("start",clip.sourceIn).put("end",clip.sourceOut).put("parameters",JSONArray(params.map { parameter(it,it.value,it.id!="hold") }))
         }
         val kind=names[fx.kind] ?: unsupported(fx.kind)
-        if (fx.parameters.isEmpty()) unsupported("legacy ${fx.kind} processing")
+        val quantized=fx.kind=="Quantization"
+        val parameters=if (quantized) Quantization.parameters(fx) else fx.parameters
+        if (parameters.isEmpty()) unsupported("legacy ${fx.kind} processing")
+        if (quantized && (fx.number("animate")!=0f || parameters.any { !it.valid() })) unsupported("animated or invalid quantization")
         if (fx.motion!=null && fx.kind!="Color Correction") unsupported("${fx.kind} pose animation")
         val start=clip.sourceTime(clip.start+fx.from)
         val origin=fx.phase?.origin ?: fx.values["origin"]?.toDoubleOrNull() ?: start
         if (origin<start && fx.from>0) unsupported("scoped ${fx.kind} phase")
-        val defaults=Effect.create(fx.kind).parameters.associateBy { it.id }
+        val defaults=(if (quantized) Quantization.parameters() else Effect.create(fx.kind).parameters).associateBy { it.id }
         val out=JSONObject().put("id",uuid(fx.id)).put("kind",kind).put("enabled",fx.enabled).put("version",1)
             .put("start",min(origin,start)).put("end",if (clip.frozen!=null) clip.sourceOut else clip.sourceTime(clip.start+min(fx.to,clip.duration)))
-            .put("parameters",JSONArray(fx.parameters.map { p -> parameter(p,defaults.getValue(p.id).value,
+            .put("parameters",JSONArray(parameters.map { p -> parameter(p,defaults.getValue(p.id).value,
                 ExistingEffects.animatable(fx.kind,p.id) && !(fx.kind=="Negative Strobe" && p.id in listOf("timedBurst","burstLength"))) }))
+        if (quantized) quantization(fx,out)
+        if (fx.kind=="Widescreen 1953") {
+            val toggle=EffectParameter("ovalBokeh",ParameterKind.Toggle,EffectValue.Toggle(fx.values["ovalBokeh"]=="1"))
+            out.getJSONArray("parameters").put(parameter(toggle,EffectValue.Toggle(false),true))
+        }
         if (fx.to>=clip.duration) fx.values["clockEnd"]?.toDoubleOrNull()?.let { out.put("end",max(it,out.getDouble("end"))) }
         val phase=fx.phase
         if (fx.kind=="Negative Strobe") {
@@ -105,13 +164,18 @@ object YouRecDocument {
             return Effect(id=o.getString("id"),kind=kind,to=clip.duration,values=mutableMapOf("hold" to number("hold").toString(),"pushIn" to number("push").toString(),
                 "style" to choice("style"),"audio" to if (choice("audio")=="Fade out over hold") "Fade out" else choice("audio")))
         }
-        if (o.has("analysisFile") || o.has("analysisDataFile") || o.has("palette") || o.has("lockedPalette")) unsupported("$kind saved analysis")
+        if (o.has("analysisFile") || o.has("analysisDataFile") || kind!="Quantization" && (o.has("palette") || o.has("lockedPalette"))) unsupported("$kind saved analysis")
         val result=Effect.create(kind).copy(id=o.getString("id"),enabled=o.getBoolean("enabled"))
         val parameters=objects(o.getJSONArray("parameters"))
-        for (stored in parameters) {
+        if (kind=="Quantization") readQuantization(o,result)
+        else for (stored in parameters) {
             if (result.parameter(stored.getString("id"))==null && array(stored,"keyframes").length()==0) {
                 val v=value(stored.getJSONObject("value"))
-                if (stored.getString("id")=="intensity" && v==EffectValue.Number(1.0) || kind=="Widescreen 1953" && stored.getString("id")=="ovalBokeh" && v==EffectValue.Toggle(false)) continue
+                if (stored.getString("id")=="intensity" && v==EffectValue.Number(1.0)) continue
+                if (kind=="Widescreen 1953" && stored.getString("id")=="ovalBokeh" && v is EffectValue.Toggle) {
+                    if (v.value) result.values["ovalBokeh"]="1"
+                    continue
+                }
             }
             val p=result.parameter(stored.getString("id")) ?: unsupported("$kind parameter ${stored.getString("id")}")
             p.value=value(stored.getJSONObject("value"));p.keyframes.clear()
@@ -549,9 +613,12 @@ object YouRecDocument {
             if (clip.video) picture.put(JSONObject().put("occurrenceID",uuid(clip.occurrence)).put("start",time(clip.start)).put("content",content(clip,sources.getValue(clip.path),project.width to project.height,shape))
                 .put("layer",clip.track).put("localOrigin",time(0.0)).put("mapping",map))
             if (clip.audio) {
+                require(clip.gainDb.isFinite() && clip.gainDb in -60f..12f && clip.volumeDb in -60f..12f) {
+                    "YouRec supports −60 to +12 dB. An edit or history step exceeds this range. Use a MyRec ZIP to keep the mix."
+                }
                 val audioId=if (clip.video) uuid(clip.id+":audio") else uuid(clip.id)
                 val item=JSONObject().put("id",audioId).put("occurrenceID",uuid(clip.occurrence)).put("sourceID",sources.getValue(clip.path))
-                    .put("start",time(clip.start)).put("mapping",map).put("localOrigin",time(0.0)).put("volumeDB",max(-60f,clip.gainDb)).put("muted",clip.gainDb<=-60).put("enhancements",JSONArray())
+                    .put("start",time(clip.start)).put("mapping",map).put("localOrigin",time(0.0)).put("volumeDB",clip.volumeDb).put("muted",clip.gainDb<=-60).put("enhancements",JSONArray())
                 if (clip.video) { item.put("followsVideo",uuid(clip.id));links.getOrPut(clip.link ?: clip.group) { mutableListOf() }.addAll(listOf(uuid(clip.id),audioId)) }
                 else if (clip.frozen!=null) {
                     val owner=project.clips.singleOrNull { it.video && it.occurrence==clip.occurrence && clip.link!=null && it.link==clip.link && abs(it.start-clip.start)<.00001 && abs(it.duration-clip.duration)<.00001 }
@@ -564,14 +631,7 @@ object YouRecDocument {
                 }
                 clip.fadeIn?.let { item.put("fadeIn",JSONObject().put("seconds",it.seconds).put("elapsed",it.elapsed)) }
                 clip.fadeOut?.let { item.put("fadeOut",JSONObject().put("seconds",it.seconds).put("elapsed",it.elapsed)) }
-                item.put("enhancements",JSONArray(clip.effects.filter { it.kind in Effects.audio }.map { fx ->
-                    val kinds=mapOf("Low-cut filter" to "highPass","Voice EQ" to "equalizer","Output gain" to "gain")
-                    val kind=kinds[fx.kind] ?: unsupported("${fx.kind} inference runtime")
-                    require(AudioFilter.modern(fx)) { "YouRec cannot preserve legacy audio processing" }
-                    JSONObject().put("id",uuid(fx.id+":region")).put("interval",interval(fx.from,min(clip.duration,fx.to)))
-                        .put("effects",JSONArray().put(JSONObject().put("id",uuid(fx.id)).put("kind",kind).put("enabled",fx.enabled).put("implementationVersion",1)
-                            .put("frequency",fx.number("frequency",if (fx.kind=="Low-cut filter") 80f else 1800f)).put("amount",fx.number("gain"))))
-                }))
+                item.put("enhancements",YouRecAudio.regions(clip))
                 item.put("censorRegions",JSONArray(clip.censors.map { r -> JSONObject().put("id",uuid(r.id)).put("interval",interval(r.from,r.to)).put("phaseOrigin",time(r.phaseOrigin))
                     .put("envelopeInterval",interval(r.envelopeFrom,r.envelopeTo)).put("settings",JSONObject().put("frequency",r.settings.frequency).put("levelDB",r.settings.levelDb)
                         .put("waveform",r.settings.waveform.name.lowercase()).put("envelope",r.settings.envelope.name.lowercase())) }))
@@ -730,7 +790,6 @@ object YouRecDocument {
             val picture=if (video) body else objects(array(timeline,"video")).firstOrNull { it.getJSONObject("content").getString("id")==item.optString("followsVideo") }?.getJSONObject("content")
             val speed = body.optJSONObject("speed") ?: picture?.optJSONObject("speed")
             speed?.let { require(it.getDouble("rate") in editSpeed) { "Invalid YouRec speed setting" } }
-            if (source.optJSONArray("videoEffects")?.length()?.let { it>0 }==true) unsupported("captured source processing")
             for ((index,run) in objects(item.getJSONObject("mapping").getJSONArray("runs")).withIndex()) {
                 val from=run.getDouble("sourceStart");val to=run.getDouble("sourceEnd");val duration=seconds(run.getJSONObject("duration"))
                 require(duration>0 && from>=0 && to>=from && to<=source.getDouble("duration")+.001)
@@ -750,6 +809,11 @@ object YouRecDocument {
                     occurrence=item.getString("occurrenceID"),link=membership[owner],photo=source.optBoolean("isStillPhoto",false),
                     gainDb=if (item.optBoolean("muted",false) || !video && run.optBoolean("silent",false) && !continueAudio) -60f else item.optDouble("volumeDB",0.0).toFloat(),frozen=if (hold) FrozenFrame(from,duration,offset) else null,
                     speedId=speed?.getString("id")?.let(::uuid)?.takeUnless { hold })
+                if (!video && item.optBoolean("muted")) {
+                    val level=item.optDouble("volumeDB",0.0).toFloat()
+                    require(level in -60f..12f) { "Invalid muted volume" }
+                    if (level>-60f) c.mutedGainDb=level
+                }
                 require(c.frozen?.valid()!=false && (!hold || from<source.getDouble("duration"))) { "Invalid held-frame clock" }
                 fun active(o: JSONObject)=o.getDouble("start")<(if (hold) from+.0000001 else to) && o.getDouble("end")>from
                 if (video) {
@@ -798,15 +862,14 @@ object YouRecDocument {
                         fx.values["subtitleOwner"]="audio";c.effects.add(fx)
                     }
                     val offset=cursor-seconds(item.getJSONObject("start"))
+                    val usedAudio=c.effects.mapTo(mutableSetOf()) { it.id }
                     for (region in objects(array(item,"enhancements"))) {
                         val span=region.getJSONObject("interval");val lo=max(0.0,seconds(span.getJSONObject("start"))-offset);val hi=min(duration,seconds(span.getJSONObject("end"))-offset)
                         if (hi<=lo) continue
                         for (fx in objects(region.getJSONArray("effects"))) {
-                            require(fx.optInt("implementationVersion",1)==1)
-                            val kind=mapOf("highPass" to "Low-cut filter","equalizer" to "Voice EQ","gain" to "Output gain")[fx.getString("kind")] ?: unsupported("${fx.getString("kind")} inference runtime")
-                            c.effects.add(AudioFilter.effect(kind).copy(id=fx.getString("id"),from=lo,to=hi,enabled=fx.getBoolean("enabled")).apply {
-                                values["frequency"]=fx.getDouble("frequency").toString();values["gain"]=fx.getDouble("amount").toString()
-                            })
+                            val recipe=YouRecAudio.decode(fx,lo,hi)
+                            val id=if (usedAudio.add(recipe.id)) recipe.id else uuid("${recipe.id}:window:${c.effects.size}")
+                            c.effects.add(recipe.copy(id=id))
                         }
                     }
                     for (r in objects(array(item,"censorRegions"))) {
@@ -900,12 +963,23 @@ object YouRecDocument {
     }
     fun capture(clip: Clip,source: String,canvas: Pair<Int,Int> = 1920 to 1080,shape: (String)->Pair<Int,Int> = ProjectStore::shape)=content(clip,source,canvas,shape)
     fun originals(header: JSONObject,paths: Map<String,String>): List<Clip> = objects(header.getJSONArray("sources")).map {
-        if (array(it,"videoEffects").length()>0) unsupported("captured source processing")
         val duration=it.getDouble("duration");require(duration.isFinite() && duration in .000001..604800.0)
         Clip(id=uuid(it.getString("id")+":original"),path=paths.getValue(it.getString("filename")),sourceOut=duration,
             video=!it.optBoolean("audioOnly",false),audio=!it.optBoolean("isStillPhoto",false),photo=it.optBoolean("isStillPhoto",false),
-            bookmarks=objects(array(it,"events")).filter { e -> e.getString("kind")=="bookmark" }.map { e -> SourceBookmark(e.getString("id"),e.getDouble("time"),e.optString("detail")) }.toMutableList())
+            bookmarks=objects(array(it,"events")).filter { e -> e.getString("kind")=="bookmark" }.map { e -> SourceBookmark(e.getString("id"),e.getDouble("time"),e.optString("detail")) }.toMutableList()).also { original ->
+            // The timeline owns its edited copy. Source settings apply only
+            // when reviewing or reinserting the original take.
+            for (recipe in objects(array(it,"videoEffects"))) {
+                val fx=effect(recipe,original)
+                require(fx.from>=0 && fx.from<fx.to && original.effects.none { e -> e.id==fx.id })
+                fx.values["sourceRecipe"]="1"
+                original.effects.add(fx)
+            }
+        }
     }
+
+    fun sourceEffects(clip: Clip)=JSONArray(clip.effects.filter { it.values["sourceRecipe"]=="1" }.map { nativeEffect(it,clip) })
+
     fun materialized(snapshot: JSONObject,header: JSONObject): JSONObject {
         val result=JSONObject(snapshot.toString());val timeline=result.getJSONObject("state").getJSONObject("timeline")
         val ledger=objects(array(header,"captureLedger"));val cursor=result.optInt("captureCursor",0);require(cursor in 0..ledger.size)

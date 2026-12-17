@@ -68,7 +68,9 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_image(JNIEnv *env, jobject self
                                                         jobject bitmap, jint kind,
                                                         jfloat amount, jfloat param,
                                                         jfloat smoothing, jboolean dither,
-                                                        jint palette, jboolean monochrome) {
+                                                        jint palette, jboolean monochrome,
+                                                        jintArray saved, jboolean large,
+                                                        jfloatArray faces) {
     (void)self;
     YrPixels image;
     if (!yr_lock(env, bitmap, &image)) return;
@@ -81,6 +83,10 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_image(JNIEnv *env, jobject self
     if (kind == 5 && smoothing > 0)
         blur_image(&image, (int)(smoothing * 3));
     YrQuantizer quantizer;
+    float boxes[12];
+    int face_count = faces ? (*env)->GetArrayLength(env, faces)/3 : 0;
+    if (face_count > 4) face_count = 4;
+    if (face_count) (*env)->GetFloatArrayRegion(env, faces, 0, face_count*3, boxes);
     if (kind == 5) {
         if (param < 0) palette = 1, param = 5;
         uint8_t *analysis = malloc((size_t)info.width * info.height * 4);
@@ -90,7 +96,11 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_image(JNIEnv *env, jobject self
             for (int ch = 0; ch < 3; ch++) analysis[(y * info.width + x) * 4 + ch] = yr_display(c[ch]);
             analysis[(y * info.width + x) * 4 + 3] = 255;
         }
-        yr_quantizer_init(&quantizer, analysis, info.width, info.height, info.width * 4, (int)param, palette, monochrome);
+        jint colors[16];
+        int n = saved ? (*env)->GetArrayLength(env, saved) : 0;
+        if (n > 16) n = 0;
+        if (n) (*env)->GetIntArrayRegion(env, saved, 0, n, colors);
+        yr_quantizer_init(&quantizer, analysis, info.width, info.height, info.width * 4, (int)param, palette, monochrome, colors, n);
         free(analysis);
     }
     if (kind == 14)
@@ -110,8 +120,9 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_image(JNIEnv *env, jobject self
                     if (dither) {
                         static const int bayer[16] = {0, 8,  2, 10, 12, 4, 14, 6,
                                                       3, 11, 1, 9,  15, 7, 13, 5};
-                        float noise = ((float)bayer[(y % 4) * 4 + x % 4] / 16 - 0.5f) * 255 /
-                                      (levels - 1);
+                        int cell = bayer[(y % 4)*4 + x % 4];
+                        if (large) cell = cell*4 + bayer[(y/4 % 2)*4 + x/4 % 2]/4;
+                        float noise = ((cell + .5f) / (large ? 64 : 16) - .5f) * 255 / (levels - 1);
                         r = clampf(r + noise, 0, 255);
                         g = clampf(g + noise, 0, 255);
                         b = clampf(b + noise, 0, 255);
@@ -121,6 +132,15 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_image(JNIEnv *env, jobject self
                     rr = quantizer.colors[index][0];
                     gg = quantizer.colors[index][1];
                     bb = quantizer.colors[index][2];
+                    for (int i = 0; i < face_count; i++) {
+                        const float *face = boxes + i*3;
+                        float dx = (x-face[0])/face[2], dy = (y-face[1])/(1.3f*face[2]);
+                        float weight = clampf((1-dx*dx-dy*dy)*2, 0, 1);
+                        if (!weight) continue;
+                        float detail = (l - (.299f*rr + .587f*gg + .114f*bb)) * weight * .6f;
+                        rr += detail; gg += detail; bb += detail;
+                        break;
+                    }
                     break;
                 }
                 case 8:

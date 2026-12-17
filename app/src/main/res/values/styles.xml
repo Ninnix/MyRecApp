@@ -1,3 +1,35 @@
 <resources>
-    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar" />
+    <style name="AppTheme" parent="BaseEditorTheme" />
+    <style name="BaseEditorTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:alertDialogTheme">@style/EditorDialog</item>
+        <item name="android:colorAccent">#FF374A</item>
+    </style>
+    <style name="EditorDialog" parent="android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_surface</item>
+        <item name="android:windowTitleStyle">@style/DialogHeading</item>
+        <item name="android:backgroundDimAmount">0.58</item>
+        <item name="android:colorAccent">#FF374A</item>
+        <item name="android:textColorPrimary">#FFFFFF</item>
+        <item name="android:textColorSecondary">#D0D0D4</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/DialogAction</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/DialogCancel</item>
+        <item name="android:buttonBarNeutralButtonStyle">@style/DialogCancel</item>
+        <item name="android:windowMinWidthMajor">46%</item>
+        <item name="android:windowMinWidthMinor">86%</item>
+    </style>
+    <style name="DialogHeading" parent="android:style/TextAppearance.Material.Title">
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textSize">18sp</item>
+        <item name="android:textColor">#FFFFFF</item>
+    </style>
+    <style name="DialogAction" parent="android:style/Widget.Material.Button.Borderless">
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">#FF5867</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:minHeight">48dp</item>
+    </style>
+    <style name="DialogCancel" parent="DialogAction">
+        <item name="android:textColor">#E5E5EA</item>
+    </style>
 </resources>

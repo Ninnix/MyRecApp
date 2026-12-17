@@ -93,7 +93,11 @@ internal object RemoteEditorEdits {
                     val audio = current.clips.filter { it.id in items && it.audio }
                     require(audio.isNotEmpty()) { "Select audio items." }
                     val muted = request.takeIf { it.has("muted") }?.getBoolean("muted")
-                    for (clip in audio) clip.gainDb = if (muted ?: (clip.gainDb <= -60)) -60f else db.toFloat()
+                    for (clip in audio) {
+                        val mute=muted ?: (clip.gainDb<=-60)
+                        clip.mutedGainDb=if (mute) db.toFloat() else null
+                        clip.gainDb=if (mute) -60f else db.toFloat()
+                    }
                 }
                 "speed" -> editor.setRate(number("rate", Double.NaN, editSpeed))
                 "mark" -> {

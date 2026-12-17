@@ -149,6 +149,7 @@ class ReferenceToggle(context: Context, private val unit: Float) : View(context)
     }
 
     override fun performClick(): Boolean {
+        if (!isEnabled) return false
         checked = !checked
         changed(checked)
         super.performClick()

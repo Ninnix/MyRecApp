@@ -5,9 +5,6 @@ import android.media.MediaMetadataRetriever
 import android.os.Handler
 import android.os.Looper
 import java.io.File
-import java.io.RandomAccessFile
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -23,7 +20,7 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
     val waves = mutableMapOf<String, FloatArray>()
     val durations = mutableMapOf<String, Double>()
     private val requested = mutableSetOf<String>()
-    private data class WaveTile(val path: String,val tile: Int)
+    private data class WaveTile(val id: String,val tile: Int,val detail: Boolean,val generation: Long)
     private val waveTiles=LinkedHashMap<WaveTile,FloatArray>(64,.75f,true)
     private val waveRequests=mutableSetOf<WaveTile>()
     private val detail=Executors.newSingleThreadExecutor()
@@ -57,6 +54,7 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
 
     fun editChanged(project: Project) {
         editGeneration++
+        waveTiles.clear()
         filmProject=null
         filmRequests.entries.removeAll { (key, work) ->
             (key.composition!=0L).also { if (it) work.cancel() }
@@ -127,40 +125,55 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
         filmRenderer=null
     }
 
-    fun waveDetail(path: String,source: Double): Pair<Float,Float>? {
-        val millisecond=(source*1000).toLong().coerceAtLeast(0)
-        val key=WaveTile(path,(millisecond/4000).toInt())
+    // Each tile is in edited time. Reuse the playback chain so fades, speed,
+    // removed pauses, enhancement and censor replacements reach the waveform.
+    internal fun waveform(clip: Clip, local: Double, fine: Boolean): Pair<Float,Float>? {
+        val scale = if (fine) 1000 else 100
+        val bin = (local*scale).toLong().coerceAtLeast(0)
+        val key = WaveTile(clip.id,(bin/4000).toInt(),fine,editGeneration)
         waveTiles[key]?.let {
-            val index=(millisecond%4000).toInt()*2
-            return it[index] to it[index+1]
+            if (it.isEmpty()) return null
+            val j = (bin%4000).toInt()*2
+            return it[j] to it[j+1]
         }
         if (closed || waveRequests.size>=8 || !waveRequests.add(key)) return null
+        val copy = clip.duplicate().apply { start=0.0; video=false }
         detail.execute {
-            val values=FloatArray(8000)
-            runCatching {
-                RandomAccessFile(cache.get(path),"r").use { input ->
-                    val start=key.tile*4000L*48L*8L
-                    val size=min(4000L*384,(input.length()-start).coerceAtLeast(0L)).toInt()
-                    input.seek(start)
-                    val buffer=ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
-                    input.readFully(buffer.array())
-                    var i=0
-                    while (buffer.remaining()>=4) {
-                        var lower=0f;var upper=0f
-                        repeat(min(96,buffer.remaining()/4)) {
-                            val sample=buffer.float
-                            lower=min(lower,sample);upper=max(upper,sample)
+            fun cancelled() = closed || key.generation!=editGeneration
+            val peaks = FloatArray(8000)
+            val ok = runCatching {
+                val from = key.tile*4000.0/scale
+                val to = min(copy.duration,from+4000.0/scale)
+                if (cancelled() || from>=to) return@runCatching
+                val start = max(0.0,from-.25)
+                val project = Project(clips=mutableListOf(copy))
+                AudioMixer(project,cache,interval=start..to).use { mixer ->
+                    mixer.prepare(::cancelled)
+                    mixer.seek(start)
+                    val pre = ((from-start)*48000).roundToLong().toInt()
+                    if (pre>0) mixer.read(pre)
+                    val stride = 48000/scale
+                    val frames = ceil((to-from)*48000).toInt().coerceAtMost(4000*stride)
+                    var at = 0
+                    while (at<frames && !cancelled()) {
+                        val count = min(4800,frames-at)
+                        val pcm = mixer.read(count)
+                        for (i in pcm.indices) {
+                            val j = ((at+i/2)/stride)*2
+                            peaks[j] = min(peaks[j],pcm[i])
+                            peaks[j+1] = max(peaks[j+1],pcm[i])
                         }
-                        values[i*2]=lower;values[i*2+1]=upper
-                        i++
+                        at += count
                     }
                 }
-            }
+            }.isSuccess
             ui.post {
                 waveRequests.remove(key)
                 if (!closed) {
-                    waveTiles[key]=values
-                    if (waveTiles.size>64) waveTiles.remove(waveTiles.keys.first())
+                    if (!cancelled()) {
+                        waveTiles[key] = if (ok) peaks else FloatArray(0)
+                        if (waveTiles.size>128) waveTiles.remove(waveTiles.keys.first())
+                    }
                     changed()
                 }
             }
@@ -236,7 +249,8 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
             val waveform =
                 try {
                     // Original-source 10 ms peaks also guide quiet-point selection after AV unlinking.
-                    if (hasAudio) cache.waveform(clip.path, max(1, ceil(duration * 100).toInt())) else FloatArray(0)
+                    if (hasAudio && duration <= 60 && clip.sourceIn == 0.0 && clip.sourceOut >= duration-.001)
+                        cache.waveform(clip.path, max(1, ceil(duration * 100).toInt())) else FloatArray(0)
                 } catch (_: Exception) {
                     FloatArray(0)
                 }

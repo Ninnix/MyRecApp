@@ -106,6 +106,15 @@ object MediaEditingTest {
             val unit = bounds.width()/logical.width()
             return PointF(bounds.left+(x-logical.left)*unit,bounds.top+(y-logical.top)*unit)
         }
+        fun dialogSnapshot(dialog: android.app.AlertDialog,name: String) {
+            val view=dialog.window!!.decorView
+            check(view.isShown && view.width>0 && view.height>0)
+            check(dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).currentTextColor==Color.rgb(255,88,103)) { "Wrong dialog theme" }
+            val image=Bitmap.createBitmap(view.width,view.height,Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(image))
+            File(folder,"$name-dialog.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG,100,it) }
+            image.recycle()
+        }
         fun snapshot(name: String) {
             onMain {
                 val image = Bitmap.createBitmap(a.root.width, a.root.height, Bitmap.Config.ARGB_8888)
@@ -131,6 +140,41 @@ object MediaEditingTest {
                 a.editor.scale = 10.0
             }
             Thread.sleep(600)
+            test("$name range editor moves the window, steps one frame and discards cancelled changes") {
+                var selection: ClosedFloatingPointRange<Double>?=null
+                lateinit var dialog: android.app.AlertDialog
+                fun open() {
+                    onMain {
+                        dialog=RangeDialog.show(a,"Range",0.0,5.0,1.0,3.0) { start,end ->
+                            selection=start..end
+                        }!!
+                    }
+                    Thread.sleep(250)
+                }
+                open()
+                onMain {
+                    dialogSnapshot(dialog,"$name-range")
+                    checkNotNull(find(dialog.window!!.decorView,"Start forward one frame")).performClick()
+                    dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+                }
+                instrumentation.waitForIdleSync()
+                check(selection==null)
+                open()
+                onMain {
+                    val view=dialog.window!!.decorView
+                    val strip=checkNotNull(find(view,"Move range or drag edges"))
+                    val now=SystemClock.uptimeMillis()
+                    for ((event,x) in listOf(MotionEvent.ACTION_DOWN to .4f,MotionEvent.ACTION_MOVE to .6f,MotionEvent.ACTION_UP to .6f)) {
+                        val e=MotionEvent.obtain(now,SystemClock.uptimeMillis(),event,x*strip.width,strip.height*.5f,0)
+                        strip.dispatchTouchEvent(e)
+                        e.recycle()
+                    }
+                    checkNotNull(find(view,"Start forward one frame")).performClick()
+                    dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                }
+                val result=checkNotNull(selection)
+                check(result.start>1.5 && abs(result.endInclusive-result.start-2+1.0/a.editor.project.fps)<.00001)
+            }
             test("$name copy and repeat paste retain independent sections and insert time") {
                 snapshot("$name-copy")
                 tap("copy")
@@ -206,10 +250,9 @@ object MediaEditingTest {
                 check(abs(a.editor.project.clips.first { it.id == first }.start - 1.0) < .00001)
                 check(a.editor.project.active(1.5).last().id == first)
                 tap("moveDone")
-                val top = card(first)
-                val bottom = card(second)
-                check(top.bottom < bottom.top)
-                gesture(center(bottom))
+                // Timeline rows keep the established shot first. Composition still puts the moved shot in front.
+                check(card(second).bottom < card(first).top)
+                gesture(center(card(second)))
                 check(a.editor.selected == setOf(second))
                 gesture(center(card(first)))
                 check(a.editor.selected == setOf(first))
@@ -218,6 +261,35 @@ object MediaEditingTest {
                 val restored = Editor(saved.project).apply { load(saved.project, saved) }
                 check(restored.project.active(1.5).last().id == first)
                 restored.undo(); check(restored.project == before)
+            }
+            test("$name waveform gain cancellation and scoped commit preserve the edit") {
+                val clip=Clip(path=source.path,sourceOut=4.0)
+                val original=Project(clips=mutableListOf(clip))
+                onMain {
+                    a.editor.load(original.duplicate())
+                    a.editor.cursor=2.0
+                    a.editor.scale=5.0
+                    a.editor.range=1.0..3.0
+                }
+                Thread.sleep(250)
+                val p=center(card(clip.id,true))
+                fun drag(end: Int) = onMain {
+                    val time=SystemClock.uptimeMillis()
+                    for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE,end)) {
+                        val e=MotionEvent.obtain(time,time+action*30L,action,p.x,p.y-if (action==0) 0f else 40f,0)
+                        a.editorView.dispatchTouchEvent(e)
+                        e.recycle()
+                    }
+                }
+                drag(MotionEvent.ACTION_CANCEL)
+                check(a.editor.project==original && !a.editor.canUndo && a.playback.previewProject==null)
+                drag(MotionEvent.ACTION_UP)
+                val audio=a.editor.project.clips.filter { it.audio }.sortedBy { it.start }
+                check(audio.map { it.start }==listOf(0.0,1.0,3.0))
+                check(audio[0].gainDb==0f && audio[1].gainDb>0 && audio[2].gainDb==0f)
+                check(a.editor.range==1.0..3.0)
+                onMain { a.editor.undo() }
+                check(a.editor.project==original && !a.editor.canUndo)
             }
             test("$name Move exposes neighbor modes, stable rows and exact boundary placement") {
                 val before = Project(name = "Neighbor moves", clips = (0..2).map {
@@ -265,6 +337,7 @@ object MediaEditingTest {
                     Thread.sleep(150)
                     onMain {
                         val dialog = a.linkDialog ?: error("No link dialog")
+                        if (label=="Cancel") dialogSnapshot(dialog,"$name-link")
                         val button = if (label == "Cancel") android.app.AlertDialog.BUTTON_NEGATIVE
                             else android.app.AlertDialog.BUTTON_POSITIVE
                         check(dialog.getButton(button).performClick())
@@ -472,6 +545,7 @@ object MediaEditingTest {
                 Thread.sleep(250)
                 onMain {
                     val dialog = a.importDialog ?: error("No import-order review")
+                    dialogSnapshot(dialog,"order")
                     check(a.editor.project == before)
                     (find(dialog.window!!.decorView, "Move item 2 up") ?: error("No reorder control")).performClick()
                     dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
@@ -505,6 +579,19 @@ object MediaEditingTest {
                 check(a.editor.session().originals.size == 2)
                 onMain { a.editor.redo() }
                 check(a.editor.project == edit)
+                onMain { a.importVideo(asProject=true) }
+                Thread.sleep(250)
+                onMain {
+                    val dialog=a.importDialog ?: error("Missing new project order review")
+                    check(a.editor.project==edit)
+                    dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                }
+                val limit=SystemClock.uptimeMillis()+10000
+                while (a.editor.project.id==edit.id && SystemClock.uptimeMillis()<limit) Thread.sleep(100)
+                onMain { }
+                val created=a.store.current()
+                check(created==a.editor.project && created.id!=edit.id && created.clips.map { it.photo }==listOf(false,true))
+                check(a.store.open(edit.id).project==edit)
             } finally { instrumentation.removeMonitor(monitor) }
         }
         test("a failed second import leaves the committed edit and its completed movie intact") {
@@ -613,8 +700,10 @@ object MediaEditingTest {
             Thread.sleep(350)
             val file = a.voiceDraft!!.file
             onMain { (find(a.root, "Cancel") ?: error("No Cancel control")).performClick() }
+            Thread.sleep(250)
             onMain {
                 val dialog = a.voiceDraft!!.discardDialog ?: error("No discard confirmation")
+                dialogSnapshot(dialog,"discard")
                 dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
             }
             onMain {

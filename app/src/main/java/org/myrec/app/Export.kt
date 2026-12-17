@@ -226,7 +226,7 @@ class Export(private val cache: AudioCache) {
             format.setInteger(MediaFormat.KEY_BIT_RATE, 192000)
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             codec.start()
-            AudioMixer(project, cache).use { mixer ->
+            AudioMixer(project, cache, interval=start..(start+duration)).use { mixer ->
                 mixer.onEditedPeak={ peak=max(peak,it) }
                 mixer.prepare({ interrupted })
                 mixer.seek(start)

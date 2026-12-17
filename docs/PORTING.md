@@ -1,6 +1,15 @@
 # YouRec porting status
 
-The current port uses YouRec **1.0.3, build 212**, at `749f006`. The Android
+The [December follow-up](PORTING-AUDIT-2026-12-17.md#changes-after-the-audit)
+covers fixes to imported sound, gain edits and archive validation, along with
+new timeline, effect and import workflows. It includes OnePlus results and the
+remaining limits on project exchange and capture. The [original audit](PORTING-AUDIT-2026-12-17.md#baseline)
+compares MyRec `ac29bd8` with YouRec `addcdec`. The earlier comparisons below
+retain device measurements and test plans.
+
+## Previous reference and historical results
+
+The November port used YouRec **1.0.3, build 212**, at `749f006`. The Android
 changes include the recorder teleprompter, recovery of an interrupted
 microphone input, optional remote editing, precise splits, speed edits from
 5% to 1000%, native speed interchange in schema 17, and compact timeline

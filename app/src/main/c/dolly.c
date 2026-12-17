@@ -117,3 +117,57 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_dolly(JNIEnv *env,jobject self,
 JNIEXPORT void JNICALL Java_org_myrec_app_Native_dollyMask(JNIEnv *env,jobject self,jobject bitmap,jfloatArray mask,jint width,jint height,jfloat scale,jfloat x,jfloat y,jfloat strength) {
     (void)self;dolly(env,bitmap,mask,width,height,scale,x,y,strength);
 }
+
+// Accumulate only the far layer through an elliptical aperture. Weighting
+// before the blur keeps bright foreground edges out of the defocused image.
+JNIEXPORT void JNICALL Java_org_myrec_app_Native_ovalBokeh(JNIEnv *env,jobject self,jobject bitmap,
+    jfloatArray matte,jint mw,jint mh,jfloat strength) {
+    (void)self;
+    if (mw<1 || mw>4096 || mh<1 || mh>4096 || (*env)->GetArrayLength(env,matte)<mw*mh ||
+        !isfinite(strength) || strength<=0) return;
+    float *mask=(*env)->GetFloatArrayElements(env,matte,NULL);
+    if (!mask) return;
+    YrPixels image;
+    if (!yr_lock(env,bitmap,&image)) goto release;
+    int width=image.info.width,height=image.info.height;
+    int step=(int)ceilf(fmaxf(width,height)/720);
+    int w=(width+step-1)/step,h=(height+step-1)/step;
+    float *layer=calloc((size_t)w*h*4,sizeof(float));
+    float *blur=calloc((size_t)w*h*3,sizeof(float));
+    if (!layer || !blur) goto done;
+    for (int y=0;y<height;y++) for (int x=0;x<width;x++) {
+        float pixel[4]; yr_read(&image,x,y,pixel);
+        float a=1-at(mask,mw,mh,1,(x+.5f)*mw/width-.5f,(y+.5f)*mh/height-.5f,0);
+        float *p=layer+((y/step)*w+x/step)*4;
+        for (int k=0;k<3;k++) p[k]+=a*pixel[k];
+        p[3]+=a;
+    }
+    int ry=(int)fmaxf(3,roundf(fminf(w,h)*.022f)),rx=(ry+1)/2;
+    for (int y=0;y<h;y++) for (int x=0;x<w;x++) {
+        float *out=blur+(y*w+x)*3;
+        float weight=0;
+        for (int j=-ry;j<=ry;j++) {
+            if (y+j<0 || y+j>=h) continue;
+            int edge=(int)(rx*sqrtf(1-(float)(j*j)/(ry*ry)));
+            for (int i=-edge;i<=edge;i++) {
+                if (x+i<0 || x+i>=w) continue;
+                float *p=layer+((y+j)*w+x+i)*4;
+                for (int k=0;k<3;k++) out[k]+=p[k];
+                weight+=p[3];
+            }
+        }
+        if (weight>0) for (int k=0;k<3;k++) out[k]/=weight;
+    }
+    for (int y=0;y<height;y++) for (int x=0;x<width;x++) {
+        float a=strength*(1-at(mask,mw,mh,1,(x+.5f)*mw/width-.5f,(y+.5f)*mh/height-.5f,0));
+        if (a<=0) continue;
+        float pixel[4]; yr_read(&image,x,y,pixel);
+        for (int k=0;k<3;k++) pixel[k]+=a*(at(blur,w,h,3,(x+.5f)/step-.5f,(y+.5f)/step-.5f,k)-pixel[k]);
+        yr_write(&image,x,y,pixel);
+    }
+done:
+    free(layer);free(blur);
+    AndroidBitmap_unlockPixels(env,bitmap);
+release:
+    (*env)->ReleaseFloatArrayElements(env,matte,mask,JNI_ABORT);
+}

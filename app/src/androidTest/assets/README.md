@@ -4,6 +4,13 @@ These files are instrumentation inputs, not production media assets.
 
 * `hdr-colors.mp4`, `hdr-colors.yuv`, `hdr-colors.json`: synthetic BT.2020 HLG patches generated
   by `scripts/hdr-fixture.py`, with known nonlinear RGB values for colour checks.
+* `disparity.mp4` contains 15 synthetic 160×90 H.264 frames of FFmpeg testsrc2 and a
+  second grayscale track named Disparity with a white foreground from x=48 to 111.
+* `alternate.mov` has 4 seconds of solid blue H.264 and two mono 48 kHz AAC tracks in
+  alternate group 1. The first is a disabled 500 Hz tone before 1 s. The second is
+  an enabled 1 kHz tone from 1 s onward. The test edits the headers for simultaneous tracks.
+* `center.m4a` has 0.5 seconds of 5.1 AAC with a 440 Hz tone only in the center.
+* `sample.aiff` has 0.125 seconds of stereo big-endian 16-bit PCM at 24 kHz and 600 Hz.
 * `fixture.mp4`: generated color bars and audio for decoding, editing and export.
 * `person.png`, `person.mp4`: a crop of supplied horizontal reference frame 0752
   and its short encoded derivative, used to check segmentation and range timing.

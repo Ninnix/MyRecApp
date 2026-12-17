@@ -786,7 +786,7 @@ class ProjectStore(val root: File) {
             c.speedId?.let(::id)
             require(!c.photo || c.video && !c.audio) { "Invalid photo clip" }
             require(c.path.isNotBlank() && c.sourceIn.isFinite() && c.sourceOut.isFinite() &&
-                c.start.isFinite() && c.rate.isFinite() && c.gainDb.isFinite() &&
+                c.start.isFinite() && c.rate.isFinite() && c.gainDb.isFinite() && c.volumeDb.isFinite() &&
                 c.sourceIn >= 0 && c.sourceOut > c.sourceIn && c.start >= 0 &&
                 c.rate > 0 && c.rate <= 32 && c.track >= 0 &&
                 c.marks.all { it.isFinite() && it >= 0 } && c.bookmarks.size<=100000 && c.bookmarks.all { it.valid() } && c.bookmarks.map { it.id }.distinct().size==c.bookmarks.size) { "Invalid clip timing or format" }
@@ -872,6 +872,7 @@ class ProjectStore(val root: File) {
                                 put("audio", c.audio)
                                 put("linked", c.linked)
                                 put("gain", c.gainDb)
+                                if (c.gainDb<=-60f) c.mutedGainDb?.let { put("mutedGain",it) }
                                 put("marks", JSONArray(c.marks))
                                 put("bookmarks",JSONArray().apply { c.bookmarks.forEach { mark -> put(JSONObject().put("id",mark.id).put("time",mark.time).put("label",mark.label).put("local",mark.local)) } })
                                 AudioEditsJson.encode(c, this)
@@ -997,6 +998,7 @@ class ProjectStore(val root: File) {
             clip.group = c.optString("group", clip.id)
             clip.occurrence = c.optString("occurrence", clip.group)
             clip.link = if (c.has("link")) c.getString("link") else null
+            if (clip.gainDb<=-60f && c.has("mutedGain")) clip.mutedGainDb=c.getDouble("mutedGain").toFloat()
             clip.speedId = if (c.has("speedId")) id(c.getString("speedId")) else null
             clip.photo = c.optBoolean("photo", false)
             c.optJSONArray("marks")?.let { marks ->
@@ -1054,7 +1056,11 @@ class ProjectStore(val root: File) {
                         require(it.toDoubleOrNull()?.let { v -> v.isFinite() && v in 0.0..604800.0 }==true) { "Invalid background audio clock" }
                     }
                     if (origin!=null) require(origin.toDoubleOrNull()?.let { it.isFinite() && it in 0.0..604800.0 }==true) { "Invalid background origin" }
+                    val bokeh=fx.kind=="Widescreen 1953" && fx.values["ovalBokeh"]=="1"
+                    val sourceRecipe=fx.values["sourceRecipe"]=="1"
                     fx.values.clear()
+                    if (bokeh) fx.values["ovalBokeh"]="1"
+                    if (sourceRecipe) fx.values["sourceRecipe"]="1"
                     if (origin!=null) fx.values["origin"]=origin
                     fx.values.putAll(retained)
                     fx.values.putAll(background)
@@ -1129,6 +1135,9 @@ class ProjectStore(val root: File) {
         fun inspect(file: File): Clip {
             if (PhotoSource.shape(file.path) != null)
                 return Clip(path = file.absolutePath, sourceOut = 3.0, audio = false, linked = false, photo = true)
+            Aiff.read(file)?.let {
+                return Clip(path=file.absolutePath, sourceOut=it.frames.toDouble()/it.rate, video=false, linked=false)
+            }
             PcmWave.duration(file)?.let {
                 return Clip(path = file.absolutePath, sourceOut = it, video = false, linked = false)
             }

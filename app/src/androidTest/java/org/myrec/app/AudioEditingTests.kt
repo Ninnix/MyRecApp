@@ -17,6 +17,31 @@ object AudioEditingTests {
     fun run(instrumentation: Instrumentation, a: MainActivity, onMain: (() -> Unit) -> Unit,
         test: (String, () -> Unit) -> Unit) {
         val root = File(a.cacheDir, "audio-editing-${uid()}").apply { mkdirs() }
+        SoundtrackTests.run(instrumentation,root,test)
+        test("processed waveform follows direct gain and fade edits at both detail levels") {
+            val file=File(root,"sample.aiff")
+            val clip=ProjectStore.inspect(file)
+            val index=MediaIndex(a.audioCache) {}
+            fun peak(time: Double,fine: Boolean): Float {
+                repeat(150) {
+                    var value: Pair<Float,Float>?=null
+                    onMain { value=index.waveform(clip,time,fine) }
+                    value?.let { return max(-it.first,it.second) }
+                    Thread.sleep(20)
+                }
+                error("No processed waveform")
+            }
+            try {
+                val before=peak(.08,false)
+                check(before>.07f)
+                clip.effects.add(AudioFilter.effect("Output gain").apply { values["gain"]="-6" })
+                clip.fadeIn=AudioEdgeFade(.08)
+                onMain { index.editChanged(Project(clips=mutableListOf(clip))) }
+                val after=peak(.08,false)
+                check(after/before in .45f.. .56f)
+                check(peak(.002,true)<after*.08f && peak(.084,true)>after*.6f)
+            } finally { onMain { index.close() } }
+        }
         val raw = File(root, "stereo.f32")
         val n = 96000
         val samples = FloatArray(n * 2) { index ->

@@ -17,7 +17,10 @@ finishes, including a draft that changes the timeline length.
 
 Drag to scrub; pinch to zoom. The scale control offers fixed spans and Whole
 project. Tap a clip to select it, or mark the start and end of a range. Drag the
-range handles to adjust it. The yellow Snap to cuts button turns snapping on or off.
+range handles to adjust it. In Tools → Range, drag the middle to move both ends
+together. Tap Start or End to use the playhead, or use − and + to step by one
+frame. Hold a clip edge to trim the clip and its aligned linked sound. The yellow
+Snap to cuts button turns snapping on or off.
 
 The + button offers Insert video, Add video layer, and Add audio. Insert video
 accepts videos and photos together. Review the numbered order and use the arrows
@@ -54,7 +57,15 @@ after interruption before saving the edit.
 Yellow flags are recording marks. Use bookmark navigation to jump between them.
 They follow the source through splits, moves, copies, and speed changes.
 
-Drag vertically on audio to change gain. Volume gives you gain, mute, reset,
+For a movie with several soundtracks, MyRec mixes independent tracks and selects
+an enabled track in each alternate group. The stereo downmix includes center
+dialogue and surround channels. Uncompressed AIFF and AIFF-C files can also be
+added as sound. Zoom in to inspect the processed waveform with separate positive
+and negative peaks. The display recalculates after edits.
+
+Drag vertically on audio to change gain. Mark a range first to limit the edit.
+A cancelled drag discards its preview. Releasing commits one undoable change.
+Volume gives you gain, mute, reset,
 and preview controls. Apply keeps the draft. Remove resets the selected gain
 and can be undone. Fade in and Fade out have separate durations, exact time entry,
 Off and edge auditions. With several selected audio parts, only the first start
@@ -99,7 +110,9 @@ synthetic black take.
 
 Zip project offers MyRec and compatible YouRec archives. MyRec ZIP includes the
 originals, every editing state, and Timeline.otio. Use Projects → Import to
-restore a ZIP, import an OTIO timeline, or import a video. Restore checks entry
+start a new project from videos and photos, restore a ZIP or import an OTIO
+timeline. Review the order before choosing Create project. Your previous edit
+stays in Projects. Restore checks entry
 paths and checksums. Missing or damaged media keeps its editing history; damaged
 payloads are retained separately. In Original recordings, Relink original lets
 you select the unchanged source. Missing overlay images have a relink action too.
@@ -122,7 +135,12 @@ through cuts, moves and copies. Unsupported combinations are refused before
 publishing an archive. These include framing outside the source, some legacy
 placement combinations, independently styled caption series, saved platform
 analysis, sliced native transitions and incompatible inference/color recipes.
-Actual iOS import/export acceptance remains open.
+The compatible format accepts track gain from −60 through +12 dB. If a current
+edit or history step exceeds that range, use a MyRec ZIP to retain the full
+mix. The compatibility writer splits overlapping audio effects into consecutive
+regions and records the chain for each interval. RNNoise, DeepFilterNet3,
+LavaSR and VoiceFixer settings reference the destination's model versions.
+Processing can differ between runtimes. Actual iOS acceptance remains open.
 
 MyRec's own format uses version 15 for fitted transition timing and version 16
 for grouped title cards. A compatible YouRec ZIP uses a separate version number.
@@ -152,7 +170,10 @@ Archives currently limit metadata to 64 MB and keep 64 MB of free-space reserve.
 Tools contains video and audio effects, transitions, crop, placement,
 stabilization, text, images, LUTs, speed, and pause removal. Applied effects
 appear beneath the timeline. Swipe that row to reach more of them, then tap an
-effect to reopen it. Most numeric readouts accept exact values. Text and placement
+effect to reopen it. Hold an effect to jump to either end, edit one part or the
+shared effect, remove it, or move and trim its range. Simple effects can cross
+cuts on the same track. Motion and tracking data stay tied to their sources.
+Most numeric readouts accept exact values. Text and placement
 can be dragged or pinched in the preview.
 
 Censor audio and Auto captions are under Adjust. Audio tools share mint, with
@@ -295,10 +316,20 @@ Letterbox effects have separate Bar size and Intensity controls and work in the
 recording preview. Zoom, Mirror and Rotation also work in the recording preview;
 zero intensity restores the original picture in the editor.
 
+Quantization can save named palettes from the preview. Choose Saved to use one
+in another project. Lock palette holds the colors across changes of scene.
+Unlock before switching palettes. The project keeps the actual swatches.
+Dithering offers 4×4 and 8×8 ordered patterns. Face detail retains some of the
+original luminance in detected faces.
+
 New Widescreen 1953 effects use the reference ratios (2.39, 2.20, 1.85 and 1.33),
 Black or Blur fill bars, and Blue, Amber or Neutral flares. Horizontal streaks
 sample individual bright highlights before reduction. Frame decorations follow
 picture geometry and texture; text and image annotations remain above them.
+Oval bokeh uses a decodable secondary video track labeled Depth or Disparity.
+Supply normalized grayscale with white near for disparity or white far for
+depth. Dolly Zoom also uses this track when available. Apple Cinematic focus
+metadata and proprietary disparity encodings remain unsupported.
 Existing Blur and Widescreen recipes retain their previous rendering. Their
 inspectors offer an explicit upgrade to the new controls. Blur and Letterbox
 are Android compatibility effects in Extra effects. Background matches YouRec's
@@ -373,8 +404,10 @@ Pauses analyzes original-source RMS, then shows candidates with separate keep
 before/after padding. Automatic mode estimates a threshold; Manual uses the
 chosen dB level. Checked pauses are skipped without deleting their source
 intervals. Apply saves candidates and decisions; reopening the tool lets you
-keep them again. Linked picture and sound use the same cuts. Speech-probability
-classification and steady-noise handling still need work.
+keep them again. Linked picture and sound use the same cuts. When the detector
+finds sustained speech, automatic mode uses RNNoise voice probabilities to
+distinguish background noise from quiet words. A short rise above the room
+noise guards against losing the beginning of a word.
 
 Automatic subtitles analyze speech islands and recognize at most twelve
 seconds at once. Review subtitles to correct phrases, regroup words, adjust their

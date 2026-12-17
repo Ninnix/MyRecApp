@@ -111,14 +111,32 @@ fun audioFinish(project: Project, clip: Clip, pcm: FloatArray, start: Double, ra
     }
 }
 
-class AudioEditsDraft(source: Editor) {
+class AudioEditsDraft(source: Editor, touched: String? = null) {
     private val original = source.project.duplicate()
-    private val edit = Editor(original.duplicate()).apply { cursor = source.cursor; range = source.range; selected.addAll(source.selected) }
+    private val edit = Editor(original.duplicate()).apply { cursor = source.cursor; range = source.range
+        if (range == null && touched != null && touched !in source.selected) selected.add(touched)
+        else selected.addAll(source.selected) }
     private val ids = edit.isolateAudioScope()
     val clips get() = edit.project.clips.filter { it.id in ids }
     val project get() = edit.project
     fun target(out: Boolean) = if (out) clips.maxByOrNull { it.end } else clips.minByOrNull { it.start }
-    fun gain(db: Float) { clips.forEach { it.gainDb = db.coerceIn(-60f, 24f) } }
+    fun gain(db: Float) {
+        for (clip in clips) {
+            clip.gainDb=db.coerceIn(-60f,24f)
+            clip.mutedGainDb=null
+        }
+    }
+    fun mute(muted: Boolean) {
+        for (clip in clips) {
+            if (muted && clip.gainDb>-60f) {
+                clip.mutedGainDb=clip.gainDb
+                clip.gainDb=-60f
+            } else if (!muted && clip.gainDb<=-60f) {
+                clip.gainDb=clip.mutedGainDb?.takeIf { it>-60f } ?: 0f
+                clip.mutedGainDb=null
+            }
+        }
+    }
     fun fade(out: Boolean, seconds: Double) {
         require(seconds.isFinite() && seconds >= 0)
         val c = target(out) ?: return

@@ -36,6 +36,64 @@ object InterchangeGeometryTests {
         }
         try {
             val first=picture("first.png");val second=picture("second.png",true)
+            test("native quantization retains saved and locked swatches and ordered dithering") {
+                val swatches="202040b07050eeeebb"
+                val fx=Effect(kind="Quantization",values=mutableMapOf("colors" to "3","palette" to "4",
+                    "dither" to "2","faceDetail" to "1","savedColors" to swatches,"lockedColors" to swatches))
+                val p=Project(clips=mutableListOf(Clip(path=first,sourceOut=3.0,photo=true,audio=false,effects=mutableListOf(fx))))
+                val result=roundTrip(p).clips.single().effects.single().values
+                check(result["savedColors"]==swatches && result["lockedColors"]==swatches && result["faceDetail"]=="1")
+                check(result["palette"]=="4" && result["dither"]=="2")
+            }
+            test("native audio chains form disjoint windows and keep model recipes and pre-mute levels") {
+                val clip=Clip(path=first,sourceOut=3.0,video=false,gainDb=-60f,mutedGainDb=-7.5f)
+                val names=listOf("AI voice isolation","Noise reduction","Studio restoration","Speech detail")
+                for (name in names) clip.effects.add(Effect(kind=name,values=mutableMapOf("strength" to ".4")))
+                clip.effects.add(AudioFilter.effect("Voice EQ").copy(from=1.0,to=2.0))
+                val project=Project(clips=mutableListOf(clip))
+                val sound=YouRecDocument.snapshot(project,mapOf(first to uid()),0)
+                    .getJSONObject("state").getJSONObject("timeline").getJSONArray("audio").getJSONObject(0)
+                val regions=sound.getJSONArray("enhancements")
+                check(sound.getBoolean("muted") && sound.getDouble("volumeDB")==-7.5 && regions.length()==3)
+                for (n in 0..2) {
+                    val region=regions.getJSONObject(n)
+                    val span=region.getJSONObject("interval")
+                    check(span.getJSONObject("start").getLong("ticks")==240000L*n)
+                    check(span.getJSONObject("end").getLong("ticks")==240000L*(n+1))
+                    check(region.getJSONArray("effects").length()==if (n==1) 5 else 4)
+                }
+                val loaded=store.decode(store.encode(roundTrip(project))).clips.single()
+                check(loaded.gainDb==-60f && loaded.volumeDb==-7.5f)
+                val editor=Editor(Project(clips=mutableListOf(loaded)))
+                AudioEditsDraft(editor).apply { mute(false) }.commit(editor)
+                check(editor.project.clips.single().gainDb==-7.5f)
+                editor.undo()
+                check(editor.project.clips.single().volumeDb==-7.5f && editor.project.clips.single().gainDb==-60f)
+                val active=loaded.effects.filter { it.active(1.5) }
+                check(active.map { it.kind }==names+"Voice EQ" && active.take(4).all { it.number("strength")==.4f })
+                val unknown=regions.getJSONObject(0).getJSONArray("effects").getJSONObject(0)
+                unknown.getJSONObject("model").put("runtime","unknown")
+                check(runCatching { YouRecAudio.decode(unknown,0.0,1.0) }.isFailure)
+            }
+            test("recording recipes remain on original media after removal from the edited copy") {
+                val film=Effect.create("Widescreen 1953").apply { values["ovalBokeh"]="1" }
+                val id=uid()
+                val raw=Clip(path=first,sourceOut=2.0,photo=true,audio=false,effects=mutableListOf(film))
+                val recipe=YouRecDocument.capture(raw,id).getJSONArray("videoEffects")
+                val project=Project(clips=mutableListOf(raw.copy(effects=mutableListOf())))
+                val header=JSONObject().put("id",project.id).put("title",project.name)
+                    .put("exportSettings",JSONObject().put("frameRate",project.fps))
+                    .put("sources",JSONArray().put(JSONObject().put("id",id).put("filename",first)
+                        .put("duration",2).put("isStillPhoto",true).put("videoEffects",recipe)))
+                val paths=mapOf(first to first)
+                val original=YouRecDocument.originals(header,paths).single()
+                check(original.effects.single().values["ovalBokeh"]=="1")
+                val reopened=store.decode(store.encode(Project(clips=mutableListOf(original)))).clips.single()
+                check(reopened.effects.single().values["ovalBokeh"]=="1")
+                check(YouRecDocument.sourceEffects(reopened).getJSONObject(0).getString("id")==film.id)
+                val snapshot=YouRecDocument.snapshot(project,mapOf(first to id),0)
+                check(YouRecDocument.project(snapshot,header,paths).clips.single().effects.isEmpty())
+            }
             test("native crop conversion preserves asymmetric pixels through rotation and both mirror axes") {
                 for (h in listOf(false,true)) for (v in listOf(false,true)) for (angle in listOf(-27,0,40)) {
                     val crop=Effect(kind="Crop",values=mutableMapOf("zoom" to "2","rotation" to "$angle","x" to ".03","y" to "-.02"))
@@ -101,6 +159,24 @@ object InterchangeGeometryTests {
                 val p=editor.project;val loaded=roundTrip(p)
                 Frames().use { f -> for (at in listOf(1.8,2.1,2.5,3.1)) same(f.render(p,at,320,180),f.render(loaded,at,320,180),.2) }
             }
+            test("YouRec gain limits protect current and history states before ZIP publication") {
+                val clip=Clip(path=first,sourceOut=1.0,audio=true,video=false,gainDb=12f)
+                val project=Project(clips=mutableListOf(clip))
+                val edit=Editor(project)
+                val archive=File(root,"gain.zip")
+                fun rejected() {
+                    store.save(edit,false)
+                    val error=runCatching { YouRecArchive.export(store,edit.project,archive,{false},{}) }.exceptionOrNull()
+                    check(error?.message?.contains("+12 dB")==true && !archive.exists()) { "$error" }
+                }
+                store.save(edit,false)
+                YouRecArchive.export(store,project,archive,{false},{})
+                check(archive.delete())
+                edit.change { clip.gainDb=12.5f };rejected()
+                edit.change { clip.gainDb=24f };rejected()
+                edit.change { clip.gainDb=0f };rejected()
+                edit.undo();edit.undo();edit.undo();rejected()
+            }
             test("native-only ZIP restores crop and image geometry when a photo is also an overlay asset") {
                 val crop=Effect(kind="Crop",values=mutableMapOf("geometry" to "source","x" to ".4","y" to ".6","zoom" to "2","rotation" to "15"))
                 val image=Effect(kind="Image",values=mutableMapOf("path" to first,"x" to ".15","y" to ".2","size" to ".3","opacity" to ".55"))
@@ -118,7 +194,9 @@ object InterchangeGeometryTests {
                 entries["project.json"]=header.toString().toByteArray();val native=File(root,"native-geometry.zip")
                 ZipOutputStream(native.outputStream()).use { zip -> for ((name,bytes) in entries) { zip.putNextEntry(ZipEntry(name));zip.write(bytes);zip.closeEntry() } }
                 val loaded=ProjectArchive.restore(store,native).project;val clip=loaded.clips.single()
-                check(clip.path==clip.effects.single { it.kind=="Image" }.values["path"])
+                val overlay=File(clip.effects.single { it.kind=="Image" }.values.getValue("path"))
+                check(overlay.name.startsWith("image-") && overlay.path!=clip.path)
+                check(overlay.readBytes().contentEquals(File(clip.path).readBytes()))
                 Frames().use { f -> same(f.render(p,.4,320,180),f.render(loaded,.4,320,180)) }
                 val document=store.encode(loaded);check(document.getInt("version")==14)
                 check(runCatching { store.decode(JSONObject(document.toString()).put("version",18)) }.exceptionOrNull() is NewerProject)

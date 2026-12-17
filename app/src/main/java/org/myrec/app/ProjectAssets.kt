@@ -25,9 +25,13 @@ object ProjectAssets {
         media.addAll(assets);return media.toList()
     }
 
-    fun remap(saved: EditSession, id: String, name: String, path: (String) -> String): EditSession {
+    fun remap(saved: EditSession, id: String, name: String, path: (String) -> String): EditSession =
+        remapRoles(saved, id, name, path) { _, asset -> path(asset) }
+
+    fun remapRoles(saved: EditSession, id: String, name: String, path: (String) -> String,
+        asset: (Effect, String) -> String): EditSession {
         fun clip(c: Clip): Clip = c.duplicate().copy(path = path(c.path)).also {
-            for (effect in it.effects) effect.remapAssets(path)
+            for (effect in it.effects) effect.remapAssets { file -> asset(effect, file) }
         }
         fun state(p: Project) = p.duplicate().copy(id = id, name = name).also {
             for (i in it.clips.indices) it.clips[i] = clip(it.clips[i])

@@ -85,6 +85,56 @@ object Mp4Audio {
         }
         error("Missing movie timing")
     }
+    internal data class Track(val id: Int, val enabled: Boolean, val group: Int, val offset: Double)
+
+    // MediaExtractor exposes track IDs but not QuickTime alternate groups.
+    internal fun tracks(file: File): List<Track> = runCatching {
+        RandomAccessFile(file, "r").use { io ->
+            val boxes = children(movie(io).second, 8)
+            val ticks = scale(boxes.single { it.type == "mvhd" })
+            require(ticks > 0)
+            boxes.filter { it.type == "trak" }.mapNotNull { track ->
+                val parts = children(track.bytes, 8)
+                val media = children(parts.single { it.type == "mdia" }.bytes, 8)
+                val handler = media.single { it.type == "hdlr" }.bytes
+                if (String(handler,16,4,Charsets.US_ASCII) != "soun") return@mapNotNull null
+                val header = ByteBuffer.wrap(parts.single { it.type == "tkhd" }.bytes)
+                val wide = header.get(8).toInt() == 1
+                val edits = parts.find { it.type == "edts" }?.let { children(it.bytes,8).find { b -> b.type == "elst" } }
+                val offset = edits?.let {
+                    val data = ByteBuffer.wrap(it.bytes)
+                    if (data.getInt(12) < 2) 0.0
+                    else if (data.get(8).toInt() == 1) {
+                        if (data.getLong(24) == -1L) data.getLong(16).toDouble()/ticks else 0.0
+                    } else if (data.getInt(20) == -1) (data.getInt(16).toLong() and 0xffffffffL).toDouble()/ticks else 0.0
+                } ?: 0.0
+                Track(header.getInt(if (wide) 28 else 20), header.get(11).toInt() and 1 != 0,
+                    header.getShort(if (wide) 54 else 42).toInt(), offset)
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    // Never infer depth just because a movie has multiple video angles.
+    internal data class Depth(val id: Int,val index: Int,val inverse: Boolean)
+    internal fun depth(file: File): Depth? = runCatching {
+        RandomAccessFile(file,"r").use { io ->
+            var index=0
+            children(movie(io).second,8).filter { it.type=="trak" }.firstNotNullOfOrNull { track ->
+                val parts=children(track.bytes,8)
+                val media=children(parts.single { it.type=="mdia" }.bytes,8)
+                val handler=media.single { it.type=="hdlr" }.bytes
+                if (String(handler,16,4,Charsets.US_ASCII) !in listOf("vide","auxv")) return@firstNotNullOfOrNull null
+                val ordinal=index++
+                if (ordinal==0 || handler.size<=32) return@firstNotNullOfOrNull null
+                val name=String(handler,32,handler.size-32,Charsets.US_ASCII).lowercase()
+                val inverse="disparity" in name
+                if (!inverse && "depth" !in name) return@firstNotNullOfOrNull null
+                val header=ByteBuffer.wrap(parts.single { it.type=="tkhd" }.bytes)
+                Depth(header.getInt(if (header.get(8).toInt()==1) 28 else 20),ordinal,inverse)
+            }
+        }
+    }.getOrNull()
+
     fun presentedDuration(file: File): Double? = runCatching {
         RandomAccessFile(file, "r").use { io ->
             val header = children(movie(io).second, 8).single { it.type == "mvhd" }

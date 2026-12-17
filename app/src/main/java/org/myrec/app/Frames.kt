@@ -202,6 +202,7 @@ object Effects {
 
 class Frames(private val cancelled: () -> Boolean = { false }, private val onAnalysis: (Float?) -> Unit = {}) : Closeable {
     private var placementMembers=emptySet<String>()
+    private val depth=DepthStream(cancelled)
     private val backgroundDelegate=lazy { BackgroundRenderer() }
     private val backgrounds by backgroundDelegate
     private data class CadenceEntry(val sourceIn: Double,val sourceOut: Double,val rate: Double,val effects: List<Effect>,val clock: EffectCadence)
@@ -566,13 +567,17 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
                 if (TimeEffects.negative(original, sourceTime, fps.toDouble(), c.frozen?.let { it.offset + local }))
                     Native.workingNegative(bitmap, e.strength(local, c.duration))
             }
+            if (e.kind=="Widescreen 1953" && e.values["ovalBokeh"]=="1") {
+                val map=depth.frame(c.path,sourceTime)
+                if (map!=null) Native.ovalBokeh(bitmap,map.alpha,map.width,map.height,e.strength(local,c.duration))
+            }
             if (e.kind in BackgroundEffect.kinds) applyBackground(bitmap,c,e,sourceTime,
                 c.frozen?.let { it.sourceTime+it.offset+at-c.start } ?: if (cadence!=null) heldTime else c.sourceTime(at))
             else if (e.kind=="Dolly Zoom" && ExistingEffects.modern(e) && e.values["captured"]!="1") {
                 val index=if (c.photo || c.frozen!=null) null else VideoFrameIndex.get(c.path,onAnalysis)
                 val point=index?.last(sourceTime) ?: 0
                 val previous=if (index==null) emptyList() else ((point-1) downTo max(0,point-7)).map { index.times[it] }
-                val subject=backgrounds.subject(bitmap,sourceTime,"${c.path}:${c.effects.hashCode()}:dolly",previous) { time,w,h ->
+                val subject=depth.frame(c.path,sourceTime) ?: backgrounds.subject(bitmap,sourceTime,"${c.path}:${c.effects.hashCode()}:dolly",previous) { time,w,h ->
                     val raw=frame(c.path,time,w,h,"${c.path}:dolly-subject",rawColor=rawLog)
                     raw?.let {
                         val input=if (it.config==bitmap.config && it.isMutable) it else it.copy(bitmap.config!!,true).also { _ -> it.recycle() }
@@ -593,7 +598,8 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
                 (if (cadence!=null) heldTime else sourceTime) - (e.values["origin"]?.toDoubleOrNull() ?: c.sourceTime(c.start + e.from)),frame = effectFrame,decorate=false)
             var kind = e.kind
             val id = Effects.pixelId(e)
-            if (id > 0)
+            if (id==5) Quantization.apply(bitmap,e,e.strength(local,c.duration))
+            else if (id > 0)
                 Native.image(
                     bitmap,
                     id,
@@ -879,6 +885,7 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
     }
 
     override fun close() {
+        depth.close()
         cadences.clear()
         overlayImages.close()
         if (backgroundDelegate.isInitialized()) backgrounds.close()

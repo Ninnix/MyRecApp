@@ -2715,7 +2715,8 @@ class Capture(
                 FrameEffects.liveGeometry(raw,fx,fx.strength(0.0,1.0))
                 var kind = fx.kind
                 val id = Effects.pixelId(fx)
-                if (id > 0)
+                if (id==5) Quantization.apply(raw,fx,fx.strength(0.0,1.0))
+                else if (id > 0)
                     Native.image(
                         raw,
                         id,

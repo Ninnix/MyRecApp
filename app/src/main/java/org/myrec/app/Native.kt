@@ -23,6 +23,7 @@ object Native {
     external fun hlgSurface(surface: android.view.Surface): Boolean
     external fun workingToneMap(bitmap: Bitmap)
     external fun workingDisplay(bitmap: Bitmap, output: Bitmap, toneMap: Boolean)
+    external fun ovalBokeh(bitmap: Bitmap,mask: FloatArray,width: Int,height: Int,strength: Float)
     external fun dollyMask(bitmap: Bitmap,mask: FloatArray,width: Int,height: Int,scale: Float,targetX: Float,targetY: Float,intensity: Float)
     external fun dolly(bitmap: Bitmap, mask: FloatArray, scale: Float, targetX: Float, targetY: Float, intensity: Float)
     external fun packP010(y: java.nio.ByteBuffer,u: java.nio.ByteBuffer,v: java.nio.ByteBuffer,yr: Int,ur: Int,vr: Int,us: Int,vs: Int,
@@ -69,6 +70,7 @@ object Native {
     external fun audioStretch(input: String, output: String, speed: Double, progress: AudioProgress): Long
 
     external fun noiseCreate(): Long
+    external fun speechProbability(handle: Long, input: FloatArray): Float
     external fun noiseProcess(handle: Long, input: FloatArray): FloatArray?
     external fun noiseFree(handle: Long)
 
@@ -164,6 +166,9 @@ object Native {
         dither: Boolean = false,
         palette: Int = 0,
         monochrome: Boolean = false,
+        saved: IntArray? = null,
+        large: Boolean = false,
+        faces: FloatArray? = null,
     )
 
     external fun blend(

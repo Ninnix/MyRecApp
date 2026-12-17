@@ -68,7 +68,7 @@ class MovieExports(private val root: File) {
             models.put(kind, AudioModels.version(kind))
         val inputs = JSONObject().put("version", 1)
             // Bump this when changing render math, bundled fonts or processing runtimes.
-            .put("renderer", "myrec-movie-7").put("platform", Build.FINGERPRINT)
+            .put("renderer", "myrec-movie-8").put("platform", Build.FINGERPRINT)
             .put("width", width).put("height", height).put("color", color.name)
             .put("edit", editKey(store, project)).put("sources", files).put("models", models)
         if (fps != project.fps) inputs.put("fps", fps)

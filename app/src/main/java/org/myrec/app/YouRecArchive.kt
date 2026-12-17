@@ -43,12 +43,14 @@ object YouRecArchive {
         }
             ?: run { sourceClips[clip.path]=clip.duplicate() }
         require(sourceClips.values.all { it.sourceOut.isFinite() && it.sourceOut in .000001..604800.0 }) { "A source exceeds the compatible archive duration limit" }
+        val overlays=ProjectAssets.clips(saved).flatMap { it.effects.asSequence() }
+            .filter { it.kind=="Image" }.mapNotNull { it.values["path"] }.toSet()
         val files=linkedMapOf<String,File>();val names=linkedMapOf<String,String>();val hashes=JSONObject()
         for ((index,path) in paths.withIndex()) {
             stop(cancelled);val file=File(path);check(file.isFile) { "An archived original or asset is missing" }
             val hash=SourceAudio.hash(file,cancelled);val expected=store.trustedHash(project.id,path)
             check(expected==null || expected==hash) { "An archived source has changed" }
-            val prefix=if (path in sourceClips) "source" else when (file.extension.lowercase()) { "ttf","otf","ttc","otc" -> "font";"png","jpg","jpeg","heic" -> "image";else -> "effect" }
+            val prefix=if (path in sourceClips) "source" else when (file.extension.lowercase()) { "ttf","otf","ttc","otc" -> "font";else -> if (path in overlays) "image" else "effect" }
             val name=if (prefix=="font") "font-$hash.sfnt" else "$prefix-$hash-${index.toString(16)}.${file.extension.ifEmpty { "media" }}"
             require(flat(name));files[name]=file;names[path]=name;hashes.put(name,hash)
             if (SourceMirror.enabled(path) || File(path+".primaries").takeIf { it.isFile }?.readText()?.trim()?.let { it!="0" }==true)
@@ -59,20 +61,52 @@ object YouRecArchive {
             if (!recovery(name)) continue
             stop(cancelled);files[name]=file;hashes.put(name,SourceAudio.hash(file,cancelled))
         }
-        val portable=ProjectAssets.remap(saved,saved.project.id,saved.project.name) { names.getValue(it) }
+        // YouRec validates each role independently, even when two roles share bytes.
+        val portable=ProjectAssets.remapRoles(saved,saved.project.id,saved.project.name,names::getValue) { effect,path ->
+            val base=names.getValue(path)
+            val role=when {
+                effect.kind=="Image" -> "image"
+                base.startsWith("font-") -> "font"
+                else -> "effect"
+            }
+            val name=role+"-"+base.substringAfter('-')
+            if (name !in files) {
+                files[name]=files.getValue(base)
+                hashes.put(name,hashes.getString(base))
+            }
+            name
+        }
         val shapes=mutableMapOf<String,Pair<Int,Int>>()
         fun shape(name: String)=shapes.getOrPut(name) { ProjectStore.shape(files.getValue(name).path) }
         val sourceIds=sourceClips.keys.associate { names.getValue(it) to YouRecDocument.uuid("source:${names.getValue(it)}") }
+        val now=System.currentTimeMillis()
+        fun date(millis: Long)=(if (millis in 1..now) millis else now)/1000.0-978307200.0
         val sources=JSONArray(sourceClips.map { (path,clip) -> JSONObject().put("id",sourceIds.getValue(names.getValue(path))).put("filename",names.getValue(path))
-            .put("duration",clip.sourceOut).put("recordedAt",0).put("sha256",hashes.getString(names.getValue(path))).put("audioOnly",!clip.video).put("isStillPhoto",clip.photo).put("originalName",File(path).name.take(255))
+            .put("duration",clip.sourceOut).put("recordedAt",date(File(path).lastModified())).put("sha256",hashes.getString(names.getValue(path))).put("audioOnly",!clip.video).put("isStillPhoto",clip.photo).put("originalName",File(path).name.take(255))
             .put("events",JSONArray((clip.bookmarks+clip.marks.map(::recordingBookmark)).filter { !it.local }.distinctBy { it.id }.map { JSONObject().put("id",YouRecDocument.uuid(it.id)).put("time",it.time).put("kind","bookmark").put("detail",it.label) })) })
+        val originals=portable.originals.associateBy { it.path }
+        for (i in 0 until sources.length()) {
+            val item=sources.getJSONObject(i)
+            val original=originals[item.getString("filename")] ?: continue
+            val recipes=YouRecDocument.sourceEffects(original)
+            if (recipes.length()>0) item.put("videoEffects",recipes)
+        }
         ArchiveMetadata(target.parentFile!!,LIMIT).use { metadata ->
             val snapshots=JSONArray();var metadataBytes=0L
             var schema=12
             fun snapshot(p: Project) {
                 stop(cancelled)
                 val materialized=Editor(p).apply { load(p,portable.copy(project=p)) }.project
-                val snapshot=YouRecDocument.snapshot(materialized,sourceIds,portable.captures.size,::shape)
+                val snapshot=try {
+                    YouRecDocument.snapshot(materialized,sourceIds,portable.captures.size,::shape)
+                } catch (e: Exception) {
+                    val state=when (val step=snapshots.length()-portable.undo.size) {
+                        0 -> "Current edit"
+                        in Int.MIN_VALUE..-1 -> "Undo step ${-step}"
+                        else -> "Redo step $step"
+                    }
+                    throw IllegalArgumentException("$state. ${e.message}",e)
+                }
                 schema=maxOf(schema,YouRecDocument.schema(snapshot))
                 val data=snapshot.put("myrec",store.encode(p)).toString().toByteArray()
                 require(data.size<=32000000) { "An editing state exceeds the YouRec archive limit" }
@@ -81,7 +115,7 @@ object YouRecArchive {
             }
             portable.undo.forEach { snapshot(it.project) };snapshot(portable.project);portable.redo.asReversed().forEach { snapshot(it.project) }
             fun clips(items: List<Clip>)=store.encode(Project(clips=items.toMutableList())).getJSONArray("clips")
-            val header=JSONObject().put("schemaVersion",schema).put("id",YouRecDocument.uuid(project.id)).put("title",project.name).put("createdAt",0).put("updatedAt",0)
+            val header=JSONObject().put("schemaVersion",schema).put("id",YouRecDocument.uuid(project.id)).put("title",project.name).put("createdAt",date(now)).put("updatedAt",date(now))
                 .put("sources",sources).put("historyCursor",portable.undo.size).put("snapshotFiles",snapshots)
                 .put("captureLedger",JSONArray(portable.captures.map { JSONObject().put("clip",YouRecDocument.capture(it,sourceIds.getValue(it.path),project.width to project.height,::shape)).put("insertion",false) }))
                 .put("recordingHistoryVersion",1).put("automaticCanvasVersion",1)
@@ -135,6 +169,7 @@ object YouRecArchive {
                 require(YouRecDocument.uuid(header.getString("id"))==header.getString("id").lowercase())
                 val declared=(0 until header.getJSONArray("sources").length()).map { header.getJSONArray("sources").getJSONObject(it) }
                 require(declared.map { it.getString("id") }.distinct().size==declared.size && declared.map { it.getString("filename").lowercase() }.distinct().size==declared.size)
+                val recorded=declared.associate { it.getString("filename") to it.optDouble("recordedAt",Double.NaN) }
                 val integrity=JSONObject(String(read(zip,"integrity.json",20000000),Charsets.UTF_8));require(integer(integrity,"version") in 1..2)
                 val hashes=integrity.getJSONObject("sha256");val media=hashes.keys().asSequence().toList()
                 require(media.all { flat(it) || integrity.getInt("version")==2 && recovery(it) }) { "Invalid archived media path" }
@@ -163,6 +198,11 @@ object YouRecArchive {
                         out.fd.sync()
                     } }
                     require(size==entry.size && sum.digest().joinToString("") { "%02x".format(it) }==hashes.getString(name)) { "Damaged YouRec original: $name" }
+                    val stamp=recorded[name]
+                    if (stamp!=null && stamp.isFinite()) {
+                        val millis=((stamp+978307200)*1000).toLong()
+                        if (millis in 1..System.currentTimeMillis()) output.setLastModified(millis)
+                    }
                 }
                 val shapes=mutableMapOf<String,Pair<Int,Int>?>()
                 fun shape(name: String): Pair<Int,Int>? {

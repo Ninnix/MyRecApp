@@ -15,7 +15,7 @@ class AudioCache(internal val root: File) {
     fun get(path: String, cancelled: () -> Boolean = { false }): File {
         if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
         val source = File(path)
-        val hash = SourceAudio.identity(source, cancelled) + "-pcm-v8"
+        val hash = SourceAudio.identity(source, cancelled) + "-pcm-v9"
         val file = File(root, "$hash.f32")
         if (PcmCache.valid(file,cancelled)) return file
         val temp = File(root, "$hash.partial")
@@ -87,25 +87,66 @@ class AudioCache(internal val root: File) {
         } finally { temporary.delete() }
     }
 
-    private fun decode(path: String, target: File, limit: Long = Long.MAX_VALUE,
-                       cancelled: () -> Boolean = { false }, rawClock: Boolean = false) {
-        val extractor = MediaExtractor()
-        var codec: MediaCodec? = null
-        val presented = if (rawClock) Long.MAX_VALUE else Mp4Audio.presentedDuration(File(path))?.let { (it * 48000).roundToLong() } ?: Long.MAX_VALUE
-        val outputLimit = min(limit, presented)
+    internal fun window(path: String, first: Long, end: Long, cancelled: () -> Boolean): RandomAccessFile {
+        val temp = File(root,"window-${uid()}.partial")
         try {
-            extractor.setDataSource(path)
-            val track =
-                (0 until extractor.trackCount).firstOrNull {
-                    extractor
-                        .getTrackFormat(it)
-                        .getString(MediaFormat.KEY_MIME)
-                        ?.startsWith("audio/") == true
-                }
-            if (track == null) {
-                target.writeBytes(byteArrayOf())
+            decode(path,temp,end,cancelled,first=first)
+            return RandomAccessFile(temp,"r")
+        } finally { temp.delete() }
+    }
+
+    private fun decode(path: String, target: File, limit: Long = Long.MAX_VALUE,
+                       cancelled: () -> Boolean = { false }, rawClock: Boolean = false, first: Long = 0) {
+        val file = File(path)
+        RandomAccessFile(target,"rw").use { output ->
+            output.setLength(0)
+            Aiff.read(file)?.let {
+                it.decode(file,StereoPcm(output,first,limit,false),first,cancelled)
                 return
             }
+            val end = if (rawClock) limit else min(limit,Mp4Audio.presentedDuration(file)?.let {
+                (it*48000).roundToLong()
+            } ?: limit)
+            if (end <= first) return
+            val extractor = MediaExtractor()
+            val audio = try {
+                extractor.setDataSource(path)
+                val tracks = Mp4Audio.tracks(file)
+                val choices = (0 until extractor.trackCount).mapNotNull { index ->
+                    val f = extractor.getTrackFormat(index)
+                    if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") != true) null else index to f
+                }
+                val all = choices.mapIndexed { order, (index,format) ->
+                    val id = format.integer("track-id")
+                    val track = tracks.firstOrNull { it.id == id } ?: tracks.getOrNull(order).takeIf { choices.size == tracks.size }
+                    index to track
+                }
+                val groups = all.mapNotNull { it.second }.filter { it.group != 0 }.groupBy { it.group }
+                all.filter { (_,track) ->
+                    if (track == null) true
+                    else {
+                        val group = groups[track.group]
+                        if (group == null || group.size == 1) track.enabled
+                        else (group.firstOrNull { it.enabled } ?: group.first()) == track
+                    }
+                }.ifEmpty { all.take(1) }
+            } finally { extractor.release() }
+            for ((i,entry) in audio.withIndex()) {
+                val (track,info) = entry
+                val pcm = StereoPcm(output,first,end,i != 0)
+                decodeTrack(path,track,pcm,first,info?.offset ?: 0.0,rawClock,cancelled)
+            }
+        }
+    }
+
+    private fun MediaFormat.integer(key: String) = if (containsKey(key)) getInteger(key) else 0
+
+    private fun decodeTrack(path: String, track: Int, pcm: StereoPcm, first: Long, offset: Double,
+                            rawClock: Boolean, cancelled: () -> Boolean) {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(path)
             extractor.selectTrack(track)
             val format = extractor.getTrackFormat(track)
             // Older extractors express the edit as decoder delay; newer ones
@@ -114,6 +155,13 @@ class AudioCache(internal val root: File) {
             if (rawClock || extractor.sampleTime < 0) {
                 format.setInteger(MediaFormat.KEY_ENCODER_DELAY, 0)
                 format.setInteger(MediaFormat.KEY_ENCODER_PADDING, 0)
+            }
+            val shifted = offset>0 && extractor.sampleTime>=((offset-.05)*1e6).toLong() && extractor.sampleTime>0
+            val delay = if (shifted) 0.0 else offset
+            val seek = (first/48000.0 - delay - .25).coerceAtLeast(0.0)
+            if (seek > 0) {
+                extractor.seekTo((seek*1_000_000).toLong(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                if (extractor.sampleTime > 0) format.setInteger(MediaFormat.KEY_ENCODER_DELAY,0)
             }
             codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
             codec.configure(format, null, null, 0)
@@ -124,111 +172,70 @@ class AudioCache(internal val root: File) {
             var inputDone = false
             var outputDone = false
             val info = MediaCodec.BufferInfo()
-            var totalSource = 0L
-            var totalOutput = 0L
-            var previousLeft = 0f
-            var previousRight = 0f
-            val output = ByteBuffer.allocate(256 * 1024).order(ByteOrder.LITTLE_ENDIAN)
-            FileOutputStream(target).buffered().use { stream ->
-                while (!outputDone) {
-                    if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
-                    if (!inputDone) {
-                        val index = codec.dequeueInputBuffer(10000)
+            require(channels in 1..32 && rate in 1..768000)
+            var mix = StereoMix(channels,format.integer(MediaFormat.KEY_CHANNEL_MASK))
+            var started = false
+            while (!outputDone) {
+                if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
+                if (!inputDone) {
+                    val index = codec.dequeueInputBuffer(10000)
+                    if (index >= 0) {
+                        val buffer = codec.getInputBuffer(index)!!
+                        val size = extractor.readSampleData(buffer, 0)
+                        if (size < 0) {
+                            codec.queueInputBuffer(
+                                index,
+                                0,
+                                0,
+                                0,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                            )
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                when (val index = codec.dequeueOutputBuffer(info, 10000)) {
+                    MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val f = codec.outputFormat
+                        rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        require(channels in 1..32 && rate > 0)
+                        mix = StereoMix(channels,f.integer(MediaFormat.KEY_CHANNEL_MASK))
+                        encoding =
+                            if (f.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                                f.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                            else AudioFormat.ENCODING_PCM_16BIT
+                    }
+                    else ->
                         if (index >= 0) {
-                            val buffer = codec.getInputBuffer(index)!!
-                            val size = extractor.readSampleData(buffer, 0)
-                            if (size < 0) {
-                                codec.queueInputBuffer(
-                                    index,
-                                    0,
-                                    0,
-                                    0,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
-                                )
-                                inputDone = true
-                            } else {
-                                codec.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
-                                extractor.advance()
+                            val buffer =
+                                codec.getOutputBuffer(index)!!.order(ByteOrder.LITTLE_ENDIAN)
+                            buffer.position(info.offset)
+                            buffer.limit(info.offset + info.size)
+                            if (info.size > 0) {
+                                if (!started) {
+                                    // Some extractors report a leading empty edit in their timestamps.
+                                    val time = info.presentationTimeUs / 1e6
+                                    val origin = if (rawClock) 0.0 else time + delay
+                                    pcm.start((origin*rate).roundToLong(),rate)
+                                    started = true
+                                }
+                                val bytes = when (encoding) {
+                                    AudioFormat.ENCODING_PCM_FLOAT, AudioFormat.ENCODING_PCM_32BIT -> 4
+                                    AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+                                    else -> 2
+                                }
+                                pcm.append(mix.convert(buffer,bytes,encoding==AudioFormat.ENCODING_PCM_FLOAT))
                             }
+                            outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0 || pcm.done
+                            codec.releaseOutputBuffer(index,false)
                         }
-                    }
-                    when (val index = codec.dequeueOutputBuffer(info, 10000)) {
-                        MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val f = codec.outputFormat
-                            rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                            channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                            encoding =
-                                if (f.containsKey(MediaFormat.KEY_PCM_ENCODING))
-                                    f.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                                else AudioFormat.ENCODING_PCM_16BIT
-                        }
-                        else ->
-                            if (index >= 0) {
-                                val buffer =
-                                    codec.getOutputBuffer(index)!!.order(ByteOrder.LITTLE_ENDIAN)
-                                buffer.position(info.offset)
-                                buffer.limit(info.offset + info.size)
-                                val bytes = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
-                                val frames = info.size / (bytes * channels)
-                                val samples = FloatArray(frames * 2)
-                                for (i in 0 until frames) {
-                                    var l = 0f
-                                    var r = 0f
-                                    for (ch in 0 until channels) {
-                                        val v =
-                                            if (bytes == 4) buffer.float else buffer.short / 32768f
-                                        if (ch == 0) l = v
-                                        if (ch == 1) r = v
-                                    }
-                                    samples[i * 2] = l
-                                    samples[i * 2 + 1] = if (channels == 1) l else r
-                                }
-                                if (!rawClock && totalSource == 0L && info.presentationTimeUs < 0)
-                                    totalSource = (info.presentationTimeUs * rate / 1_000_000.0).roundToLong()
-                                val end = totalSource + frames
-                                while (frames > 0) {
-                                    val pos = totalOutput * rate / 48000.0
-                                    if (pos >= end - 1 || totalOutput >= outputLimit) break
-                                    val i = floor(pos).toLong() - totalSource
-                                    if (i < -1) {
-                                        totalOutput++
-                                        continue
-                                    }
-                                    val frac = (pos - floor(pos)).toFloat()
-                                    fun sample(ch: Int): Float {
-                                        val a =
-                                            if (i < 0)
-                                                (if (ch == 0) previousLeft else previousRight)
-                                            else samples[i.toInt() * 2 + ch]
-                                        val b = samples[(i + 1).toInt() * 2 + ch]
-                                        return a + (b - a) * frac
-                                    }
-                                    if (output.remaining() < 8) {
-                                        stream.write(output.array(), 0, output.position())
-                                        output.clear()
-                                    }
-                                    output.putFloat(sample(0))
-                                    output.putFloat(sample(1))
-                                    totalOutput++
-                                }
-                                if (frames > 0) {
-                                    previousLeft = samples[samples.size - 2]
-                                    previousRight = samples.last()
-                                }
-                                totalSource = end
-                                outputDone =
-                                    info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0 || totalOutput >= outputLimit
-                                codec.releaseOutputBuffer(index, false)
-                            }
-                    }
                 }
-                val targetFrames = min(outputLimit, (totalSource * 48000.0 / rate).roundToLong())
-                while (totalOutput < targetFrames) {
-                    if (output.remaining() < 8) { stream.write(output.array(), 0, output.position()); output.clear() }
-                    output.putFloat(previousLeft); output.putFloat(previousRight); totalOutput++
-                }
-                if (output.position() > 0) stream.write(output.array(), 0, output.position())
             }
+            if (started) pcm.finish()
         } finally {
             try {
                 codec?.stop()
@@ -266,8 +273,10 @@ class AudioMixer(
     private val cache: AudioCache,
     @Volatile private var matchListening: Boolean = false,
     private val finishing: Boolean = true,
+    private val interval: ClosedFloatingPointRange<Double>? = null,
 ) : Closeable {
     private val files = mutableMapOf<String, RandomAccessFile>()
+    private val offsets = mutableMapOf<String, Long>()
     private val states = mutableMapOf<String, Long>()
     private val stretched = mutableMapOf<Pair<String, Double>, RandomAccessFile>()
     private val studio = mutableMapOf<Pair<String, Double>, RandomAccessFile>()
@@ -285,12 +294,25 @@ class AudioMixer(
 
     fun prepare(cancelled: () -> Boolean = { false }, progress: (Float) -> Unit = {}) {
         backgrounds.prepare(project,cancelled,progress)
-        project.clips
-            .filter { it.audio }
-            .map { it.path }
-            .distinct()
-            .forEach { files[it] = RandomAccessFile(cache.get(it, cancelled), "r") }
-        for (clip in project.clips.filter { it.audio }) {
+        val audible = project.clips.filter { it.audio && (interval == null ||
+            it.start < interval.endInclusive && it.end > interval.start) }
+        for ((path,clips) in audible.groupBy { it.path }) {
+            // Pitch and neural processing depend on context outside the edit.
+            if (clips.all { it.frozen == null && it.rate == 1.0 && it.pauses == null &&
+                    it.playbackSpans.size == 1 && it.effectiveRate == 1.0 && SpeedRamp.forClip(it) == null } &&
+                !Studio.has(Project(clips=clips.toMutableList()))) {
+                val from = clips.minOf { it.sourceIn + max(0.0,(interval?.start ?: 0.0)-it.start) }
+                val to = clips.maxOf { min(it.sourceOut, it.sourceIn + (interval?.endInclusive ?: it.end)-it.start) }
+                if (to > from && (from > 0 || to < 60 || interval != null && clips.any { it.end > interval.endInclusive })) {
+                    val first = floor(from*48000).toLong().coerceAtLeast(0)
+                    offsets[path] = first
+                    files[path] = cache.window(path,first,ceil(to*48000).toLong()+2,cancelled)
+                    continue
+                }
+            }
+            files[path] = RandomAccessFile(cache.get(path,cancelled),"r")
+        }
+        for (clip in audible) {
             Studio.prepared(clip,cache,cancelled,progress) { wet ->
                 val ramp=SpeedRamp.forClip(clip)
                 if (ramp!=null) {
@@ -402,7 +424,7 @@ class AudioMixer(
             val sourceTime=if (clip.frozen==null) clip.sourceTime(time+first/48000.0)
                 else clip.frozen!!.sourceTime+clip.frozen!!.offset+time+first/48000.0-clip.start
             val startSource=if (ramp!=null) ramp.clock.outputTime(sourceTime)*48000 else sourceTime*48000/clip.effectiveRate
-            val pcm = readSource(file, max(0.0, startSource), last - first)
+            val pcm = readSource(file, max(0.0, startSource-(offsets[clip.path] ?: 0L)), last - first)
             val gain =
                 if (clip.gainDb <= -60f) 0f else 10f.pow(clip.gainDb / 20)
             val under=original.effects.filter { it.enabled && it.kind=="Undercranking" && ExistingEffects.modern(it) }

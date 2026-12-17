@@ -21,7 +21,7 @@ static int nearest(const float *sample, float centers[16][3], int count) {
 }
 
 void yr_quantizer_init(YrQuantizer *q, const uint8_t *pixels, int width, int height, int stride,
-                       int count, int palette, int monochrome) {
+                       int count, int palette, int monochrome, const int32_t *saved, int length) {
     static const float pop[3][5][3] = {
         {{26, 19, 28}, {116, 34, 60}, {192, 102, 73}, {204, 177, 86}, {238, 235, 194}},
         {{18, 24, 38}, {27, 85, 109}, {53, 145, 151}, {227, 151, 82}, {248, 234, 186}},
@@ -29,7 +29,12 @@ void yr_quantizer_init(YrQuantizer *q, const uint8_t *pixels, int width, int hei
     float centers[16][3] = {{0}};
     count = count < 2 ? 2 : count > 16 ? 16 : count;
     q->count = count;
-    if (palette > 0 && palette <= 3) {
+    if (saved && length >= 2 && length <= 16) {
+        for (int i = 0; i < count; i++) {
+            uint32_t color = saved[(int)roundf(i * (length - 1.f) / (count - 1))];
+            for (int c = 0; c < 3; c++) centers[i][c] = (color >> (16 - 8*c)) & 255;
+        }
+    } else if (palette > 0 && palette <= 3) {
         for (int i = 0; i < count; i++) {
             float position = i * 4.f / (count - 1);
             int a = (int)position, b = a < 4 ? a + 1 : a;

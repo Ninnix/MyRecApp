@@ -75,7 +75,8 @@ class RecordedBackground(val path: File,private val fps: Int,private val publish
             }
             FrameEffects.liveGeometry(bitmap,fx,fx.strength(0.0,1.0))
             val id=Effects.pixelId(fx)
-            if (id>0) Native.image(bitmap,id,fx.strength(0.0,1.0),fx.number("colors",5f),fx.number("smoothing",.5f),fx.number("dither")==1f,fx.number("palette").toInt(),fx.number("bw")==1f)
+            if (id==5) Quantization.apply(bitmap,fx,fx.strength(0.0,1.0))
+            else if (id>0) Native.image(bitmap,id,fx.strength(0.0,1.0),fx.number("colors",5f),fx.number("smoothing",.5f),fx.number("dither")==1f,fx.number("palette").toInt(),fx.number("bw")==1f)
         }
         for (fx in chain.filter { it.kind=="Letterbox" || FrameEffects.modern(it) && it.kind=="Widescreen 1953" })
             FrameEffects.decorate(bitmap,fx.sampled(time),fx.strength(0.0,1.0))
