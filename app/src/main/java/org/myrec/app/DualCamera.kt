@@ -33,12 +33,18 @@ class DualCamera(
     private val initialPairs = renderer.pairedFrames
     private val timeout = Runnable { if (!started) fail("Both cameras could not stream together") }
     private val focusLocks = BooleanArray(2)
+    private val targets = arrayOfNulls<CameraPoint>(2)
+    private val lastTargets = arrayOfNulls<CameraPoint>(2)
+    private val submitted = BooleanArray(2)
+    private var refresh: (() -> Unit)? = null
     var inputSizes = emptyList<Size>()
         private set
 
-    init {
+    init { handler.post { if (!closed) open() } }
+
+    private fun open() {
         try {
-            if (probe) handler.postDelayed(timeout, 8000)
+            handler.postDelayed(timeout,8000)
             ids.forEachIndexed { index, id ->
                 manager.openCamera(
                     id,
@@ -96,6 +102,7 @@ class DualCamera(
             val candidates = if (probe) sizes.reversed() else sizes
             // Individual lens maxima do not establish a concurrent stream combination.
             for (size in candidates) {
+                if (closed) return
                 if (!supported.all { size in it }) continue
                 renderer.clearInputs()
                 val inputs =
@@ -152,6 +159,7 @@ class DualCamera(
             }
             inputSizes = selected
             devices.forEachIndexed { index, device ->
+                if (closed) return
                 val camera = device!!
                 val chars = characteristics[index]
                 val surface = surfaces[index]
@@ -180,9 +188,11 @@ class DualCamera(
                                         return
                                     }
                                     sessions[index] = session
-                                    update(1f, false, false, 0)
                                     configured++
-                                    if (configured == 2) { if (probe) awaitFrames() else ready() }
+                                    if (configured==2) {
+                                        update(1f,false,false,0)
+                                        awaitFrames()
+                                    }
                                 }
 
                                 override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -206,12 +216,31 @@ class DualCamera(
         ready()
     }
 
+    fun focus(index: Int, point: CameraPoint): String? {
+        if (closed || sessions[index]==null) return "Waiting for camera"
+        val chars=manager.getCameraCharacteristics(ids[index])
+        val modes=chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+        if (!CameraFocus.canLock(CameraFocus.mode(modes))) return "This camera has fixed focus"
+        if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0)==0)
+            return "This lens chooses its own focus point"
+        targets[index]=point
+        refresh?.invoke()
+        handler.postDelayed({
+            if (!closed && targets[index]===point) {
+                targets[index]=null
+                refresh?.invoke()
+            }
+        },3000)
+        return null
+    }
+
     fun update(zoom: Float, focusLocked: Boolean, torch: Boolean, primary: Int,follow: Boolean=false,stabilize: Boolean=true) {
         if (android.os.Looper.myLooper() != handler.looper) {
             handler.post { update(zoom, focusLocked, torch, primary,follow,stabilize) }
             return
         }
         if (closed) return
+        refresh={ update(zoom,focusLocked,torch,primary,follow,stabilize) }
         try {
             requests.forEachIndexed { index, r ->
                 if (r == null || sessions[index] == null) return@forEachIndexed
@@ -222,14 +251,18 @@ class DualCamera(
                     focusLocked &&
                         index == primary &&
                         modes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)
-                r.set(
-                    CaptureRequest.CONTROL_AF_MODE,
-                    if (lock) CaptureRequest.CONTROL_AF_MODE_AUTO else CameraFocus.mode(modes),
-                )
-                if (lock != focusLocks[index]) {
+                val mode=if (lock) CaptureRequest.CONTROL_AF_MODE_AUTO else CameraFocus.mode(modes)
+                val first=!submitted[index]
+                val point=targets[index]
+                val start=CameraFocus.singleShot(mode) && !lock && (first || point!=null && lastTargets[index]!==point)
+                lastTargets[index]=point
+                submitted[index]=true
+                r.set(CaptureRequest.CONTROL_AF_MODE,mode)
+                CameraFocus.meter(r,chars,point,inputSizes[index])
+                if (lock != focusLocks[index] || start) {
                     r.set(
                         CaptureRequest.CONTROL_AF_TRIGGER,
-                        if (lock) CaptureRequest.CONTROL_AF_TRIGGER_START
+                        if (lock || start) CaptureRequest.CONTROL_AF_TRIGGER_START
                         else CaptureRequest.CONTROL_AF_TRIGGER_CANCEL,
                     )
                     sessions[index]!!.capture(r.build(), null, handler)
@@ -280,10 +313,12 @@ class DualCamera(
     override fun close() {
         closed = true
         handler.removeCallbacks(timeout)
-        sessions.forEach { it?.close() }
-        devices.forEach { it?.close() }
-        sessions.fill(null)
-        devices.fill(null)
+        handler.post {
+            sessions.forEach { it?.close() }
+            devices.forEach { it?.close() }
+            sessions.fill(null)
+            devices.fill(null)
+        }
     }
 
     companion object {

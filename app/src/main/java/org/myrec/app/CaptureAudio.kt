@@ -9,14 +9,15 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.*
 
 /** One AAC sample clock survives input format negotiation and camera replacement. */
-class CaptureAudio(
+class CaptureAudio internal constructor(
+    private val codec: MediaCodec,
     private val file: File,
     private val clock: RecordingClock,
     private val failure: (Throwable) -> Unit,
 ) : Closeable {
     private data class Block(val pcm: FloatArray, val timestamp: Long)
     private val queue = ArrayBlockingQueue<Block>(64)
-    private val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+
     private val normalizer = RecordingAudioClock()
     @Volatile private var finishAt = -1L
     private var finishDeadline = Long.MAX_VALUE
@@ -31,13 +32,25 @@ class CaptureAudio(
     val insertedSilence get() = normalizer.insertedSilence
     val clockCorrections get() = normalizer.corrections
 
+    constructor(file: File, clock: RecordingClock, failure: (Throwable) -> Unit):
+        this(openEncoder(),file,clock,failure)
+
+    companion object {
+        internal fun openEncoder(): MediaCodec {
+            val codec=MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            try {
+                codec.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC,48000,2).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE,MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE,192000)
+                },null,null,MediaCodec.CONFIGURE_FLAG_ENCODE)
+                codec.start()
+                return codec
+            } catch (e: Throwable) { codec.release(); throw e }
+        }
+    }
+
     init {
         try {
-            codec.configure(MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC,48000,2).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE,MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE,192000)
-            },null,null,MediaCodec.CONFIGURE_FLAG_ENCODE)
-            codec.start()
             worker = Thread({ run() },"capture-audio").apply { start() }
         } catch (e: Throwable) { close(); throw e }
     }

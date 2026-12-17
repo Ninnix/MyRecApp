@@ -5,6 +5,7 @@ import android.media.*
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.Surface
 import java.util.concurrent.Executors
 import kotlin.math.*
@@ -30,7 +31,7 @@ class Playback(
     private var pendingRender: Pair<Project, Double>? = null
     private var scrubbing = false
     private var resumeAfterScrub: Double? = null
-    private data class DirectKey(val surface: Surface, val path: String, val clip: String, val width: Int, val height: Int)
+    private data class DirectKey(val surface: Surface, val path: String, val offset: Long, val width: Int, val height: Int)
     private var directDecoder: VideoDecoder? = null
     private var directKey: DirectKey? = null
     private var failedDirect: DirectKey? = null
@@ -62,6 +63,7 @@ class Playback(
                     (Studio.signature(before) != Studio.signature(after) ||
                         before.clips.map { it.id } != after.clips.map { it.id }))
             field = value
+            videoSnapshot = null
             if (value != null) hideSurface()
             if (restart) {
                 val end = until
@@ -86,27 +88,41 @@ class Playback(
         ui.removeCallbacks(refreshInspection)
         ui.postDelayed(refreshInspection, 85)
     }
-    private val tick =
-        object : Runnable {
-            override fun run() {
-                if (!playing) return
-                editor.cursor =
-                    baseTime +
-                        (SystemClock.elapsedRealtime() - baseClock) / 1000.0 * editor.playbackRate
-                val end = min(until, (previewProject ?: editor.project).duration)
-                if (editor.cursor >= end) {
-                    editor.cursor = end
-                    pause()
-                    refresh()
-                    return
-                }
+    private val display = Choreographer.getInstance()
+    private var videoSnapshot: Project? = null
+    private var nextVideoFrame = 0L
+    private val tick = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!playing) return
+            val project = previewProject ?: editor.project
+            val elapsed = (frameTimeNanos - baseClock).coerceAtLeast(0)
+            editor.cursor = baseTime + elapsed / 1e9 * editor.playbackRate
+            val end = min(until, project.duration)
+            if (editor.cursor >= end) {
+                editor.cursor = end
+                pause()
                 refresh()
-                onTick()
-                ui.postDelayed(this, 33)
+                return
             }
+            // Let the playhead follow the display. Decode once per project frame,
+            // skipping expired slots when the renderer falls behind.
+            val rate = project.fps.coerceIn(1,60)
+            val slot = elapsed * rate / 1_000_000_000L
+            if (slot >= nextVideoFrame) {
+                nextVideoFrame = slot + 1
+                val position=baseTime + slot.toDouble()/rate * editor.playbackRate
+                val ticket=generation
+                ui.post {
+                    if (ticket==generation && playing && !closed) enqueue(project,position)
+                }
+            }
+            onTick()
+            if (playing) display.postFrameCallback(this)
         }
+    }
 
     fun refresh(project: Project = previewProject ?: editor.project) {
+        videoSnapshot = null
         enqueue(project, editor.cursor)
     }
 
@@ -118,7 +134,9 @@ class Playback(
             pendingRender = project to position
             return
         }
-        val snapshot = project.duplicate()
+        val snapshot = if ((playing || scrubbing) && project === (previewProject ?: editor.project))
+            videoSnapshot ?: project.duplicate().also { videoSnapshot = it }
+        else project.duplicate()
         rendering = true
         val ratio = snapshot.width.toDouble() / snapshot.height
         val edge = if (playing && inspectionZoom<=1f) playbackEdge else if (inspectionZoom <= 1f) 768 else
@@ -134,7 +152,7 @@ class Playback(
             snapshot.active(position).singleOrNull()?.takeIf { !it.photo && it.frozen==null && it.rate==1.0 && it.pauses==null &&
                 it.effects.none { fx -> fx.enabled && fx.kind !in Effects.audio } }
             else null
-        val direct=clip?.let { source -> outputSurface()?.let { DirectKey(it,source.path,source.id,snapshot.width,snapshot.height) } }
+        val direct=clip?.let { source -> outputSurface()?.let { DirectKey(it,source.path,((source.sourceIn-source.start)*1e6).roundToLong(),snapshot.width,snapshot.height) } }
         directRequested=direct!=null
         video.execute {
             try {
@@ -166,14 +184,15 @@ class Playback(
                 val bitmap = frames.render(snapshot, position, w, h,originalStabilization = original,preview=true)
                 val elapsed=(SystemClock.elapsedRealtimeNanos()-start)/1e6
                 ui.post {
-                    if (!closed && preparation==preparationEpoch) {
+                    if (!closed && preparation==preparationEpoch && (!live || ticket==generation)) {
                         hideSurface()
                         onFrame(bitmap)
                     } else bitmap.recycle()
                     if (live && playing && ticket==generation) {
-                        slowFrames=if (elapsed>33) slowFrames+1 else 0
+                        val budget=1000.0/snapshot.fps.coerceIn(24,60)
+                        slowFrames=if (elapsed>budget) slowFrames+1 else 0
                         if (slowFrames>=3) {
-                            playbackEdge=(edge*sqrt(28/elapsed)).roundToInt().coerceIn(384,edge)
+                            playbackEdge=(edge*sqrt(.85*budget/elapsed)).roundToInt().coerceIn(384,edge)
                             slowFrames=0
                         }
                     }
@@ -215,7 +234,7 @@ class Playback(
         val speed = editor.playbackRate
         until = limit
         baseTime = start
-        baseClock = SystemClock.elapsedRealtime()
+        nextVideoFrame = 0
         playing = true
         onTick()
         audio.execute {
@@ -262,9 +281,9 @@ class Playback(
                     output.playbackParams = PlaybackParams().setSpeed(speed)
                     var position = start
                     baseTime = start
-                    baseClock = SystemClock.elapsedRealtime()
+                    baseClock = System.nanoTime()
                     output.play()
-                    ui.post { if (ticket == generation && playing) tick.run() }
+                    ui.post { if (ticket == generation && playing) display.postFrameCallback(tick) }
                     while (
                         playing && ticket == generation && position < min(until, snapshot.duration)
                     ) {
@@ -306,7 +325,9 @@ class Playback(
         playing = false
         onAnalysis(null)
         generation++
-        ui.removeCallbacks(tick)
+        display.removeFrameCallback(tick)
+        videoSnapshot = null
+        pendingRender = null
         try {
             track?.pause()
             track?.flush()
@@ -337,7 +358,7 @@ class Playback(
             resumeAfterScrub = resume
         }
         editor.cursor = t.coerceIn(0.0, editor.project.duration)
-        refresh()
+        enqueue(previewProject ?: editor.project, editor.cursor)
         onTick()
     }
 

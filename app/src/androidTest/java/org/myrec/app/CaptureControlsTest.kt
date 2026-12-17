@@ -76,6 +76,16 @@ object CaptureControlsTest {
             }
             error("Could not click $title")
         }
+        fun awaitSave() {
+            val deadline=SystemClock.uptimeMillis()+10000
+            while (SystemClock.uptimeMillis()<deadline) {
+                var ready=false
+                onMain { ready=!capture.finalizing }
+                if (ready) return
+                Thread.sleep(25)
+            }
+            error("Recording did not finish saving")
+        }
         fun tap(id: String, vertical: Float = .5f) {
             if (id == "torch") {
                 onMain { check(capture.controlBounds("torch") == null) }
@@ -243,6 +253,7 @@ object CaptureControlsTest {
                     tap("pause")
                     Thread.sleep(500)
                     tap("record")
+                    awaitSave()
                     val clip = a.editor.project.clips.single()
                     check(clip.marks.size == 2)
                     check(clip.marks.all { it > .3 && it < clip.duration })
@@ -412,9 +423,11 @@ object CaptureControlsTest {
                     }
                     Thread.sleep(900)
                     tap("settings")
-                    click("Use two cameras")
+                    val fast=name=="portrait" && front in pair && back in pair
+                    click(if (fast) "Fast flip · Use both cameras" else "Use two cameras")
                     click("Camera settings done")
                     Thread.sleep(1400)
+                    if (fast) onMain { check(capture.insetBounds()==null) }
                     tap("dual")
                     tap("pip")
                     tap("dualDone")
@@ -497,6 +510,7 @@ object CaptureControlsTest {
                     check(a.window.attributes.screenBrightness == .42f)
                     render("$name-inset-resized").recycle()
                     tap("record")
+                    awaitSave()
                     check(a.editor.project.clips.size == 1)
                     val clip = a.editor.project.clips.single()
                     VideoDecoder(clip.path).use {

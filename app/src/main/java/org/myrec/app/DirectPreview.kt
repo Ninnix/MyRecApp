@@ -8,6 +8,10 @@ import android.graphics.SurfaceTexture
 import android.view.Surface
 import android.view.TextureView
 
+internal fun android.view.View.preferVideoRate(fps: Int) {
+    if (android.os.Build.VERSION.SDK_INT>=35) requestedFrameRate=fps.toFloat()
+}
+
 internal class DirectPreview(context: Context, private val changed: () -> Unit) :
     TextureView(context), TextureView.SurfaceTextureListener {
     var surface: Surface? = null

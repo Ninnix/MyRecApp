@@ -32,6 +32,11 @@ class EditorView(
 
     var preparing: Float? = null
     var playing = false
+        set(value) {
+            if (value==field) return
+            field=value
+            preferVideoRate(if (value) editor.project.fps else 0)
+        }
     var fullscreen = false
     internal var remoteEditingConnected = false
         set(value) { field = value; invalidate() }

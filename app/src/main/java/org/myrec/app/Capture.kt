@@ -9,7 +9,6 @@ import android.content.*
 import android.content.pm.PackageManager
 import android.graphics.*
 import android.hardware.camera2.*
-import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.display.DisplayManager
@@ -27,7 +26,7 @@ import kotlin.math.*
 class Capture(
     private val activity: MainActivity,
     private val store: ProjectStore,
-    private val onClip: (Clip, Double?) -> Unit,
+    private val onClip: (Clip, Double?, Int) -> Unit,
     private val onEdit: () -> Unit,
 ) : FrameLayout(activity) {
     private val texture = TextureView(activity)
@@ -99,8 +98,8 @@ class Capture(
     internal val mirrorPreview get() = prefs.getBoolean("mirrorFrontPreview", true)
     internal val mirrorRecording get() = prefs.getBoolean("mirrorFrontRecording", false)
     private var device: CameraDevice? = null
-    private var session: CameraCaptureSession? = null
-    private var request: CaptureRequest.Builder? = null
+    @Volatile private var session: CameraCaptureSession? = null
+    @Volatile private var request: CaptureRequest.Builder? = null
     @Volatile private var recorder: CaptureRecorder? = null
     private var hdr = false
     @Volatile internal var softwareHdr = false
@@ -128,7 +127,7 @@ class Capture(
         } else 0f
         renderer.primaries(index,profile,hdrColor.warmGain(id,profile),gain)
     }
-    private var colorGeneration = 0
+    @Volatile private var colorGeneration = 0
     private var recordingSurface: CameraRecordingSurface? = null
     private var composition: CameraComposition? = null
     private var dualCamera: DualCamera? = null
@@ -150,7 +149,7 @@ class Capture(
     private var lenses = emptyList<CameraLens>()
     private var opening = false
     private var pendingSwitch: String? = null
-    private var closed = false
+    @Volatile private var closed = false
     private var videoSize = Size(1920, 1080)
     private var captureSize = videoSize
     internal var front = false
@@ -192,7 +191,7 @@ class Capture(
     @Volatile internal var latestResult: TotalCaptureResult? = null
         private set
 
-    private var focusLocked = false
+    @Volatile private var focusLocked = false
     private var manualFocus = false
     private var focusDistance = 0f
     private var maximumFocusDistance = 0f
@@ -205,9 +204,11 @@ class Capture(
     private var focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_IDLE
     private var meteringSupported = false
     private var tapFocusMode = CaptureRequest.CONTROL_AF_MODE_OFF
-    private class PreviewFocus(val session: CameraCaptureSession, val point: CameraPoint, val marker: PointF,
+    private var recovery = CameraFocus.Recovery()
+    private class PreviewFocus(val session: CameraCaptureSession?, val point: CameraPoint?, val marker: PointF?,
         val rotation: Int, val zoom: Float, val until: Long) {
         var scanning = true
+        var replaceScan = false
     }
     @Volatile private var previewFocus: PreviewFocus? = null
     private var torch = false
@@ -349,7 +350,7 @@ class Capture(
                     }
                 }
                 recoverMicrophone(now)
-                if ((liveEffects.any { it.enabled } || focusPeaking && dualLayout == 4) && texture.isAvailable && failedEffectGeneration!=effectGeneration.toLong())
+                if (liveEffects.any { it.enabled && it.kind in BackgroundEffect.kinds } && texture.isAvailable && failedEffectGeneration!=effectGeneration.toLong())
                     updateLiveFrame()
                 overlay.invalidate()
                 ui.postDelayed(this, 66)
@@ -383,6 +384,9 @@ class Capture(
                 override fun onSurfaceTextureUpdated(s: SurfaceTexture) {
                     if (holdingPreview && s.timestamp >= previewAfter) releaseHeldPreview()
                     previewTimeObserver?.invoke(System.nanoTime())
+                    if (!rendering && failedEffectGeneration!=effectGeneration.toLong() &&
+                        (focusPeaking && dualLayout==4 || liveEffects.any { it.enabled }) &&
+                        liveEffects.none { it.enabled && it.kind in BackgroundEffect.kinds }) updateLiveFrame()
                 }
             }
         audioManager.registerAudioDeviceCallback(audioDevices, ui)
@@ -619,37 +623,56 @@ class Capture(
             effectGeneration++
             return
         }
-        if (focusLocked || dualLayout != 4 || dualCamera != null) return
-        val target = session ?: return
-        if (!CameraFocus.canLock(focusMode)) {
-            activity.message("This camera has fixed focus")
-            return
-        }
-        if (!meteringSupported) {
-            activity.message("This lens chooses its own focus point")
-            return
-        }
-        val point = composition?.previewSourcePoint(px, py) ?: return
-        val timeout = 1500L
-        val focus = PreviewFocus(target, point, PointF(x, y), displayRotation,
-            assistInputZoom ?: zoom, SystemClock.uptimeMillis() + timeout)
+        if (focusLocked) return
+        val target=session
+        val pair=dualCamera
+        val renderer=composition ?: return
+        if (target==null && pair==null) return
+        val rotation=displayRotation
+        val inputZoom=assistInputZoom ?: zoom
+        val marker=PointF(x,y)
         cameraHandler.post {
-            if (session !== target || closed || paused || focusLocked) return@post
-            previewFocus = focus
-            focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_START
-            updateRequest()
-            cameraHandler.postDelayed({ finishPreviewFocus(focus) }, timeout)
-            ui.post { overlay.invalidate() }
+            if (session!==target || dualCamera!==pair || closed || paused || focusLocked) return@post
+            val (index,point)=try { renderer.focusPoint(px,py) } catch (_: IllegalStateException) { null } ?: return@post
+            if (pair!=null) {
+                val reason=pair.focus(index,point)
+                if (reason!=null) ui.post { if (dualCamera===pair) activity.message(reason) }
+                else {
+                    previewFocus=PreviewFocus(null,point,marker,rotation,inputZoom,SystemClock.uptimeMillis()+1500)
+                    ui.post { overlay.invalidate() }
+                }
+            } else if (!CameraFocus.canLock(focusMode) || !meteringSupported) {
+                val reason=if (CameraFocus.canLock(focusMode)) "This lens chooses its own focus point" else "This camera has fixed focus"
+                ui.post { if (session===target) activity.message(reason) }
+            } else if (target!=null && target===session) {
+                startFocus(PreviewFocus(target,point,marker,rotation,inputZoom,SystemClock.uptimeMillis()+1500))
+                ui.post { overlay.invalidate() }
+            }
         }
+    }
+
+    private fun startFocus(focus: PreviewFocus) {
+        focus.replaceScan=previewFocus?.scanning==true || CameraFocus.singleShot(focusMode)
+        previewFocus=focus
+        focusTrigger=CaptureRequest.CONTROL_AF_TRIGGER_START
+        updateRequest()
+        cameraHandler.postDelayed({ finishPreviewFocus(focus) },1200)
     }
 
     private fun finishPreviewFocus(focus: PreviewFocus) {
         if (previewFocus !== focus || !focus.scanning || session !== focus.session || closed) return
         focus.scanning = false
-        if (focusMode == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO ||
-            focusMode == CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        // Changing AUTO back to continuous releases the lock. Sending CANCEL
+        // as well can reset lens position just after a successful scan.
+        if (tapFocusMode==focusMode && !CameraFocus.singleShot(focusMode))
             focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_CANCEL
         updateRequest()
+        if (focus.point!=null) cameraHandler.postDelayed({
+            if (previewFocus===focus && focus.session===session && !closed && !focusLocked) {
+                previewFocus=null
+                updateRequest()
+            }
+        },if (focusState==CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED) 3000 else 700)
     }
 
     internal fun toggleFocusPeaking() {
@@ -702,12 +725,11 @@ class Capture(
                         .filter { it.width <= videoSize.width }
                         .maxByOrNull { it.width * it.height }
                     ?: sizes.first()
-            manager.openCamera(
-                id,
-                object : CameraDevice.StateCallback() {
+            val generation=colorGeneration
+            val callback=object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
                         opening = false
-                        if (closed || !texture.isAvailable || dualLayout!=4 || pendingSwitch != null) {
+                        if (closed || generation!=colorGeneration || !texture.isAvailable || dualLayout!=4 || pendingSwitch != null) {
                             camera.close()
                             val next=pendingSwitch
                             pendingSwitch=null
@@ -719,8 +741,9 @@ class Capture(
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
-                        opening = false
                         camera.close()
+                        if (generation!=colorGeneration || device!=null && device!==camera) return
+                        opening = false
                         device = null
                         if (recording && !paused) {
                             ui.post {
@@ -731,8 +754,9 @@ class Capture(
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        opening = false
                         camera.close()
+                        if (generation!=colorGeneration || device!=null && device!==camera) return
+                        opening = false
                         device = null
                         ui.post {
                             if (recording && !paused) {
@@ -741,9 +765,18 @@ class Capture(
                             } else activity.message("Camera unavailable ($error)")
                         }
                     }
-                },
-                ui,
-            )
+                }
+            cameraHandler.post {
+                try {
+                    manager.openCamera(id, callback, ui)
+                } catch (e: Exception) {
+                    ui.post {
+                        opening=false
+                        if (!closed && generation!=colorGeneration) openDefault()
+                        else if (!closed) activity.message(e.message ?: "Cannot open camera")
+                    }
+                }
+            }
         } catch (e: Exception) {
             opening = false
             activity.message(e.message ?: "Cannot open camera")
@@ -802,8 +835,9 @@ class Capture(
                             return
                         }
                         session = s
+                        recovery = CameraFocus.Recovery()
                         focusTrigger =
-                            if (focusLocked) CaptureRequest.CONTROL_AF_TRIGGER_START
+                            if (!manualFocus && (focusLocked || CameraFocus.singleShot(focusMode))) CaptureRequest.CONTROL_AF_TRIGGER_START
                             else CaptureRequest.CONTROL_AF_TRIGGER_IDLE
                         updateRequest()
                         if (pendingStart) {
@@ -827,7 +861,7 @@ class Capture(
                         }
                         ui.post {
                             transform()
-                            if (!recording) startMeter()
+                            if (!recording) { startMeter(); prepareEncoders() }
                         }
                     }
 
@@ -852,8 +886,7 @@ class Capture(
                             }
                         }
                     }
-                camera.createCaptureSession(
-                    SessionConfiguration(
+                val config=SessionConfiguration(
                             SessionConfiguration.SESSION_REGULAR,
                             outputs,
                             { command -> ui.post(command) },
@@ -866,8 +899,8 @@ class Capture(
                                     manager.getCameraCharacteristics(cameraId),composition!!.inputFormat,
                                 )
                         }
-                )
-            } else camera.createCaptureSession(surfaces, callback, ui)
+                configureSession(camera,builder) { camera.createCaptureSession(config) }
+            } else configureSession(camera,builder) { camera.createCaptureSession(surfaces,callback,ui) }
         } catch (e: Exception) {
             ui.post {
                 if (device!==camera || generation!=colorGeneration) return@post
@@ -876,20 +909,54 @@ class Capture(
         }
     }
 
-    private fun cameraFrameRate(chars: CameraCharacteristics): Range<Int>? {
-        val fps = prefs.getInt("fps", 30)
-        return chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?.filter { it.contains(fps) }?.minByOrNull { it.upper - it.lower }
+    private fun configureSession(camera: CameraDevice, builder: CaptureRequest.Builder, start: () -> Unit) {
+        cameraHandler.post {
+            if (request!==builder) return@post
+            try { start() }
+            catch (e: Exception) {
+                ui.post {
+                    if (device===camera && request===builder)
+                        cameraFormatFailure(e.message ?: "Cannot start camera preview")
+                }
+            }
+        }
+    }
+
+    private val captureFps get()=if (dualLayout==4) prefs.getInt("fps",30) else 30
+
+    internal fun setFrameRate(fps: Int) {
+        if (recording || dualLayout!=4 || cameraId.isEmpty() || fps !in listOf(24,30,60)) return
+        val chars=manager.getCameraCharacteristics(cameraId)
+        val rate=cameraFrameRate(chars,fps)
+        val duration=runCatching {
+            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputMinFrameDuration(SurfaceTexture::class.java,captureSize)
+        }.getOrNull() ?: 0L
+        if (rate==null || duration>1_020_000_000L/fps) {
+            activity.message("This camera cannot record $fps fps at this resolution")
+            return
+        }
+        prefs.edit().putInt("fps",fps).apply()
+        composition?.frameRate(rate.upper)
+        transform()
+        prepareEncoders()
+        updateRequest()
+    }
+
+    private fun cameraFrameRate(chars: CameraCharacteristics, fps: Int=captureFps): Range<Int>? {
+        val ranges=chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return null
+        return ranges.filter { it.contains(fps) }.minByOrNull { it.upper-it.lower }
+            ?: ranges.filter { it.lower>=fps }.minByOrNull { it.upper }
     }
 
     private fun updateRequest() {
-        updateAssistance()
-        dualCamera?.let {
-            it.update(zoom, focusLocked, torch && !front, selectedPair()?.indexOf(cameraId)?.coerceAtLeast(0) ?: 0,faceFollowEnabled,prefs.getBoolean("stabilization",true))
+        if (Looper.myLooper()!=cameraHandler.looper) {
+            updateAssistance()
+            cameraHandler.post { updateRequest() }
             return
         }
-        if (Looper.myLooper() != cameraHandler.looper) {
-            cameraHandler.post { updateRequest() }
+        dualCamera?.let {
+            it.update(zoom, focusLocked, torch && !front, selectedPair()?.indexOf(cameraId)?.coerceAtLeast(0) ?: 0,faceFollowEnabled,prefs.getBoolean("stabilization",true))
             return
         }
         val r = request ?: return
@@ -949,21 +1016,9 @@ class Capture(
                             ),
                         )
                     }
-            if (meteringSupported) {
-                val corrected = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-                val active = if (r.get(CaptureRequest.DISTORTION_CORRECTION_MODE) == CaptureRequest.DISTORTION_CORRECTION_MODE_OFF)
-                    characteristics.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE) ?: corrected else corrected
-                val crop = r.get(CaptureRequest.SCALER_CROP_REGION) ?: active
-                val region = if (focus != null && crop != null && !crop.isEmpty) {
-                    val rect = CameraRect(crop.left.toDouble(), crop.top.toDouble(), crop.right.toDouble(), crop.bottom.toDouble())
-                    val area = CameraFocus.meteringArea(focus.point, rect, captureSize.width.toDouble() / captureSize.height)
-                    MeteringRectangle(Rect(area.left.roundToInt(), area.top.roundToInt(),
-                        area.right.roundToInt(), area.bottom.roundToInt()), MeteringRectangle.METERING_WEIGHT_MAX)
-                } else MeteringRectangle(0, 0, 0, 0, 0)
-                r.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
-            }
+            if (meteringSupported) CameraFocus.meter(r,characteristics,focus?.point,captureSize)
             if (focusTrigger != CaptureRequest.CONTROL_AF_TRIGGER_IDLE) {
-                if (scan != null && focusTrigger == CaptureRequest.CONTROL_AF_TRIGGER_START) {
+                if (scan?.replaceScan == true && focusTrigger == CaptureRequest.CONTROL_AF_TRIGGER_START) {
                     // A new tap can arrive before the last scan finishes.
                     r.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
                     session?.capture(r.build(), null, cameraHandler)
@@ -988,6 +1043,11 @@ class Capture(
                         val tap = request.tag as? PreviewFocus
                         if (tap != null && (focusState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
                                 focusState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)) finishPreviewFocus(tap)
+                        if (tap==null && !focusLocked && !paused && previewFocus?.scanning!=true &&
+                            !CameraFocus.singleShot(focusMode) && CameraFocus.singleShot(tapFocusMode) &&
+                            recovery.scan(focusState,SystemClock.uptimeMillis())) {
+                            startFocus(PreviewFocus(session,null,null,displayRotation,inputZoom,0))
+                        }
                         if (cameraTracking()) {
                             val faces=CameraFaces.boxes(characteristics,result,captureSize.width,captureSize.height)
                             val time=CameraFaces.time(characteristics,result);val applied=CameraFaces.zoom(characteristics,result)
@@ -1005,7 +1065,9 @@ class Capture(
 
     private fun previewBufferSize(): Size {
         val w=texture.width.coerceAtLeast(1); val h=texture.height.coerceAtLeast(1)
-        val scale=if (hdr) min(1.0,1280.0/max(w,h)) else 1.0
+        // Scaling a 1080p camera to the display twice wastes bandwidth at 60 fps.
+        val limit=if (hdr) 1280 else if (dualLayout!=4) 1920 else max(captureSize.width,captureSize.height)
+        val scale=min(1.0,limit.toDouble()/max(w,h))
         val size=Size((w*scale).roundToInt().coerceAtLeast(1),(h*scale).roundToInt().coerceAtLeast(1))
         if (size!=previewBuffer) texture.surfaceTexture?.let { it.setDefaultBufferSize(size.width,size.height); previewBuffer=size }
         return size
@@ -1043,6 +1105,7 @@ class Capture(
 
     private fun transform() {
         composition?.let {
+            texture.preferVideoRate(captureFps)
             val buffer=previewBufferSize()
             texture.setTransform(Matrix())
             val rotation = activity.windowManager.defaultDisplay.rotation
@@ -1143,13 +1206,22 @@ class Capture(
             }
     }
 
+    private var nextZoomRequest=0L
+    private val submitZoom=Runnable {
+        nextZoomRequest=SystemClock.uptimeMillis()+1000/captureFps
+        if (!closed) updateRequest()
+    }
+
     private fun updateZoom(value: Float) {
         zoom = value
         if (assistInputZoom != null && (faceFollowEnabled || manualCameraPan)) {
             assistBaseZoom = trackingBase()
             assistInputZoom = assistBaseZoom
         }
-        updateRequest()
+        // A 120 Hz gesture can otherwise replace the same sensor request four times.
+        ui.removeCallbacks(submitZoom)
+        if (SystemClock.uptimeMillis()>=nextZoomRequest) submitZoom.run()
+        else ui.postAtTime(submitZoom,nextZoomRequest)
         overlay.invalidate()
     }
 
@@ -1425,13 +1497,10 @@ class Capture(
     }
 
     internal fun insetBounds(): RectF? =
-        composition?.insetBounds()?.let {
-            RectF(
-                texture.left + it.left * texture.width,
-                texture.top + it.top * texture.height,
-                texture.left + it.right * texture.width,
-                texture.top + it.bottom * texture.height,
-            )
+        composition?.controls?.takeIf { dualLayout==0 || dualLayout==5 }?.let {
+            val r=it.copy().regions(dualLayout,texture.width.toDouble(),texture.height.toDouble())[1]
+            RectF(texture.left+r.left.toFloat(),texture.top+r.top.toFloat(),
+                texture.left+r.right.toFloat(),texture.top+r.bottom.toFloat())
         }
 
     private fun swapCameras() {
@@ -1517,9 +1586,55 @@ class Capture(
     internal var finalizing = false
         private set
 
+    private var prepared: CaptureRecorder.Encoders?=null
+    private var preparing: CaptureRecorder.Format?=null
+    private var startRequested=false
+
+    private fun discardEncoders() {
+        preparing=null
+        prepared?.let { ProjectStore.captureWork.execute { it.close() } }
+        prepared=null
+    }
+
+    private fun recordingFormat()=CaptureRecorder.Format(videoSize.width,videoSize.height,captureFps,hdr)
+
+    private fun prepareEncoders() {
+        if (closed || recording || finalizing || !readyToRecord) return
+        val format=recordingFormat()
+        if (prepared?.format==format || preparing==format) return
+        discardEncoders()
+        preparing=format
+        ProjectStore.captureWork.execute {
+            val result=runCatching { CaptureRecorder.Encoders(format) }
+            ui.post {
+                if (preparing!==format || closed || recording || !readyToRecord || recordingFormat()!=format) {
+                    result.getOrNull()?.let { ProjectStore.captureWork.execute { it.close() } }
+                    if (preparing===format) preparing=null
+                } else {
+                    preparing=null
+                    prepared=result.getOrNull()
+                    if (startRequested) {
+                        startRequested=false
+                        if (prepared!=null) start()
+                        else activity.message(result.exceptionOrNull()?.message ?: "Cannot prepare recording")
+                    }
+                }
+            }
+        }
+    }
+
+    internal fun recordButton() {
+        when {
+            recording -> stop(background=true)
+            startRequested -> startRequested=false
+            finalizing -> startRequested=true
+            else -> start()
+        }
+        overlay.invalidate()
+    }
+
     fun start() {
-        if (finalizing) { activity.message("Saving the last take…"); return }
-        if (recording) return
+        if (closed || recording || startRequested || finalizing) return
         checkAudioMode(System.nanoTime())
         if (callOwnsAudio) {
             activity.message("Waiting for the phone call to end.")
@@ -1535,6 +1650,12 @@ class Capture(
         }
         if (!readyToRecord) {
             activity.message("Waiting for camera")
+            return
+        }
+        val encoders=prepared
+        if (encoders==null || encoders.format!=recordingFormat()) {
+            startRequested=true
+            prepareEncoders()
             return
         }
         val selected = selectedMicrophone()
@@ -1561,7 +1682,7 @@ class Capture(
         val file=File(store.media,"recording-${System.currentTimeMillis()}.mp4")
         var next: CaptureRecorder?=null
         try {
-            val masks=RecordedBackground(File(store.media,"${file.nameWithoutExtension}.masks"),prefs.getInt("fps",30),{ bitmap,_ ->
+            val masks=RecordedBackground(File(store.media,"${file.nameWithoutExtension}.masks"),captureFps,{ bitmap,_ ->
                 ui.post {
                     if (!recording || closed || recordedBackground==null) bitmap.recycle()
                     else {
@@ -1581,7 +1702,8 @@ class Capture(
             receipt=store.beginCapture(activity.editor.project,file,liveEffects.filter { it.kind !in setOf("Dolly Zoom","Crash Zoom") }+listOfNotNull(softwareStabilization),activity.recordingInsertion())
             recordingDisplayRotation=activity.windowManager.defaultDisplay.rotation
             recordingOrientation=cameraOrientation()
-            val r=CaptureRecorder(file,videoSize.width,videoSize.height,prefs.getInt("fps",30),recordingOrientation,hdr,activity.audioCache) { error ->
+            prepared=null
+            val r=CaptureRecorder(file,encoders,recordingOrientation,activity.audioCache) { error ->
                 ui.post {
                     if (recording) stop()
                     activity.message(error.message ?: "Recording interrupted. Completed footage has been kept.")
@@ -1590,7 +1712,7 @@ class Capture(
             next=r; recorder=r
             r.onVideoAccepted=masks::accepted;r.onVideoRejected=masks::rejected
             composition?.analysisFrame=masks::offer
-            if (composition!=null) composition!!.record(r.surface,videoSize.width,videoSize.height,recordingOrientation,prefs.getInt("fps",30),r::videoFrame)
+            if (composition!=null) composition!!.startRecording(r,videoSize.width,videoSize.height,recordingOrientation)
             else recordingSurface=CameraRecordingSurface(r.surface,videoSize.width,videoSize.height,
                 r::videoFrame) { error -> ui.post { if (recording) stop(); activity.message(error.message ?: "Camera frame processing failed") } }
             recordingSurface?.apply { analysisRotation=recordingOrientation;analysisFrame=masks::offer }
@@ -1609,7 +1731,8 @@ class Capture(
             if (file.length()==0L) file.delete()
             receipt?.let { runCatching { store.abandonCapture(it) } }; receipt=null
             recording=false; pendingStart=false
-            createSession(); startMeter()
+            if (composition==null) createSession()
+            startMeter(); prepareEncoders()
             activity.message(e.message ?: "Cannot start recording")
         }
         overlay.invalidate()
@@ -1854,10 +1977,14 @@ class Capture(
         overlay.invalidate()
     }
 
-    fun stop() {
+    fun stop(background: Boolean=false) {
+        startRequested=false
         if (!recording) return
-        session?.close()
-        session = null
+        val direct=recordingSurface!=null
+        if (direct) {
+            session?.close()
+            session=null
+        }
         pendingStart = false
         val r = recorder
         r?.clock?.stop(System.nanoTime())
@@ -1866,12 +1993,13 @@ class Capture(
         softwareStabilization=null
         recording = false
         paused = false
-        // Detach the camera before closing the encoder surface.
+        // The GL path detaches just the encoder. Keep the sensor and its focus running.
         recorder = null
-        runCatching { closeRecordingSurface() }.onFailure { android.util.Log.w("MyRec","Cannot close recording surface",it) }
+        val detached=if (!direct) composition?.detachRecording() else null
+        if (direct) runCatching { closeRecordingSurface() }.onFailure { android.util.Log.w("MyRec","Cannot close recording surface",it) }
         val file = recordingFile
         recordingFile = null
-        val background=recordedBackground
+        val masks=recordedBackground
         recordedBackground=null
         val completed = receipt
         receipt = null
@@ -1889,7 +2017,7 @@ class Capture(
                     clip.marks.addAll(marks.filter { it < clip.sourceOut })
                     effects.forEach { clip.effects.add(it.copyEffect(true)) }
                     if (completed != null) store.finishCapture(completed, clip)
-                    if (completed == null || completed.project == activity.editor.project.id) onClip(clip,completed?.insertion)
+                    if (completed == null || completed.project == activity.editor.project.id) onClip(clip,completed?.insertion,r?.fps ?: captureFps)
                     else {
                         val target = store.editor(Project(id = completed.project))
                         if (completed.insertion == null) target.appendRecording(clip)
@@ -1916,34 +2044,43 @@ class Capture(
             }
         }
         fun seal(): Exception? {
-            return try { r?.stop(); null } catch (e: Exception) {
+            return try {
+                if (detached?.await(5,java.util.concurrent.TimeUnit.SECONDS)==false)
+                    android.util.Log.w("MyRec","Camera encoder detach timed out")
+                r?.stop()
+                null
+            } catch (e: Exception) {
                 android.util.Log.w("MyRec","Capture stopped before merging",e)
                 e
             } finally {
                 runCatching { r?.close() }.onFailure { android.util.Log.w("MyRec","Cannot release recorder",it) }
-                runCatching { background?.finish(file) }.onFailure { error -> ui.post { activity.message("Recorded mask recovery: ${error.message}") } }
+                runCatching { masks?.finish(file) }.onFailure { error -> ui.post { activity.message("Recorded mask recovery: ${error.message}") } }
             }
         }
-        // Remuxing a large journal can take a minute on older flash storage.
-        if (r!=null && r.storedBytes>=32L*1024*1024) {
+        // Keep the receipt until the sealed movie and project are both durable.
+        if (r!=null && (background || r.storedBytes>=32L*1024*1024)) {
             finalizing=true
-            activity.message("Saving recording…")
-            if (completed!=null) runCatching { store.checkpoint(completed,marks,effects) }
-                .onFailure { android.util.Log.w("MyRec","Could not checkpoint final recording edits",it) }
             ProjectStore.captureWork.execute {
+                if (completed!=null) runCatching { store.checkpoint(completed,marks,effects) }
+                    .onFailure { android.util.Log.w("MyRec","Could not checkpoint final recording edits",it) }
                 val failure=seal()
                 val published=java.util.concurrent.CountDownLatch(1)
                 ui.post {
-                    try { publish(failure) } finally { finalizing=false; published.countDown() }
+                    try { publish(failure) } finally {
+                        finalizing=false
+                        published.countDown()
+                        prepareEncoders()
+                        overlay.invalidate()
+                    }
                 }
                 published.await()
             }
-        } else publish(seal())
+        } else { publish(seal()); prepareEncoders() }
         activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         if (dualLayout == 4 && dualCamera != null) {
             closeCamera()
             openDefault()
-        } else createSession()
+        } else if (direct) createSession()
         microphoneRoute.reset()
         startMeter()
         overlay.invalidate()
@@ -1962,11 +2099,12 @@ class Capture(
                 activity.message("Choose a main camera while using Split view")
                 return
             }
+            val controlsChanged=torch || focusLocked || zoom!=1f
             cameraId = id
             lensState(manager.getCameraCharacteristics(id))
             dualSwapped = id==pair[1]
-            transform()
-            updateRequest()
+            composition?.layout(dualLayout,dualSwapped)
+            if (controlsChanged) updateRequest() else updateAssistance()
             overlay.invalidate()
             return
         }
@@ -1978,10 +2116,7 @@ class Capture(
         }
         rememberLens()
         requestedZoom = preset
-        session?.close()
-        session = null
-        device?.close()
-        device = null
+        releaseDevices()
         if (opening) {
             pendingSwitch = id
             return
@@ -1991,23 +2126,22 @@ class Capture(
 
     private fun newComposition(): CameraComposition {
         previewBuffer=null; previewBufferSize()
-        if (Build.VERSION.SDK_INT>=35) texture.requestedFrameRate=prefs.getInt("fps",30).toFloat()
-        val generation=colorGeneration
-        val result=CameraComposition(
+        lateinit var result: CameraComposition
+        result=CameraComposition(
             Surface(texture.surfaceTexture),
             texture.width,
             texture.height,
             hdr,geometry,horizon::gravity,
         ) {
             ui.post {
-                if (closed || generation!=colorGeneration) return@post
+                if (closed || composition!==result) return@post
                 if (recording) stop()
                 cameraFormatFailure(it.message ?: "Camera composition failed")
             }
         }
         result.softwareHdr=softwareHdrStrength(colorCameras())
         result.analysisFrame=recordedBackground?.let { it::offer }
-        if (recording) recorder?.let { result.record(it.surface,videoSize.width,videoSize.height,recordingOrientation,prefs.getInt("fps",30),it::videoFrame) }
+        if (recording) recorder?.let { result.startRecording(it,videoSize.width,videoSize.height,recordingOrientation) }
         return result
     }
 
@@ -2036,7 +2170,8 @@ class Capture(
             sizes.firstOrNull { it == desired }
                 ?: sizes.filter { it.width <= 1920 }.maxByOrNull { it.width * it.height }
                 ?: Size(1280, 720)
-        composition = newComposition()
+        if (composition==null) composition=newComposition()
+        composition!!.softwareHdr=softwareHdrStrength(pair)
         transform()
         val generation = colorGeneration
         dualCamera =
@@ -2055,6 +2190,7 @@ class Capture(
                         if (closed || generation != colorGeneration) return@post
                         cameraPairs.observe(pair)
                         dualReady = true
+                        prepareEncoders()
                         updateRequest()
                         startMeter()
                         overlay.invalidate()
@@ -2075,8 +2211,7 @@ class Capture(
 
     internal fun setDualLayout(mode: Int) {
         if (mode == dualLayout) return
-        require(mode in 0..5)
-        if (mode != 4) lastDualLayout = mode
+        require(mode in 0..SOLO_LAYOUT)
         if (mode != 4 && selectedPair() == null) {
             activity.message("This phone does not support simultaneous front and rear cameras")
             return
@@ -2088,24 +2223,26 @@ class Capture(
         if (recording && mode!=4 && softwareHdr && !softwareHdrAvailable(selectedPair().orEmpty())) {
             activity.message("This camera pair cannot protect highlights in Software HDR"); return
         }
-        if (recording && dualCamera != null && mode!=4) {
-            dualLayout = mode
-            transform()
-        } else if ((mode == 4) != (dualLayout == 4)) {
-            if (mode != 4) dualSwapped = cameraId==selectedPair()?.getOrNull(1)
+        if ((mode == 4) != (dualLayout == 4)) {
             if (recording && !paused) {
                 activity.message("Pause recording to change the camera setup")
                 return
             }
-            closeCamera()
+            if (mode != 4) dualSwapped = cameraId==selectedPair()?.getOrNull(1)
+            closeCamera(keepPreview=true)
             dualLayout = mode
             openDefault()
+            updateLight()
+            updateAssistance()
         } else {
+            previewFocus=null
             dualLayout = mode
-            transform()
+            composition?.layout(mode,dualSwapped)
         }
-        updateLight()
-        updateAssistance(); rememberLayout()
+        if (mode!=4 && mode!=SOLO_LAYOUT) {
+            lastDualLayout=mode
+            prefs.edit().putInt("dualMode",mode).apply()
+        }
         overlay.invalidate()
     }
 
@@ -2125,7 +2262,7 @@ class Capture(
         }
         dualSwapped=if (slot==0) next[1]==id else next[0]==id
         if (next.toSet()!=current.toSet()) {
-            closeCamera(); dualIds=next; cameraId=next[if (dualSwapped) 1 else 0]
+            closeCamera(keepPreview=true); dualIds=next; cameraId=next[if (dualSwapped) 1 else 0]
             prefs.edit().putString("dualPair",next.joinToString("|")).apply()
             openDefault()
         } else switchCamera(next[if (dualSwapped) 1 else 0])
@@ -2407,6 +2544,17 @@ class Capture(
                 isEnabled = canAssist && pair != null; alpha = if (isEnabled) 1f else .4f
                 (this as Switch).thumbTintList = android.content.res.ColorStateList.valueOf(cyan)
             }
+            if (dualLayout==4 && pair!=null && pair.map {
+                    manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)
+                }.toSet()==setOf(CameraCharacteristics.LENS_FACING_FRONT,CameraCharacteristics.LENS_FACING_BACK)) {
+                u.add(camerasColumn,u.disclosure("Fast flip · Use both cameras",false) {
+                    setDualLayout(SOLO_LAYOUT)
+                    render()
+                }.apply {
+                    isEnabled=canAssist; alpha=if (isEnabled) 1f else .4f
+                    (getChildAt(0) as TextView).setTextColor(Color.WHITE)
+                },42f)
+            }
             if (dualLayout!=4 && pair!=null) {
                 for (slot in 0..1) {
                     val source=pair[if (dualSwapped) 1-slot else slot]
@@ -2416,7 +2564,10 @@ class Capture(
                         (getChildAt(0) as TextView).setTextColor(Color.WHITE)
                     },42f)
                 }
-                u.add(camerasColumn,u.text("1080p · 30 fps",9f,Color.LTGRAY),22f)
+                val size=concurrentInputSizes().firstOrNull()
+                val status=if (!dualReady || size==null) "Starting both cameras…" else
+                    (if (dualLayout==SOLO_LAYOUT) "Solo · " else "")+"${size.height}p · 30 fps"
+                u.add(camerasColumn,u.text(status,9f,Color.LTGRAY),22f)
             } else if (pair==null || !cameraPairs.confirmed(pair)) {
                 val detail=if (pair==null) "Use one camera at a time." else "Try both cameras before recording. If they cannot stream together, you can switch cameras during a take."
                 u.add(camerasColumn,u.text(detail,9f,Color.LTGRAY))
@@ -2488,14 +2639,14 @@ class Capture(
             "More settings",
             listOf(
                 "Resolution · ${prefs.getString("quality","1080p")}",
-                "Frame rate · ${prefs.getInt("fps",30)} fps",
+                "Frame rate · $captureFps fps",
                 "Microphone priority",
                 "Mirror selfie preview · ${if (mirrorPreview) "On" else "Off"}",
                 "Save mirrored selfies · ${if (mirrorRecording) "On" else "Off"}",
                 "Max angle · %.1f°".format(horizonDegrees),
                 "Reset framing",
             ),
-            disabled = if (recording) setOf(0,1,4) else emptySet(),
+            disabled = if (recording) setOf(0,1,4) else if (dualLayout!=4) setOf(1) else emptySet(),
         ) { i ->
             when (i) {
                 0 ->
@@ -2506,14 +2657,14 @@ class Capture(
                                 .edit()
                                 .putString("quality", if (it == 0) "1080p" else "4K")
                                 .apply()
-                            closeCamera()
+                            closeCamera(keepPreview=true)
                             openDefault()
                         }
                 1 ->
                     if (recording) activity.message("Stop recording to change frame rate")
                     else
                         activity.choose("Frame rate", listOf("24 fps", "30 fps", "60 fps")) {
-                            prefs.edit().putInt("fps", listOf(24, 30, 60)[it]).apply()
+                            setFrameRate(listOf(24,30,60)[it])
                         }
                 2 -> priority(microphoneDevices())
                 3 -> { setMirrorPreview(!mirrorPreview); moreSettings() }
@@ -2764,8 +2915,23 @@ class Capture(
         }
         }
         if (!pipeline) {
-            val frame=cameraFrame(frameWidth,frameHeight) ?: return
-            render(if (flip) SourceMirror.flip(frame) else frame,null);return
+            if (source==null) {
+                val frame=cameraFrame(frameWidth,frameHeight) ?: return
+                render(if (flip) SourceMirror.flip(frame) else frame,null)
+                return
+            }
+            rendering=true
+            imageWorker.execute {
+                val start=System.nanoTime()
+                val frame=try { source.previewFrame(frameWidth,frameHeight) } catch (_: IllegalStateException) { null }
+                cameraReadTime?.invoke((System.nanoTime()-start)/1e6)
+                ui.post {
+                    rendering=false
+                    if (frame==null || closed || generation!=effectGeneration || source!==composition) frame?.recycle()
+                    else render(if (flip) SourceMirror.flip(frame) else frame,null)
+                }
+            }
+            return
         }
         segmenting=true
         segmentationWorker.execute {
@@ -2905,7 +3071,25 @@ class Capture(
         }
     }
 
-    private fun closeCamera() {
+    // Closing a Camera2 device can block until the sensor pipeline drains.
+    // Open and release on the same queue so a rapid switch cannot overtake close.
+    private fun releaseDevices() {
+        ui.removeCallbacks(submitZoom)
+        val oldSession=session
+        val oldDevice=device
+        session=null
+        device=null
+        request=null
+        latestResult=null
+        if (oldDevice!=null || oldSession!=null) cameraHandler.post {
+            oldSession?.close()
+            oldDevice?.close()
+        }
+    }
+
+    private fun closeCamera(keepPreview: Boolean=false) {
+        startRequested=false
+        discardEncoders()
         previewFocus = null
         releaseHeldPreview()
         previewRotation = -1
@@ -2927,14 +3111,11 @@ class Capture(
         dualReady = false
         dualCamera?.close()
         dualCamera = null
-        session?.close()
-        session = null
-        device?.close()
-        device = null
-        request=null
-        latestResult=null
-        composition?.close()
-        composition = null
+        releaseDevices()
+        if (!keepPreview) {
+            composition?.close()
+            composition=null
+        }
         previewSurface?.release()
         previewSurface = null
     }
@@ -3167,7 +3348,7 @@ class Capture(
                     Glyph(activity, mode, color).apply { layout(0, 0, 14, 14) }
                 }
                 c.save(); c.translate(r.left + 5, r.centerY() - 7); glyph.draw(c); c.restore()
-                text(c, "Layout", r.left + 25, r.centerY() + 3, 9f, color)
+                text(c, if (dualLayout==SOLO_LAYOUT) "Solo" else "Layout", r.left + 25, r.centerY() + 3, 9f, color)
             } else if (kind == null)
                 text(c, title, r.centerX(), r.centerY() + 3, 9f, color, Paint.Align.CENTER)
             else {
@@ -3249,11 +3430,11 @@ class Capture(
             c.scale(s, s)
             hits.clear()
             previewFocus?.takeIf { it.session === session && it.rotation == displayRotation &&
-                SystemClock.uptimeMillis() < it.until }?.let {
+                SystemClock.uptimeMillis() < it.until }?.marker?.let {
                 c.save()
                 c.clipRect(texture.left / s, texture.top / s, texture.right / s, texture.bottom / s)
-                val x = it.marker.x / s
-                val y = it.marker.y / s
+                val x = it.x / s
+                val y = it.y / s
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = 1.3f
                 paint.color = Color.rgb(255, 205, 67)
@@ -3320,19 +3501,19 @@ class Capture(
             val bottom = if (portrait) texture.bottom / s - 94f else 242f
             val twoCameras = dualCamera != null || dualLayout != 4
             if (dualMenu && twoCameras) {
-                val left=if (portrait) 35f else (w-224)/2
+                val left=(w-268)/2
                 val y=top+if (portrait) 46 else 32
                 paint.color=Color.argb(210,35,35,37)
-                c.drawRoundRect(left,y,left+224,y+40,12f,12f,paint)
-                listOf("pip","splitVertical","splitHorizontal","splitDiagonal","dualDone").forEachIndexed { i,id ->
-                    val active=when (id) { "pip" -> dualLayout==0 || dualLayout==5; "splitVertical" -> dualLayout==1; "splitHorizontal" -> dualLayout==2; "splitDiagonal" -> dualLayout==3; else -> false }
-                    pill(c,RectF(left+2+i*44,y+2,left+44+i*44,y+38),if (id=="dualDone") "Done" else "",id,if (active) Color.CYAN else Color.WHITE)
+                c.drawRoundRect(left,y,left+268,y+40,12f,12f,paint)
+                listOf("solo","pip","splitVertical","splitHorizontal","splitDiagonal","dualDone").forEachIndexed { i,id ->
+                    val active=when (id) { "solo" -> dualLayout==SOLO_LAYOUT; "pip" -> dualLayout==0 || dualLayout==5; "splitVertical" -> dualLayout==1; "splitHorizontal" -> dualLayout==2; "splitDiagonal" -> dualLayout==3; else -> false }
+                    pill(c,RectF(left+2+i*44,y+2,left+44+i*44,y+38),when (id) { "dualDone" -> "Done"; "solo" -> "Solo"; else -> "" },id,if (active) Color.CYAN else Color.WHITE)
                 }
                 if (dualLayout==0 || dualLayout==5) {
                     pill(c,RectF(w/2-94,y+45,w/2-2,y+80),"Rectangle","rectPip",if (dualLayout==0) Color.CYAN else Color.WHITE)
                     pill(c,RectF(w/2+2,y+45,w/2+94,y+80),"Circle","roundPip",if (dualLayout==5) Color.CYAN else Color.WHITE)
                 }
-                text(c,when (dualLayout) { 0 -> "Drag to move · Pinch across to reshape"; 5 -> "Drag to move · Pinch to resize"; 3 -> "Flip diagonal · Two fingers to pan or zoom"; else -> "Drag divider to resize · Two fingers to pan or zoom" },w/2,y+if (dualLayout==0 || dualLayout==5) 96 else 56,8f,Color.WHITE,Paint.Align.CENTER)
+                text(c,when (dualLayout) { SOLO_LAYOUT -> "First camera only · Both cameras stay active"; 0 -> "Drag to move · Pinch across to reshape"; 5 -> "Drag to move · Pinch to resize"; 3 -> "Flip diagonal · Two fingers to pan or zoom"; else -> "Drag divider to resize · Two fingers to pan or zoom" },w/2,y+if (dualLayout==0 || dualLayout==5) 96 else 56,8f,Color.WHITE,Paint.Align.CENTER)
                 if (dualLayout==0 || dualLayout==5) insetBounds()?.let { bounds ->
                     val r=RectF(bounds.left/s,bounds.top/s,bounds.right/s,bounds.bottom/s)
                     paint.color=Color.WHITE; paint.style=Paint.Style.STROKE; paint.strokeWidth=1f
@@ -3347,7 +3528,7 @@ class Capture(
                     paint.style=Paint.Style.FILL
                 }
                 if (dualLayout in 1..3) {
-                    val state=composition?.layoutState() ?: geometry
+                    val state=composition?.controls ?: geometry
                     val x=texture.left/s+texture.width/s*(if (dualLayout==1) state.vertical.toFloat() else .5f)
                     val y=texture.top/s+texture.height/s*(if (dualLayout==2) state.horizontal.toFloat() else .5f)
                     pill(c,RectF(x-16,y-16,x+16,y+16),if (dualLayout==3) "↻" else if (dualLayout==1) "↔" else "↕",if (dualLayout==3) "diagonalFlip" else "dualDivider")
@@ -3361,8 +3542,16 @@ class Capture(
             c.drawCircle(cx, cy, 28f, paint)
             paint.style = Paint.Style.FILL
             paint.color = Color.rgb(255, 47, 64)
-            if (recording) c.drawRoundRect(cx - 13, cy - 13, cx + 13, cy + 13, 4f, 4f, paint)
+            if (recording || startRequested) c.drawRoundRect(cx - 13, cy - 13, cx + 13, cy + 13, 4f, 4f, paint)
             else c.drawCircle(cx, cy, 24f, paint)
+            if (startRequested || finalizing) {
+                paint.style=Paint.Style.STROKE
+                paint.strokeWidth=2f
+                paint.color=Color.CYAN
+                c.drawArc(cx-28,cy-28,cx+28,cy+28,(SystemClock.uptimeMillis()%900)*.4f,110f,false,paint)
+                paint.style=Paint.Style.FILL
+                postInvalidateOnAnimation()
+            }
             hits.add(RectF(cx - 34, cy - 34, cx + 34, cy + 34) to "record")
             if (recording) {
                 val pause = if (portrait) RectF(cx - 100, cy - 16, cx - 64, cy + 16)
@@ -3778,7 +3967,7 @@ class Capture(
                 }
                 else ->
                     when (id) {
-                        "record" -> if (recording) stop() else start()
+                        "record" -> recordButton()
                         "pause" -> pause()
                         "mark" -> addMark()
                         "edit", "projects" -> openDestination(id)
@@ -3825,6 +4014,7 @@ class Capture(
                             dualMenu = !dualMenu
                             zoomMenu = false
                         }
+                        "solo" -> setDualLayout(SOLO_LAYOUT)
                         "pip" -> setDualLayout(if (dualLayout==5) 5 else 0)
                         "rectPip" -> setDualLayout(0)
                         "roundPip" -> setDualLayout(5)

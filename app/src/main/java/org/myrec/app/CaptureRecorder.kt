@@ -7,22 +7,65 @@ import java.io.Closeable
 import java.io.File
 import kotlin.math.*
 
-class CaptureRecorder(
+class CaptureRecorder internal constructor(
     private val file: File,
-    width: Int,
-    height: Int,
-    private val fps: Int,
+    encoders: Encoders,
     private val orientation: Int,
-    hdr: Boolean,
     private val cache: AudioCache,
     private val failure: (Throwable) -> Unit,
 ) : Closeable {
+    constructor(file: File,width: Int,height: Int,fps: Int,orientation: Int,hdr: Boolean,
+                cache: AudioCache,failure: (Throwable) -> Unit):
+        this(file,Encoders(Format(width,height,fps,hdr)),orientation,cache,failure)
+
+    internal data class Format(val width: Int,val height: Int,val fps: Int,val hdr: Boolean)
+
+    // Preparing the codecs needs no media files, microphone samples or running clock.
+    internal class Encoders(val format: Format) : Closeable {
+        val audio: MediaCodec
+        val video: MediaCodec
+        val surface: Surface
+        init {
+            val (width,height,fps,hdr)=format
+            video=if (hdr) MediaCodec.createByCodecName(HlgEncoder.name(width,height,fps)
+                ?: error("No ten-bit HEVC encoder supports this size and frame rate"))
+                else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            try {
+                val mime=if (hdr) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+                val limits=video.codecInfo.getCapabilitiesForType(mime).videoCapabilities?.bitrateRange
+                // Keep at least the 30 fps budget and preserve bits per frame at 60 fps.
+                val rate=(width.toLong()*height*8*max(30,fps)/30).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val format=MediaFormat.createVideoFormat(mime,width,height).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    if (hdr) setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD,if (hdr) MediaFormat.COLOR_STANDARD_BT2020 else MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_TRANSFER,if (hdr) MediaFormat.COLOR_TRANSFER_HLG else MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE,MediaFormat.COLOR_RANGE_LIMITED)
+                    setInteger(MediaFormat.KEY_BIT_RATE,limits?.clamp(rate) ?: rate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE,fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1)
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES,0)
+                }
+                video.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE)
+                surface=video.createInputSurface()
+                try {
+                    video.start()
+                    audio=CaptureAudio.openEncoder()
+                } catch (e: Throwable) { surface.release(); throw e }
+            } catch (e: Throwable) { video.release(); throw e }
+        }
+        override fun close() {
+            try { video.release() } finally { surface.release(); audio.release() }
+        }
+    }
+
+    internal val fps=encoders.format.fps
+    val surface=encoders.surface
+    private val video=encoders.video
     @Volatile var onVideoAccepted: ((Long,Double,Int)->Unit)?=null
     @Volatile var onVideoRejected: ((Long)->Unit)?=null
     private var acceptedFrames=0
     internal val clock = RecordingClock()
-    private val video=if (hdr) MediaCodec.createByCodecName(HlgEncoder.name(width,height,fps)
-        ?: error("No ten-bit HEVC encoder supports this size and frame rate")) else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     private val videoFile = CaptureSamples.video(file)
     private val audioFile = CaptureSamples.audio(file)
     internal val storedBytes get() = videoFile.length() + audioFile.length()
@@ -43,26 +86,10 @@ class CaptureRecorder(
         private set
     internal var audioClockCorrections=0L
         private set
-    val surface: Surface
-
     init {
         try {
-            val format=MediaFormat.createVideoFormat(if (hdr) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC,width,height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                if (hdr) setInteger(MediaFormat.KEY_PROFILE,MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
-                setInteger(MediaFormat.KEY_COLOR_STANDARD,if (hdr) MediaFormat.COLOR_STANDARD_BT2020 else MediaFormat.COLOR_STANDARD_BT709)
-                setInteger(MediaFormat.KEY_COLOR_TRANSFER,if (hdr) MediaFormat.COLOR_TRANSFER_HLG else MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
-                setInteger(MediaFormat.KEY_COLOR_RANGE,MediaFormat.COLOR_RANGE_LIMITED)
-                setInteger(MediaFormat.KEY_BIT_RATE,width*height*8)
-                setInteger(MediaFormat.KEY_FRAME_RATE,fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1)
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES,0)
-            }
-            video.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE)
-            surface=video.createInputSurface()
-            video.start()
+            audio=CaptureAudio(encoders.audio,audioFile,clock,failure)
             worker=Thread({ drain() },"camera-encoder-output").apply { start() }
-            audio=CaptureAudio(audioFile,clock,failure)
         } catch (e: Throwable) { close(); throw e }
     }
     fun appendAudio(pcm: FloatArray,timestamp: Long) { audio?.append(pcm,timestamp) }

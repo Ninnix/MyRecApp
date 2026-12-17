@@ -30,6 +30,8 @@ data class CameraFraming(var x: Double=.5, var y: Double=.5, var zoom: Double=1.
 }
 
 /** Geometry is in top-left canvas coordinates, shared by rendering and controls. */
+internal const val SOLO_LAYOUT=6
+
 class CameraLayout {
     var vertical=.5
     var horizontal=.5
@@ -85,6 +87,7 @@ class CameraLayout {
         }
     }
     fun slot(mode: Int,x: Double,y: Double,width: Double,height: Double): Int {
+        if (mode==4 || mode==SOLO_LAYOUT) return 0
         val regions=regions(mode,width,height)
         if (mode==3) return if (if (diagonalFlipped) y/height-x/width>0 else x/width+y/height>1) 1 else 0
         if (mode==5) {

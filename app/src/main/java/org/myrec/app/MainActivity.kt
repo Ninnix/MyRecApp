@@ -500,9 +500,9 @@ class MainActivity : Activity() {
                 Capture(
                     this,
                     store,
-                    { clip, insertion ->
+                    { clip, insertion, fps ->
                         if (insertion == null) {
-                            if (editor.project.clips.isEmpty()) setProjectFormat(clip)
+                            if (editor.project.clips.isEmpty()) setProjectFormat(clip,fps)
                             editor.appendRecording(clip)
                         } else {
                             recordingAt = null
@@ -1530,7 +1530,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun setProjectFormat(clip: Clip) {
+    private fun setProjectFormat(clip: Clip, fps: Int) {
+        editor.project.fps = fps
         val (w, h) = ProjectStore.shape(clip.path)
         editor.project.width = w
         editor.project.height = h

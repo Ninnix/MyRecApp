@@ -19,6 +19,16 @@ import kotlin.math.*
 object FocusControlsTest {
     fun run(i: Instrumentation, a: MainActivity, onMain: (() -> Unit) -> Unit,
             test: (String, () -> Unit) -> Unit) {
+        test("continuous autofocus recovers once per sustained loss without repeated hunting") {
+            val recovery=CameraFocus.Recovery()
+            val lost=CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED
+            check(!recovery.scan(lost,100) && !recovery.scan(lost,550))
+            check(!recovery.scan(CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN,600))
+            check(!recovery.scan(lost,700) && recovery.scan(lost,1200))
+            check(!recovery.scan(lost,7000) && !recovery.scan(lost,9000))
+            check(!recovery.scan(CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED,9100))
+            check(!recovery.scan(lost,9200) && recovery.scan(lost,9700))
+        }
         test("focus peaking matches reference display gradients and rejects blurred ramps") {
             val w = 79; val h = 31
             val colors = IntArray(w * h) { index ->
@@ -139,6 +149,23 @@ object FocusControlsTest {
                         check(!capture.focusIsLocked)
                     }
                 } finally { onMain { a.requestedOrientation = originalOrientation } }
+            }
+            if (targetable) test("tap focus returns to continuous operation without leaving a stale region") {
+                waitFor { region()==null && capture.latestResult!=null }
+                val log=java.util.concurrent.CopyOnWriteArrayList<String>()
+                val start=SystemClock.elapsedRealtime()
+                capture.sensorTimeObserver={ _,_ ->
+                    val result=capture.latestResult
+                    val state=result?.get(CaptureResult.CONTROL_AF_STATE)
+                    val mode=result?.request?.get(CaptureRequest.CONTROL_AF_MODE)
+                    if (region()!=null) log.add("${SystemClock.elapsedRealtime()-start},$mode,$state")
+                }
+                try {
+                    onMain { previewTap(.44,.42) }
+                    waitFor { log.isNotEmpty() }
+                    waitFor { region()==null && capture.latestResult?.request?.get(CaptureRequest.CONTROL_AF_MODE)==continuous }
+                    File(a.getExternalFilesDir(null),"focus-timing.csv").writeText("elapsed_ms,mode,state\n"+log.joinToString("\n"))
+                } finally { capture.sensorTimeObserver=null }
             }
             test("each camera restores its own zoom and manual lens state across switches and reopen") {
                 onMain {

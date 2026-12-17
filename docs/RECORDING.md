@@ -2,9 +2,12 @@
 
 Open Projects, then Record or Continue recording. New footage appends to the
 current project unless you choose Start new project. The red button starts and
-stops the take. Pause keeps the session together. Completed takes use a recording
-ledger, so undoing an older edit does not remove a new take. MyRec reserves
-space to assemble the finished movie and stops the take if storage runs low or
+stops the take. The camera prepares its encoders while the preview is open.
+The cyan ring shows a pending start or save. Tap Record during a save to queue
+the next take. Tap again to cancel the queued start. Pause keeps the session
+together. A recording ledger keeps new takes in the project when you undo
+older edits. MyRec reserves space to assemble the finished movie and stops
+the take if storage runs low or
 Android reports critical thermal pressure. A finished movie can recover into
 its recorded project once even if MyRec stopped before saving the timeline.
 New recordings keep checksummed encoded samples while the take is running.
@@ -28,8 +31,11 @@ panel in portrait and a side panel in landscape. It contains stabilization,
 horizon leveling, face following, the light, Use two cameras, and the SDR/HDR
 recording-color selector. More settings opens resolution, frame rate, microphone
 priority, separate selfie preview/save mirror switches, Max angle and Reset
-framing. Stop the take to change color or resolution; pause it to change the
-camera setup or horizon settings.
+framing. Stop the take to change color, resolution or frame rate. Pause it to
+change the camera setup or horizon settings. A frame rate change applies to the
+live sensor as well as the next recording. At 60 fps MyRec requests twice the
+30 fps encoder bit rate, subject to the encoder limit. The first take sets a
+new project's timeline rate. Later takes leave that rate unchanged.
 
 
 ## Choose a camera
@@ -38,8 +44,10 @@ The camera-with-arrows button switches front and rear. The lens selector lists
 available cameras. Zoom presets use the selected duration. Swipe up or down on
 the duration to change it in half-second steps. Double-tap the same preset for
 a one-second move. Each camera remembers its own zoom and focus state.
-In Single camera mode with AF enabled, tap a subject in the preview to focus on
-it. A yellow box marks the selected point on lenses that support it.
+With AF enabled, tap a subject in either camera view. A yellow box marks the
+selected point on lenses that support it. The focus region clears automatically.
+In single-camera mode, a sustained loss of continuous focus can trigger one
+recovery scan. Locking focus or setting it manually disables recovery.
 Tap AF to request or release focus lock. On adjustable lenses, drag the locked
 focus control vertically for manual focus; short movements make fine changes,
 and longer movements accelerate. The percentage runs toward infinity at 100%.
@@ -113,9 +121,13 @@ light while its front camera is visible. The border is not recorded.
 ## Record two views
 
 Enable Use two cameras in Camera settings. The lower camera strip then shows
-Swap and Layout. Layout offers rectangular or round picture in picture, side
-by side, top/bottom, and diagonal layouts. First and Second choose among the
-camera combinations. When Android lists no concurrent pairs, MyRec tries the
+Swap and Layout. For seamless changes during a take, enable both cameras
+before recording and choose Solo, or select **Fast flip · Use both cameras**
+in Camera settings. Tap Swap to cut between front and rear. Solo shows and
+records only the first view while both cameras stay active at 30 fps.
+Use Layout to switch to picture in picture, side by side, top/bottom or
+diagonal. Turn off Use two cameras to release the second camera. First and
+Second choose among the camera combinations. When Android lists no concurrent pairs, MyRec tries the
 selected pair before recording, starting at the smallest common supported size
 among 480p, 720p and 1080p. Both inputs must deliver matched frames. If the
 driver refuses the pair, MyRec reopens one camera. You can still switch lenses
@@ -133,6 +145,9 @@ the positions and crops while keeping both cameras and the take active. Pause
 before enabling or disabling two-camera capture or changing its camera pair.
 Inputs negotiate up to 1080p per camera and fall back together if needed. Output
 keeps the chosen recording size.
+
+See [camera and playback measurements](CAMERA-PERFORMANCE.md) for the tested
+frame rates, switching delays and recording controls.
 
 ## Record HDR
 

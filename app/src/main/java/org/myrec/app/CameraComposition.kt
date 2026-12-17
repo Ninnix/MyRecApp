@@ -52,7 +52,7 @@ class CameraComposition(
     private var program = 0
     private var retainedProgram = 0
     private var frameCopy: CameraFrameCopy? = null
-    private var closed = false
+    @Volatile private var closed = false
     private val inputs = mutableListOf<Input>()
     @Volatile var pairedFrames = 0L
         private set
@@ -103,7 +103,7 @@ class CameraComposition(
         val id: String,
         val realtime: Boolean,
         var hardwareZoom: Double,
-        val maximumFps: Int,
+        var maximumFps: Int,
         val pixels: P010Texture?=null,
     ) {
         // Two pending frames can absorb delivery jitter while the displayed frame stays intact.
@@ -465,6 +465,20 @@ class CameraComposition(
         return false
     }
 
+    // Apply controls on the GL queue. The next camera frame presents the
+    // change to preview and encoder together, without an extra buffer swap.
+    fun layout(mode: Int, flip: Boolean) {
+        handler.post {
+            layout=mode
+            swapped=flip
+            publishControls()
+        }
+    }
+
+    @Volatile var controls = geometry.copy()
+        private set
+    private fun publishControls() { controls=geometry.copy() }
+
     fun configure(mode: Int, flip: Boolean, rotation: Int, w: Int, h: Int, bufferWidth: Int=w, bufferHeight: Int=h,
         previewMirrored: Boolean = mirrorPreview, recordingMirrored: Boolean = mirrorRecording) = call {
         previewWidth=bufferWidth; previewHeight=bufferHeight
@@ -488,16 +502,16 @@ class CameraComposition(
 
     fun reset() = call {
         geometry.reset(); singleFraming=CameraFraming(); manualFraming=false
-        render()
+        publishControls()
     }
     fun layoutState()=call { geometry.copy() }
     fun divider(value: Float)=call {
         if (layout==1) geometry.vertical=value.toDouble().coerceIn(.15,.85)
         if (layout==2) geometry.horizontal=value.toDouble().coerceIn(.15,.85)
-        render()
+        publishControls()
     }
-    fun flipDiagonal()=call { geometry.diagonalFlipped=!geometry.diagonalFlipped; render() }
-    fun assists(follow: Boolean,maximum: Double?,stabilization: Boolean,zoom: Double=1.0,base: Double=1.0,owns: Boolean=false,sceneOnly: Boolean=false)=call {
+    fun flipDiagonal()=call { geometry.diagonalFlipped=!geometry.diagonalFlipped; publishControls() }
+    fun assists(follow: Boolean,maximum: Double?,stabilization: Boolean,zoom: Double=1.0,base: Double=1.0,owns: Boolean=false,sceneOnly: Boolean=false)=handler.post {
         sceneHorizon=sceneOnly
         if (follow!=follows) {
             inputs.forEach { it.target=CameraFaceTarget(); it.faces.clear() }
@@ -547,7 +561,7 @@ class CameraComposition(
             singleFraming.zoom=if (ownsFraming) max(1.0,max(selectedZoom,inputZoom*reserve)/source.hardwareZoom) else 1.0
         }
         if (follows) {
-            val region=regions()[if (swapped && inputs.size==2) 1-index else index]
+            val region=regions().getOrNull(if (swapped && inputs.size==2) 1-index else index) ?: return
             val current=if (inputs.size==1) singleFraming else geometry.framing[index]
             val face=source.target.current(time)
             val slot=if (swapped && inputs.size==2) 1-index else index
@@ -647,12 +661,17 @@ class CameraComposition(
         val output=projection(index,rect,source.front && recordedMirror).screen(oriented)
         CameraPoint((rect.left+output.x*rect.width()).coerceIn(0.0,1.0),(rect.top+output.y*rect.height()).coerceIn(0.0,1.0))
     }
-    fun previewSourcePoint(x: Double, y: Double): CameraPoint? = call {
-        val source = inputs.singleOrNull() ?: return@call null
-        if (source.frame.time == Long.MIN_VALUE || x !in 0.0..1.0 || y !in 0.0..1.0) return@call null
-        val rotation = CameraOrientation.recording(source.sensor, displayRotation, source.front)
-        val point = projection(0, RectF(0f, 0f, 1f, 1f), source.front && mirrorPreview).source(x, y)
-        CameraFraming.oriented(point, -rotation)
+    fun focusPoint(x: Double, y: Double): Pair<Int,CameraPoint>? = call {
+        if (inputs.isEmpty() || x !in 0.0..1.0 || y !in 0.0..1.0) return@call null
+        val slot=if (inputs.size==1) 0 else geometry.slot(layout,x*width,y*height,width.toDouble(),height.toDouble())
+        val index=if (swapped && inputs.size==2) 1-slot else slot
+        val source=inputs[index]
+        if (source.frame.time==Long.MIN_VALUE) return@call null
+        val rect=regions().getOrNull(slot) ?: return@call null
+        val rotation=CameraOrientation.recording(source.sensor,displayRotation,source.front)
+        val point=projection(index,rect,source.front && mirrorPreview)
+            .source((x-rect.left)/rect.width(),(y-rect.top)/rect.height())
+        index to CameraFraming.oriented(point,-rotation)
     }
     fun slotAt(x: Float,y: Float): Int?=call {
         if (x !in 0f..1f || y !in 0f..1f || inputs.isEmpty()) null
@@ -670,7 +689,7 @@ class CameraComposition(
         if (map.cropX<.99999) f.x=(f.x-(b.x-a.x)/(1-map.cropX)).coerceIn(0.0,1.0)
         if (map.cropY<.99999) f.y=(f.y-(b.y-a.y)/(1-map.cropY)).coerceIn(0.0,1.0)
         if (inputs.size==1 && abs(dx)+abs(dy)>0) manualFraming=true
-        render()
+        publishControls()
     }
     fun singleZoom()=call { singleFraming.zoom }
     fun singleNativeZoom()=call { singleFraming.zoom*(inputs.firstOrNull()?.hardwareZoom ?: 1.0) }
@@ -682,7 +701,7 @@ class CameraComposition(
         (layout==0 || layout==5) && geometry.slot(layout,x*width.toDouble(),y*height.toDouble(),width.toDouble(),height.toDouble())==1
     fun insetContains(x: Float,y: Float): Boolean=call { containsInset(x,y) }
     fun insetBounds(): RectF?=call { if (layout==0 || layout==5) insetRect() else null }
-    fun resizeInset(scale: Float,axis: Int)=call { geometry.resize(layout,scale.toDouble(),axis,width.toDouble(),height.toDouble()); render() }
+    fun resizeInset(scale: Float,axis: Int)=call { geometry.resize(layout,scale.toDouble(),axis,width.toDouble(),height.toDouble()); publishControls() }
     fun resizePip(edges: Int,dx: Float,dy: Float)=call {
         val rect=insetRect()
         if (layout==5) {
@@ -698,13 +717,34 @@ class CameraComposition(
             geometry.insetSize=sqrt(w*h); geometry.insetAspect=w/h
             geometry.insetX=rect.centerX().toDouble(); geometry.insetY=rect.centerY().toDouble()
         }
-        render()
+        publishControls()
     }
     fun movePip(dx: Float,dy: Float)=call {
         val rect=insetRect()
         geometry.insetX=(rect.centerX()+dx).coerceIn(rect.width()/2,1-rect.width()/2).toDouble()
         geometry.insetY=(rect.centerY()+dy).coerceIn(rect.height()/2,1-rect.height()/2).toDouble()
-        render()
+        publishControls()
+    }
+
+    fun frameRate(maximum: Int) {
+        handler.post { inputs.singleOrNull()?.maximumFps=maximum }
+    }
+
+    fun startRecording(recorder: CaptureRecorder, w: Int, h: Int, hint: Int) {
+        check(handler.post {
+            try { record(recorder.surface,w,h,hint,recorder.fps,recorder::videoFrame) }
+            catch (e: Exception) { failure(e) }
+        })
+    }
+
+    // The encoder must not see end-of-stream until the last GL submission returns.
+    fun detachRecording(): CountDownLatch {
+        analysisFrame=null
+        val detached=CountDownLatch(1)
+        if (!handler.post {
+            try { record(null) } finally { detached.countDown() }
+        }) detached.countDown()
+        return detached
     }
 
     fun record(
@@ -738,7 +778,7 @@ class CameraComposition(
     }
 
     private fun regions(): List<RectF> {
-        if (inputs.size==1 || layout==4) return listOf(RectF(0f,0f,1f,1f))
+        if (inputs.size==1 || layout==4 || layout==SOLO_LAYOUT) return listOf(RectF(0f,0f,1f,1f))
         return geometry.regions(layout,width.toDouble(),height.toDouble()).map {
             RectF((it.left/width).toFloat(),(it.top/height).toFloat(),(it.right/width).toFloat(),(it.bottom/height).toFloat())
         }
@@ -747,9 +787,30 @@ class CameraComposition(
     @Volatile var previewCovered=false
     private fun hasFrame()=inputs.isNotEmpty() && inputs.all { it.frame.time!=Long.MIN_VALUE }
 
+    // At 60 fps a camera callback can land on either side of the display
+    // deadline. Keep one completed picture in the window back buffer. A second
+    // arrival still reaches the encoder immediately and supplies the next draw.
+    private val vsync by lazy { android.view.Choreographer.getInstance() }
+    private var waiting=false
+    private var newer=false
+    private val present=Runnable {
+        waiting=false
+        if (!closed && !previewCovered && hasFrame()) try {
+            check(EGL14.eglMakeCurrent(display,window,window,context))
+            swap(window)
+            if (newer) render()
+        } catch (e: Throwable) { failure(e) }
+    }
+    private val displayFrame=android.view.Choreographer.FrameCallback { time ->
+        // Hand off after the current UI traversal and before the next refresh.
+        handler.postDelayed(present,((time+4_000_000L-System.nanoTime())/1_000_000L).coerceIn(0,4))
+    }
+
     private fun render() {
         // The effect frame covers this surface; camera inputs and encoder draws still advance.
         if (previewCovered || !hasFrame()) return
+        if (waiting) { newer=true; return }
+        newer=false
         draw(window, previewWidth, previewHeight, 0)
     }
 
@@ -889,6 +950,13 @@ class CameraComposition(
             recordingClock?.invoke(timestamp)
             EGLExt.eglPresentationTimeANDROID(display, target, timestamp)
         }
+        if (target===window && (inputs.singleOrNull()?.maximumFps ?: 0)>=50) {
+            waiting=true
+            vsync.postFrameCallback(displayFrame)
+        } else swap(target)
+    }
+
+    private fun swap(target: EGLSurface) {
         if (target === window) EGLExt.eglPresentationTimeANDROID(display, target, System.nanoTime())
         check(EGL14.eglSwapBuffers(display, target)) { "Cannot submit composition (EGL 0x${EGL14.eglGetError().toString(16)})" }
     }
@@ -898,6 +966,11 @@ class CameraComposition(
     internal fun inputDataSpaces(): List<Int> = call { inputs.map { it.frame.dataSpace } }
 
     fun clearInputs() = call {
+        if (waiting) {
+            vsync.removeFrameCallback(displayFrame)
+            handler.removeCallbacks(present)
+            waiting=false
+        }
         frameCopy?.close();frameCopy=null
         inputs.forEach {
             it.image?.setOnFrameAvailableListener(null)

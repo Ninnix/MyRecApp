@@ -19,6 +19,335 @@ object CaptureCadenceTests {
             .put("p95_ms",ordered[(ordered.lastIndex*.95).roundToInt()]).put("max_ms",ordered.last())
     }
 
+    private fun cadence(times: List<Long>, fps: Int): JSONObject {
+        // Count net missed periods separately from gaps. A 24 fps selection
+        // sampled from a 30 fps sensor naturally alternates 33 and 67 ms.
+        val expected=((times.last()-times.first())*fps/1e6).roundToInt()+1
+        return timing(times).apply {
+            remove("missing")
+            put("shortfall",maxOf(0,expected-times.size))
+        }
+    }
+
+    fun rates(a: MainActivity, main: (() -> Unit) -> Unit, test: (String, () -> Unit) -> Unit) {
+        lateinit var c: Capture
+        val report=JSONObject()
+        val output=File(a.getExternalFilesDir(null),"capture-rates.json")
+        val sensor=mutableListOf<Long>()
+        val preview=mutableListOf<Long>()
+        val clips=mutableMapOf<Int,Clip>()
+        fun waitFor(condition: () -> Boolean) {
+            val end=SystemClock.uptimeMillis()+20000
+            while (SystemClock.uptimeMillis()<end) {
+                var ready=false
+                main { ready=condition() }
+                if (ready) return
+                Thread.sleep(25)
+            }
+            error("Capture timed out. ${a.lastMessage}")
+        }
+        main {
+            a.captureSettings.edit().putString("quality","1080p").putInt("fps",30).apply()
+            a.editor.load(Project(name="Camera frame rates"))
+            a.showCapture()
+            c=(0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<Capture>().single()
+            c.previewTimeObserver={ preview.add(it/1000) }
+            c.sensorTimeObserver={ _,ns -> synchronized(sensor) { sensor.add(ns/1000) } }
+        }
+        try {
+            waitFor { c.readyToRecord && c.latestResult!=null }
+            for (fps in listOf(24,30,60)) test("live rate selection and saved 1080p video at $fps fps") {
+                main {
+                    a.editor.load(Project(name="Camera $fps"))
+                    c.setFrameRate(fps)
+                }
+                if (a.captureSettings.getInt("fps",30)!=fps) {
+                    report.put("$fps","Unavailable. ${a.lastMessage}"); output.writeText(report.toString(2)); return@test
+                }
+                Thread.sleep(850)
+                val before=a.editor.project.clips.size
+                val data=JSONObject()
+                var pressed=0L
+                main {
+                    pressed=System.nanoTime()
+                    c.recordButton()
+                    data.put("start_ui_ms",(System.nanoTime()-pressed)/1e6)
+                }
+                waitFor { c.recording && c.elapsedSeconds()>0.0 }
+                data.put("first_frame_ms",(System.nanoTime()-pressed)/1e6)
+                waitFor { c.elapsedSeconds()>.7 }
+                var begin=0.0
+                var end=0.0
+                main {
+                    begin=c.elapsedSeconds()
+                    preview.clear()
+                    synchronized(sensor) { sensor.clear() }
+                }
+                Thread.sleep(5000)
+                main {
+                    end=c.elapsedSeconds()
+                    data.put("sensor",synchronized(sensor) { cadence(sensor,fps) })
+                        .put("preview",cadence(preview,fps))
+                    check(c.recording && !c.paused)
+                    pressed=System.nanoTime()
+                    c.recordButton()
+                    data.put("stop_ui_ms",(System.nanoTime()-pressed)/1e6)
+                }
+                waitFor { !c.finalizing && a.editor.project.clips.size==before+1 }
+                data.put("saved_ms",(System.nanoTime()-pressed)/1e6)
+                val clip=a.editor.project.clips.last()
+                check(clip.video && clip.audio)
+                check(a.editor.project.fps==fps)
+                clips[fps]=clip
+                val extractor=MediaExtractor()
+                try {
+                    extractor.setDataSource(clip.path)
+                    fun track(type: String)=(0 until extractor.trackCount).first {
+                        extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith(type)==true
+                    }
+                    val video=track("video/")
+                    val audio=track("audio/")
+                    extractor.selectTrack(video)
+                    extractor.selectTrack(audio)
+                    val times=mutableListOf<Long>()
+                    var bytes=0L
+                    var videoEnd=0L
+                    var audioEnd=0L
+                    // AAC priming can have a negative presentation timestamp.
+                    while (extractor.sampleTrackIndex>=0) {
+                        if (extractor.sampleTrackIndex==video) {
+                            if (videoEnd==0L) check(extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC!=0)
+                            videoEnd=extractor.sampleTime+1_000_000L/fps
+                            if (extractor.sampleTime/1e6 in begin..end) {
+                                times.add(extractor.sampleTime)
+                                bytes+=extractor.sampleSize
+                            }
+                        } else audioEnd=extractor.sampleTime+1024_000_000L/48000
+                        if (!extractor.advance()) break
+                    }
+                    // Raw AAC packets include padding removed by the MP4 edit list.
+                    val tracks=Mp4Audio.trackDurations(File(clip.path))
+                    val skew=kotlin.math.abs(tracks.getValue("vide")-tracks.getValue("soun"))*1000
+                    data.put("av_end_ms",skew).put("packet_end_ms",kotlin.math.abs(audioEnd-videoEnd)/1000.0)
+                    check(videoEnd>5_000_000L && audioEnd>5_000_000L && skew<1000.0/fps) { data }
+                    val file=cadence(times,fps)
+                    data.put("file",file).put("mbps",bytes*8/1e6/(end-begin))
+                    report.put("$fps",data)
+                    output.writeText(report.toString(2))
+                    check(file.getInt("shortfall")<=data.getJSONObject("sensor").getInt("shortfall")+3) { data }
+                } finally { extractor.release() }
+            }
+            test("an immediate restart saves both takes with decodable endpoints") {
+                main {
+                    a.editor.load(Project(name="Successive takes"))
+                    c.setFrameRate(30)
+                    c.recordButton()
+                }
+                waitFor { c.recording && c.elapsedSeconds()>1.3 }
+                main {
+                    c.recordButton()
+                    check(c.finalizing && !c.recording)
+                    c.recordButton()
+                }
+                waitFor { c.recording && c.elapsedSeconds()>1.3 }
+                main { c.recordButton() }
+                waitFor { !c.finalizing && a.editor.project.clips.size==2 }
+                for (clip in a.editor.project.clips) {
+                    check(clip.duration>1 && clip.audio && clip.video)
+                    VideoDecoder(clip.path).use { decoder ->
+                        checkNotNull(decoder.frame(0.0,160,90)).recycle()
+                        checkNotNull(decoder.frame(clip.duration-.08,160,90)).recycle()
+                    }
+                }
+            }
+        } finally {
+            main {
+                c.sensorTimeObserver=null
+                c.previewTimeObserver=null
+                if (c.recording) c.stop()
+                c.suspendCamera()
+                a.showEditor()
+            }
+        }
+        for ((fps,clip) in clips) test("displayed editor frames for a $fps fps take") {
+            val shown=mutableListOf<Long>()
+            val vsync=mutableListOf<Long>()
+            val clock=object: android.view.Choreographer.FrameCallback {
+                var last=0L
+                var direct: DirectPreview?=null
+                override fun doFrame(time: Long) {
+                    if (direct==null) direct=(0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<DirectPreview>().firstOrNull()
+                    if (a.editor.cursor in .75..4.75) {
+                        vsync.add(time/1000)
+                        val stamp=direct?.surfaceTexture?.timestamp ?: 0L
+                        if (stamp!=last && direct?.showing==true) shown.add(time/1000)
+                        last=stamp
+                    }
+                    android.view.Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
+            val (w,h)=ProjectStore.shape(clip.path)
+            main {
+                a.editor.load(Project(name="Playback $fps",width=w,height=h,fps=fps,clips=mutableListOf(clip.copy(start=0.0))))
+                a.editor.cursor=0.0
+                android.view.Choreographer.getInstance().postFrameCallback(clock)
+                a.playback.play()
+            }
+            try { waitFor { a.editor.cursor>4.8 } }
+            finally {
+                main {
+                    android.view.Choreographer.getInstance().removeFrameCallback(clock)
+                    a.playback.pause()
+                }
+            }
+            check(shown.isNotEmpty()) { "No visible direct preview for $fps fps" }
+            val data=report.getJSONObject("$fps")
+            data.put("editor_ui",cadence(vsync,fps)).put("editor_video",cadence(shown,fps))
+            output.writeText(report.toString(2))
+            check(shown.size>=fps*2) { data }
+        }
+    }
+
+    fun motion(a: MainActivity, main: (() -> Unit) -> Unit, test: (String, () -> Unit) -> Unit) {
+        lateinit var c: Capture
+        val report=JSONObject()
+        val output=File(a.getExternalFilesDir(null),"capture-motion.json")
+        val preview=mutableListOf<Long>()
+        val frames=mutableListOf<Long>()
+        val sensors=mutableMapOf<String,MutableList<Long>>()
+        val clock=object: android.view.Choreographer.FrameCallback {
+            override fun doFrame(time: Long) {
+                frames.add(time/1000)
+                android.view.Choreographer.getInstance().postFrameCallback(this)
+            }
+        }
+        fun waitFor(condition: () -> Boolean) {
+            val end=SystemClock.uptimeMillis()+20000
+            while (SystemClock.uptimeMillis()<end) {
+                var ready=false
+                main { ready=condition() }
+                if (ready) return
+                Thread.sleep(20)
+            }
+            error("Capture timed out. ${a.lastMessage}")
+        }
+        fun sample(name: String, action: () -> Unit) {
+            main { frames.clear(); preview.clear(); synchronized(sensors) { sensors.clear() } }
+            Thread.sleep(250)
+            action()
+            Thread.sleep(400)
+            main {
+                val streams=JSONObject()
+                synchronized(sensors) {
+                    for ((id,times) in sensors) if (times.size>=2 && name=="layouts") streams.put(id,timing(times))
+                }
+                report.put(name,JSONObject().put("ui",cadence(frames,30)).put("preview",cadence(preview,30)).put("sensors",streams))
+            }
+            output.writeText(report.toString(2))
+        }
+        val manager=a.getSystemService(CameraManager::class.java)
+        fun lens(facing: Int)=manager.cameraIdList.firstOrNull {
+            manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==facing
+        }
+        val rear=lens(CameraCharacteristics.LENS_FACING_BACK)
+        val front=lens(CameraCharacteristics.LENS_FACING_FRONT)
+        fun savedFrames(begin: Double,end: Double): JSONObject {
+            val extractor=MediaExtractor()
+            try {
+                extractor.setDataSource(a.editor.project.clips.last().path)
+                extractor.selectTrack((0 until extractor.trackCount).first {
+                    extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/")==true
+                })
+                val times=mutableListOf<Long>()
+                while (extractor.sampleTime>=0) {
+                    if (extractor.sampleTime/1e6 in begin..end) times.add(extractor.sampleTime)
+                    if (!extractor.advance()) break
+                }
+                return timing(times)
+            } finally { extractor.release() }
+        }
+        fun flips(name: String) {
+            if (rear==null || front==null) return
+            test("$name switches front and rear twice during recording") {
+                val before=a.editor.project.clips.size
+                waitFor { if (!c.recording) c.start(); c.recording && c.elapsedSeconds()>.7 }
+                var begin=0.0
+                var end=0.0
+                main { begin=c.elapsedSeconds() }
+                sample(name) {
+                    repeat(2) {
+                        for (id in listOf(front,rear)) {
+                            main { c.switchCamera(id) }
+                            waitFor { c.readyToRecord && c.front==(id==front) }
+                            Thread.sleep(800)
+                        }
+                    }
+                }
+                main { end=c.elapsedSeconds(); check(c.recording && !c.paused); c.recordButton() }
+                waitFor { !c.finalizing && a.editor.project.clips.size==before+1 }
+                val file=savedFrames(begin,end)
+                report.getJSONObject(name).put("file",file)
+                output.writeText(report.toString(2))
+                if (name=="solo") check(file.getDouble("max_ms")<150 && file.getDouble("fps")>27) { file }
+            }
+        }
+        main {
+            a.captureSettings.edit().putInt("fps",30).putString("quality","1080p").apply()
+            a.editor.load(Project(name="Layout motion"))
+            a.showCapture()
+            c=(0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<Capture>().single()
+            c.previewTimeObserver={ preview.add(it/1000) }
+            c.sensorTimeObserver={ id,ns -> synchronized(sensors) { sensors.getOrPut(id) { mutableListOf() }.add(ns/1000) } }
+            android.view.Choreographer.getInstance().postFrameCallback(clock)
+        }
+        try {
+            waitFor { c.readyToRecord && c.latestResult!=null }
+            flips("single")
+            test("opening a camera pair keeps the interface responsive") {
+                sample("open") {
+                    main { c.setDualLayout(0) }
+                    waitFor { c.readyToRecord }
+                }
+            }
+            if (c.concurrentInputSizes().size!=2) return
+            report.put("inputs",c.concurrentInputSizes().toString())
+            main { c.setDualLayout(SOLO_LAYOUT) }
+            flips("solo")
+            test("layout changes keep a single running take with continuous video timestamps") {
+                val before=a.editor.project.clips.size
+                waitFor { if (!c.recording) c.start(); c.recording && c.elapsedSeconds()>.7 }
+                var begin=0.0
+                var end=0.0
+                main { begin=c.elapsedSeconds() }
+                sample("layouts") {
+                    repeat(3) {
+                        for (mode in listOf(SOLO_LAYOUT,1,2,3,5,0)) {
+                            main {
+                                c.setDualLayout(mode)
+                                check(c.readyToRecord && c.recording && !c.paused)
+                            }
+                            Thread.sleep(250)
+                        }
+                    }
+                }
+                main { end=c.elapsedSeconds(); c.stop() }
+                waitFor { !c.finalizing && a.editor.project.clips.size==before+1 }
+                val file=savedFrames(begin,end)
+                report.put("file",file)
+                output.writeText(report.toString(2))
+                check(file.getDouble("max_ms")<150 && file.getDouble("fps")>27) { report }
+            }
+        } finally {
+            main {
+                android.view.Choreographer.getInstance().removeFrameCallback(clock)
+                c.previewTimeObserver=null
+                c.sensorTimeObserver=null
+                if (c.recording) c.stop()
+                c.suspendCamera()
+            }
+        }
+    }
+
     fun run(a: MainActivity, main: (() -> Unit) -> Unit, test: (String, () -> Unit) -> Unit) {
         val manager=a.getSystemService(CameraManager::class.java)
         fun lens(facing: Int)=manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==facing }
