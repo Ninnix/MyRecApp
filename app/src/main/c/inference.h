@@ -11,7 +11,7 @@ typedef struct {
     char error[512];
 } YrInference;
 int yr_inference_open(YrInference *s, const char *library, const char *directory,
-                      const char *const *models, int count, int threads);
+                      const char *const *models, int count, int threads, int gpu);
 void yr_inference_close(YrInference *s);
 int yr_inference_check(YrInference *s, OrtStatus *status);
 OrtValue *yr_inference_tensor(YrInference *s, float *data, const int64_t *dims, size_t rank);

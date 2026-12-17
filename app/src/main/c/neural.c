@@ -60,13 +60,18 @@ const char *yr_neural_error(YrNeural *s) { return s->net.error; }
 
 YrNeural *yr_neural_open(const char *library, const char *directory, int kind,
                          int threads, char *error, size_t size) {
+    return yr_neural_open_ex(library, directory, kind, threads, 0, error, size);
+}
+
+YrNeural *yr_neural_open_ex(const char *library, const char *directory, int kind,
+                            int threads, int gpu, char *error, size_t size) {
     YrNeural *s = calloc(1, sizeof(*s));
     if (!s) { snprintf(error, size, "Not enough memory"); return NULL; }
     s->kind = kind;
     const char *df[] = {"enc-stream.onnx", "erb_dec-stream.onnx", "df_dec-stream.onnx"};
     const char *vf[] = {"analysis.onnx", "vocoder.onnx"};
     if (!yr_inference_open(&s->net, library, directory, kind == 0 ? df : vf,
-                            kind == 0 ? 3 : 2, threads)) goto failed;
+                            kind == 0 ? 3 : 2, threads, gpu)) goto failed;
     if (kind == 0) {
         reset_deep(s);
         for (int i = 0; i < 960; i++) {

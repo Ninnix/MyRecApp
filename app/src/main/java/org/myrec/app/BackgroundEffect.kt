@@ -117,14 +117,16 @@ object BackgroundEffect {
 
 /** Raw source observations, never a matte recursively smoothed by a previous seek. */
 data class BackgroundMatte(val width: Int,val height: Int,val alpha: FloatArray,val guide: FloatArray,val time: Double,
-    val guideWidth: Int=width,val guideHeight: Int=height,val person: FloatArray?=null)
+    val guideWidth: Int=width,val guideHeight: Int=height,val person: FloatArray?=null) {
+    internal val probe by lazy { BackgroundTemporal.probe(this) }
+}
 
 object BackgroundTemporal {
     fun fast(frames: List<BackgroundMatte>,key: Boolean,motionAware: Boolean=false): FloatArray {
         require(frames.isNotEmpty())
         if (frames.size==1) return frames[0].alpha.copyOf()
         val history=frames.take(if (key) 6 else 8)
-        val probes=history.map(::probe)
+        val probes=history.map { it.probe }
         return Native.backgroundTemporal(history.map { it.alpha }.toTypedArray(),history.map { it.guide }.toTypedArray(),
             history.flatMap { listOf(it.width,it.height,it.guideWidth,it.guideHeight) }.toIntArray(),
             BooleanArray(history.size-1) { cut(probes[it],probes[it+1]) },key,motionAware)

@@ -16,6 +16,47 @@ static void failure(JNIEnv *env) {
     jclass t=(*env)->FindClass(env,"java/lang/IllegalStateException");
     if (t) (*env)->ThrowNew(env,t,"Cannot allocate the background effect frame");
 }
+// Match the journal's unsigned 16-bit representation before temporal filtering.
+JNIEXPORT jfloatArray JNICALL Java_org_myrec_app_Native_maskCanonical(JNIEnv *env,jobject self,jfloatArray input) {
+    (void)self;
+    int n=(*env)->GetArrayLength(env,input);
+    jfloatArray output=(*env)->NewFloatArray(env,n);
+    if (!output) return NULL;
+    float block[4096];
+    for (int i=0;i<n;i+=4096) {
+        int count=n-i<4096?n-i:4096;
+        (*env)->GetFloatArrayRegion(env,input,i,count,block);
+        for (int j=0;j<count;j++) {
+            if (!isfinite(block[j])) { failure(env); return NULL; }
+            block[j]=roundf(yr_clamp(block[j],0,1)*65535.f)/65535.f;
+        }
+        (*env)->SetFloatArrayRegion(env,output,i,count,block);
+    }
+    return output;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_org_myrec_app_Native_maskPack(JNIEnv *env,jobject self,jfloatArray input) {
+    (void)self;
+    int n=(*env)->GetArrayLength(env,input);
+    if (n>512*512+3) { failure(env); return NULL; }
+    jbyteArray bytes=(*env)->NewByteArray(env,2*n);
+    if (!bytes) return NULL;
+    float block[4096];
+    jbyte packed[8192];
+    for (int i=0;i<n;i+=4096) {
+        int count=n-i<4096?n-i:4096;
+        (*env)->GetFloatArrayRegion(env,input,i,count,block);
+        for (int j=0;j<count;j++) {
+            if (!(block[j]>=0 && block[j]<=1)) { failure(env); return NULL; }
+            unsigned value=(unsigned)roundf(block[j]*65535.f);
+            packed[2*j]=(jbyte)(value>>8);
+            packed[2*j+1]=(jbyte)value;
+        }
+        (*env)->SetByteArrayRegion(env,bytes,2*i,2*count,packed);
+    }
+    return bytes;
+}
+
 static float at(const float *p,int w,int h,int channels,float x,float y,int c) {
     x=yr_clamp(x,0,w-1); y=yr_clamp(y,0,h-1);
     int a=(int)x,b=(int)y,n=a+1<w?a+1:a,m=b+1<h?b+1:b;

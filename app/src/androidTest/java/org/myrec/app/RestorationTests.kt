@@ -16,14 +16,121 @@ object RestorationTests {
         val buffer = ByteBuffer.wrap(file.readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
         return FloatArray(buffer.remaining()).also { buffer.get(it) }
     }
+    fun stagedModels(a:MainActivity):File? {
+        val folder=File(a.filesDir,"processing-fidelity").takeIf { it.isDirectory } ?: return null
+        val models=File(folder,"models")
+        AudioModels.configure(a,models)
+        Studio.directory=File(models,"studio-lava-v1")
+        return folder
+    }
+    fun performance(i: Instrumentation, a: MainActivity, test: (String, () -> Unit) -> Unit) {
+        stagedModels(a)
+        val root = File(a.cacheDir,"audio-speed-${uid()}").apply { mkdirs() }
+        fun report(text:String) = i.sendStatus(0,android.os.Bundle().apply { putString("stream",text+"\n") })
+        try {
+            val speech = File(root,"speech.wav")
+            i.context.assets.open("speech.wav").use { src -> speech.outputStream().use { src.copyTo(it) } }
+            val decoded = a.audioCache.get(speech.path) { false }
+            val resampled = File(root,"speech441.f32")
+            SourceAudio.resample(decoded,resampled,48000,44100,cancelled={ false },progress={})
+            for (kind in listOf(1,2,0)) {
+                val name = AudioModels.effects[kind]
+                test("$name CPU and WebGPU process real speech") {
+                    AudioModels.verify(name) { false }
+                    val dir = AudioModels.directory(name).path
+                    val samples = read(if (kind==1) resampled else decoded)
+                    val size = when (kind) { 2 -> SourceAudio.detail.frames; 1 -> SourceAudio.restoration.frames; else -> 48000 }
+                    val input = FloatArray(size) { samples[2*SourceAudio.reflected(it.toLong(),samples.size/2L).toInt()] }
+                    fun run(gpu:Boolean,threads:Int):FloatArray {
+                        val start = System.nanoTime()
+                        val handle = if (kind==2) Native.studioLoad(dir,threads,gpu) else Native.neuralLoad(dir,kind,threads,gpu)
+                        check(handle!=0L)
+                        try {
+                            var at=System.nanoTime()
+                            val load=(at-start)/1000000
+                            var output=FloatArray(0)
+                            val ticks=java.util.concurrent.CopyOnWriteArrayList<Long>()
+                            val draws=java.util.concurrent.CopyOnWriteArrayList<Long>()
+                            val listener=android.view.Window.OnFrameMetricsAvailableListener { _,metrics,_ ->
+                                draws.add(metrics.getMetric(android.view.FrameMetrics.TOTAL_DURATION))
+                            }
+                            val callback=object:android.view.Choreographer.FrameCallback {
+                                override fun doFrame(time:Long) {
+                                    ticks.add(time)
+                                    a.root.invalidate()
+                                    android.view.Choreographer.getInstance().postFrameCallback(this)
+                                }
+                            }
+                            i.runOnMainSync {
+                                a.window.addOnFrameMetricsAvailableListener(listener,android.os.Handler(a.mainLooper))
+                                android.view.Choreographer.getInstance().postFrameCallback(callback)
+                            }
+                            at=System.nanoTime()
+                            val times=try { List(3) {
+                                output=if (kind==2) Native.studioProcess(handle,input) else Native.neuralProcess(handle,input)
+                                val end=System.nanoTime()
+                                val elapsed=(end-at)/1000000
+                                check(output.size==size && output.all { it.isFinite() } && output.any { abs(it)>.001 })
+                                at=System.nanoTime()
+                                elapsed
+                            } } finally {
+                                i.runOnMainSync {
+                                    android.view.Choreographer.getInstance().removeFrameCallback(callback)
+                                    a.window.removeOnFrameMetricsAvailableListener(listener)
+                                }
+                            }
+                            report("UI callbacks=${ticks.size} maxGap=${ticks.zipWithNext { x,y -> (y-x)/1e6 }.maxOrNull()} ms, rendered=${draws.size} max=${draws.maxOrNull()?.div(1e6)} ms")
+                            report("$name gpu=$gpu threads=$threads load=$load ms process=$times ms")
+                            return output
+                        } finally { if (kind==2) Native.studioFree(handle) else Native.neuralFree(handle) }
+                    }
+                    val cpu=run(false,2)
+                    if (kind==0) run(false,1)
+                    val gpu=run(true,2)
+                    val error=sqrt(cpu.indices.sumOf { (cpu[it]-gpu[it]).toDouble().pow(2) }/size)
+                    val dot=cpu.indices.sumOf { cpu[it].toDouble()*gpu[it] }
+                    val similarity=dot/sqrt(cpu.sumOf { it.toDouble().pow(2) }*gpu.sumOf { it.toDouble().pow(2) })
+                    report("$name RMS difference $error, cosine $similarity")
+                    check(error<.002 && similarity>.995)
+                    if (kind==2) {
+                        var stop=false
+                        AudioAcceleration(kind,File(dir),48000L*60) { stop }.use { session ->
+                            val remote=session.process(input)
+                            check(session.accelerated && remote.indices.all { abs(remote[it]-gpu[it])<.0001f })
+                            val requested=System.nanoTime()
+                            val callback=java.util.concurrent.atomic.AtomicLong()
+                            android.os.Handler(a.mainLooper).postDelayed({
+                                a.onUserInteraction()
+                                callback.set(System.nanoTime())
+                            },40)
+                            check(session.process(input).contentEquals(cpu) && !session.accelerated)
+                            val late=(callback.get()-requested)/1e6-40
+                            report("LavaSR returned to CPU on interaction, UI callback delay $late ms")
+                            check(late in -2.0..80.0)
+                            stop=true
+                            check(runCatching { session.process(input) }.exceptionOrNull() is java.io.InterruptedIOException)
+                        }
+                        AudioAcceleration(kind,File(dir),48000L*60) { false }.use { session ->
+                            session.process(input)
+                            val child=session.processId
+                            check(child>0 && child!=android.os.Process.myPid())
+                            android.os.Process.killProcess(child)
+                            Thread.sleep(100)
+                            check(session.process(input).contentEquals(cpu) && !session.accelerated)
+                            report("LavaSR recovered the interrupted window on CPU after worker loss")
+                        }
+                    }
+                    if (kind==1) AudioAcceleration(kind,File(dir),48000L*60) { false }.use { session ->
+                        check(session.process(input).contentEquals(cpu) && !session.accelerated)
+                    }
+                }
+            }
+        } finally { root.deleteRecursively() }
+    }
+
     fun run(instrumentation: Instrumentation, a: MainActivity, test: (String, () -> Unit) -> Unit) {
         val root = File(a.cacheDir, "restoration-${uid()}").apply { mkdirs() }
-        val staged = File(a.filesDir, "processing-fidelity").takeIf { it.isDirectory }
-        if (staged != null) {
-            val models = File(staged, "models")
-            AudioModels.configure(a, models)
-            Studio.directory = File(models, "studio-lava-v1")
-        }
+        val staged = stagedModels(a)
         try {
             test("rational resampling preserves stereo phase pitch amplitude and exact round trip duration") {
                 val input = File(root, "input.f32"); val down = File(root, "down.f32"); val up = File(root, "up.f32")

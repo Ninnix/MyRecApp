@@ -17,7 +17,17 @@ object BackgroundJournal {
         require(values[i].isFinite())
         (values[i].coerceIn(0f,1f)*65535).roundToInt()/65535f
     }
-    class Writer(val path: File) : Closeable {
+    private fun packMask(values:FloatArray):ByteArray {
+        val bytes=ByteArray(values.size*2)
+        for ((i,v) in values.withIndex()) {
+            require(v.isFinite() && v in 0f..1f)
+            val word=(v*65535).roundToInt()
+            bytes[2*i]=(word ushr 8).toByte()
+            bytes[2*i+1]=word.toByte()
+        }
+        return bytes
+    }
+    class Writer(val path: File,private val pack:(FloatArray)->ByteArray=::packMask) : Closeable {
         private val file=RandomAccessFile(path,"rw")
         private data class Stamp(val time: Double,val signature: String,val width: Int,val height: Int,val guide: FloatArray)
         private val last=mutableMapOf<String,Stamp>()
@@ -45,22 +55,20 @@ object BackgroundJournal {
             require(m.person==null || m.person.size==192*192)
             require(sample.frame in -1..2999999)
             val bytes=ByteArrayOutputStream()
-            val guide=BackgroundTemporal.probe(m)
+            val guide=m.probe
             val reset=sample.reset || previous==null || previous.signature!=sample.signature || m.time-previous.time>.5 ||
                 m.width!=previous.width || m.height!=previous.height || BackgroundTemporal.cut(guide,previous.guide)
             DataOutputStream(bytes).use { out ->
                 require(sample.inputSignature.length<=128)
                 out.writeByte(1);out.writeUTF(sample.track);out.writeUTF(sample.signature);out.writeDouble(m.time);out.writeUTF(sample.inputSignature);out.writeBoolean(reset);out.writeInt(sample.frame)
                 out.writeInt(m.width);out.writeInt(m.height);out.writeInt(m.guideWidth);out.writeInt(m.guideHeight);out.writeBoolean(m.person!=null)
-                DeflaterOutputStream(out).use { compressed ->
-                    val packed=ByteArray(65536);var used=0
-                    for (values in listOf(m.alpha,sample.final,m.guide)+listOfNotNull(m.person)) for (v in values) {
-                        require(v.isFinite() && v in 0f..1f)
-                        val value=(v*65535).roundToInt();packed[used++]=(value ushr 8).toByte();packed[used++]=value.toByte()
-                        if (used==packed.size) { compressed.write(packed);used=0 }
+                val deflater=Deflater(Deflater.BEST_SPEED)
+                try {
+                    DeflaterOutputStream(out,deflater,32768).use { compressed ->
+                        for (values in listOfNotNull(m.alpha,sample.final,m.guide,m.person))
+                            compressed.write(pack(values))
                     }
-                    if (used>0) compressed.write(packed,0,used)
-                }
+                } finally { deflater.end() }
             }
             block(bytes.toByteArray());frames.add(sample.frame);last[sample.track]=Stamp(m.time,sample.signature,m.width,m.height,guide);count++
             if (count%10==0) file.fd.sync()

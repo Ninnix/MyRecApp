@@ -5,12 +5,23 @@ import java.io.Closeable
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.Future
 
 /** A candidate cannot change temporal history until the muxer accepts its timestamp. */
 class RecordedBackground(val path: File,private val fps: Int,private val publish: (Bitmap,Double)->Unit,private val failure: (Throwable)->Unit,context: android.content.Context?=null) : Closeable {
-    private data class Candidate(val stamp: Long,val bitmap: Bitmap,val effects: List<Effect>)
-    private val writer=BackgroundJournal.Writer(path)
+    private data class Candidate(val bitmap: Bitmap,val effects: List<Effect>,val started:Long)
+    // Create and sync the journal on the storage worker only when a mask exists.
+    private val writer=lazy { BackgroundJournal.Writer(path,Native::maskPack) }
+    // Never compete with camera composition for Vulkan work while recording.
+    private val accelerator=context?.let { PersonGpu(it,PersonGpu.HEXAGON) }
+    private val backdrop=BackgroundRenderer()
     private val renderer=BackgroundRenderer()
+    private val preparation=Executors.newSingleThreadExecutor { task ->
+        Thread(task,"mask-preparation")
+    }
+    private val preparationWork=context?.let { FrameWork(it) }
+    internal var stageTime:((String,Double)->Unit)?=null
+    private data class Prepared(val mask:FloatArray,val background:Bitmap)
     private val frameWork=context?.let { FrameWork(it) }
     private val worker=Executors.newSingleThreadExecutor { task ->
         Thread({
@@ -18,8 +29,11 @@ class RecordedBackground(val path: File,private val fps: Int,private val publish
             task.run()
         },"recorded-background")
     }
-    private var candidate: Candidate?=null
-    private var processing=false
+    // Bound all three stages together so a slow driver cannot queue stale previews.
+    private val candidates=linkedMapOf<Long,Candidate>()
+    private var processing=0
+    private val storage=Executors.newSingleThreadExecutor()
+    private var saved:Future<*>?=null
     private var indexed=false
     private var lastCadence: Pair<List<Effect>,Long>?=null
     private var closed=false
@@ -31,30 +45,56 @@ class RecordedBackground(val path: File,private val fps: Int,private val publish
     @Volatile var effects: List<Effect> = emptyList()
     @Volatile var running=true
     @Synchronized fun offer(stamp: Long,read: ()->Bitmap) {
-        if (closed || !running || problem!=null || processing || effects.none { it.enabled && it.kind in BackgroundEffect.kinds }) return
-        candidate?.let { if (stamp/1000-it.stamp<500000) return else it.bitmap.recycle() }
-        candidate=null
-        val bitmap=read()
-        offered++;lastInput=stamp/1000
-        candidate=Candidate(stamp/1000,bitmap,effects)
+        if (closed || !running || problem!=null || effects.none { it.enabled && it.kind in BackgroundEffect.kinds }) return
+        val time=stamp/1000
+        while (candidates.isNotEmpty() && time-candidates.keys.first()>=500000) rejected(candidates.keys.first())
+        if (processing+candidates.size>=3 || time in candidates) return
+        val start=System.nanoTime()
+        candidates[time]=Candidate(read(),effects,start)
+        offered++;lastInput=time
     }
     @Synchronized fun rejected(stamp: Long) {
-        candidate?.takeIf { it.stamp==stamp }?.let { it.bitmap.recycle();candidate=null }
+        candidates.remove(stamp)?.bitmap?.recycle()
     }
     @Synchronized fun accepted(stamp: Long,time: Double,frame: Int=-1) {
         lastOutput=stamp
-        val sample=candidate?.takeIf { it.stamp==stamp } ?: return
+        val sample=candidates.remove(stamp) ?: return
+        stageTime?.invoke("encoder",(System.nanoTime()-sample.started)/1e6)
         accepted++
         if (frame>=0) indexed=true
-        candidate=null;processing=true
+        processing++
+        // Only a standalone effect can read the original bitmap. Other
+        // stacks must first apply the effects preceding segmentation.
+        val auto=sample.effects.singleOrNull { it.enabled }?.takeIf { it.kind=="Auto Background" }
+        val pending=auto?.let { effect -> preparation.submit<Prepared?> {
+            val fx=effect.sampled(time)
+            if (BackgroundEffect.choice(fx,"view")=="Original" || fx.number("intensity",1f)<=0) return@submit null
+            val started=preparationWork?.begin() ?: System.nanoTime()
+            try {
+                val mask=accelerator?.mask(sample.bitmap) ?: Person.mask(sample.bitmap)
+                val origin=fx.values["origin"]?.toDoubleOrNull() ?: 0.0
+                Prepared(mask,backdrop.background(sample.bitmap,fx,maxOf(0.0,time-origin)))
+            } finally {
+                stageTime?.invoke("prepare",(System.nanoTime()-started)/1e6)
+                preparationWork?.finish(started)
+            }
+        } }
         worker.execute {
-            val start=frameWork?.begin()
-            try { render(sample,time,frame) }
+            try {
+                val prepared=pending?.get()
+                val start=frameWork?.begin()
+                try { render(sample,time,frame,prepared) }
+                finally {
+                    stageTime?.invoke("read_to_render",(System.nanoTime()-sample.started)/1e6)
+                    prepared?.background?.recycle()
+                    if (start!=null) frameWork?.finish(start)
+                }
+            }
             catch (error: Throwable) { sample.bitmap.recycle();problem=error;failure(error) }
-            finally { if (start!=null) frameWork?.finish(start);synchronized(this) { processing=false } }
+            finally { synchronized(this) { processing-- } }
         }
     }
-    private fun render(sample: Candidate,time: Double,frame: Int) {
+    private fun render(sample: Candidate,time: Double,frame: Int,prepared:Prepared?) {
         val bitmap=sample.bitmap
         val enabled=sample.effects.filter { it.enabled && it.kind!="Dolly Zoom" && (it.kind!="Crash Zoom" || it.values["triggered"]=="1") }
         val chain=enabled.filter { it.kind=="Color LUTs" }+EffectOrder.ordered(enabled).filter { it.kind!="Color LUTs" }
@@ -66,8 +106,11 @@ class RecordedBackground(val path: File,private val fps: Int,private val publish
                 val signature=renderer.signature(fx,prefix)
                 val input=renderer.inputSignature(prefix)
                 // Prefix/control changes start a new temporal window, even if the effect id survives.
-                renderer.render(bitmap,fx,time,fx.values["origin"]?.toDoubleOrNull() ?: 0.0,"$track:$signature",capture={ raw,final ->
-                    writer.append(BackgroundJournal.Sample(track,signature,raw,final,input,frame=frame))
+                renderer.render(bitmap,fx,time,fx.values["origin"]?.toDoubleOrNull() ?: 0.0,"$track:$signature",
+                    personMask=prepared?.mask,backgroundFrame=prepared?.background,capture={ raw,final ->
+                    saved?.get()
+                    val record=BackgroundJournal.Sample(track,signature,raw,final,input,frame=frame)
+                    saved=storage.submit { writer.value.append(record) }
                 })
             } else {
                 if (fx.kind=="Negative Strobe" && TimeEffects.negative(original.copy(phase=EffectPhase(0.0)),time,fps.toDouble())) Native.workingNegative(bitmap,fx.strength(0.0,1.0))
@@ -87,14 +130,29 @@ class RecordedBackground(val path: File,private val fps: Int,private val publish
         if (effects===sample.effects && (held==null || held!=lastCadence)) { lastCadence=held;publish(bitmap,time) } else bitmap.recycle()
     }
     fun finish(source: File?) {
-        synchronized(this) { closed=true;candidate?.bitmap?.recycle();candidate=null }
-        worker.execute { frameWork?.close() }
+        synchronized(this) {
+            closed=true
+            candidates.values.forEach { it.bitmap.recycle() }
+            candidates.clear()
+        }
+        if (accepted>0) preparation.execute { preparationWork?.close();accelerator?.close();backdrop.close() }
+        preparation.shutdown()
+        if (accepted>0) worker.execute { frameWork?.close() }
         worker.shutdown();check(worker.awaitTermination(30,TimeUnit.SECONDS)) { "Recorded masks did not finish" }
+        check(preparation.awaitTermination(5,TimeUnit.SECONDS))
+        storage.shutdown()
         try {
+            saved?.get()
             problem?.let { throw it }
-            if (writer.count>0 && source!=null && source.isFile && source.length()>0) writer.finish(SourceAudio.identity(source) { false },
-                if (indexed) movieTimes(source) else null)
-        } finally { writer.close();renderer.close();if (writer.count==0) path.delete() }
+            if (writer.isInitialized() && source!=null && source.isFile && source.length()>0)
+                writer.value.finish(SourceAudio.identity(source) { false },if (indexed) movieTimes(source) else null)
+        } finally {
+            renderer.close()
+            if (writer.isInitialized()) {
+                writer.value.close()
+                if (writer.value.count==0) path.delete()
+            }
+        }
     }
     override fun close() { finish(null) }
     companion object {

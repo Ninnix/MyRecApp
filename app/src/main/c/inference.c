@@ -20,7 +20,7 @@ void yr_inference_close(YrInference *s) {
 }
 
 int yr_inference_open(YrInference *s, const char *library, const char *directory,
-                      const char *const *models, int count, int threads) {
+                      const char *const *models, int count, int threads, int gpu) {
     memset(s, 0, sizeof(*s));
     OrtSessionOptions *options = NULL;
     s->library = dlopen(library, RTLD_NOW | RTLD_LOCAL);
@@ -40,8 +40,27 @@ int yr_inference_open(YrInference *s, const char *library, const char *directory
         !yr_inference_check(s, api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &s->memory))) goto done;
     for (int i = 0; i < count; i++) {
         char path[4096];
-        snprintf(path, sizeof(path), "%s/%s", directory, models[i]);
-        if (!yr_inference_check(s, api->CreateSession(s->env, path, options, &s->sessions[i]))) goto done;
+        OrtSessionOptions *opts=options;
+        if (gpu && strcmp(models[i],"analysis.onnx")!=0) {
+            // VoiceFixer's output padding on the four upsamplers changes
+            // waveform alignment on Adreno. Keep those nodes on the CPU.
+            if (!yr_inference_check(s,api->CloneSessionOptions(options,&opts))) goto done;
+            const char *names="/v/model/generator/generator.3/layer/ConvTranspose\n"
+                              "/v/model/generator/generator.6/layer/ConvTranspose\n"
+                              "/v/model/generator/generator.9/layer/ConvTranspose\n"
+                              "/v/model/generator/generator.12/layer/ConvTranspose";
+            const char *keys[]={"maxNumPendingDispatches","forceCpuNodeNames"};
+            const char *values[]={strcmp(models[i],"vocoder.onnx")==0?"1":"4",names};
+            size_t n=strcmp(models[i],"vocoder.onnx")==0?2:1;
+            if (!yr_inference_check(s,api->SessionOptionsAppendExecutionProvider(opts,"WebGPU",keys,values,n))) {
+                api->ReleaseSessionOptions(opts);
+                goto done;
+            }
+        }
+        snprintf(path,sizeof(path),"%s/%s",directory,models[i]);
+        int ok=yr_inference_check(s,api->CreateSession(s->env,path,opts,&s->sessions[i]));
+        if (opts!=options) api->ReleaseSessionOptions(opts);
+        if (!ok) goto done;
     }
 done:
     if (options) api->ReleaseSessionOptions(options);

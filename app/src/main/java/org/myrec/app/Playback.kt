@@ -18,7 +18,7 @@ class Playback(
     private val onError: (String) -> Unit,
     private val onAnalysis: (Float?) -> Unit = {},
     private val outputSurface: () -> Surface? = { null },
-    private val onSurfaceFrame: (Surface, Long) -> Unit = { _, _ -> },
+    private val onSurfaceFrame: (Surface, Long, SurfaceEdit) -> Unit = { _, _, _ -> },
     private val hideSurface: () -> Unit = {},
 ) {
     private val ui = Handler(Looper.getMainLooper())
@@ -149,16 +149,16 @@ class Playback(
         val ticket=generation
         val clip=if (live && previewProject==null && project===editor.project &&
             snapshot.transitions.none { position>=it.begin && position<=it.end } && snapshot.subtitleCues(position).isEmpty())
-            snapshot.active(position).singleOrNull()?.takeIf { !it.photo && it.frozen==null && it.rate==1.0 && it.pauses==null &&
-                it.effects.none { fx -> fx.enabled && fx.kind !in Effects.audio } }
+            snapshot.active(position).singleOrNull()?.takeIf { !it.photo && it.frozen==null && it.rate==1.0 && it.pauses==null }
             else null
-        val direct=clip?.let { source -> outputSurface()?.let { DirectKey(it,source.path,((source.sourceIn-source.start)*1e6).roundToLong(),snapshot.width,snapshot.height) } }
+        val edit=clip?.let(SurfaceEdit::forClip)
+        val direct=if (edit==null) null else clip.let { source -> outputSurface()?.let { DirectKey(it,source.path,((source.sourceIn-source.start)*1e6).roundToLong(),snapshot.width,snapshot.height) } }
         directRequested=direct!=null
         video.execute {
             try {
                 activePreparationEpoch = preparation
                 val start=SystemClock.elapsedRealtimeNanos()
-                if (direct!=null && direct!=failedDirect && ticket==generation) {
+                if (clip!=null && edit!=null && direct!=null && direct!=failedDirect && ticket==generation) {
                     val frame=try {
                         if (directKey!=direct) {
                             closeDirect()
@@ -173,7 +173,7 @@ class Playback(
                     if (frame!=null) {
                         ui.post {
                             if (!closed && playing && ticket==generation && preparation==preparationEpoch && inspectionZoom<=1f)
-                                onSurfaceFrame(direct.surface,frame)
+                                onSurfaceFrame(direct.surface,frame,edit)
                         }
                         return@execute
                     }

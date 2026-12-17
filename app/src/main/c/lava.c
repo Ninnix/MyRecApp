@@ -1,7 +1,7 @@
 #include "lava.h"
 #include "fft.h"
 #include <complex.h>
-#include <dlfcn.h>
+#include "inference.h"
 #include <math.h>
 #include <onnxruntime_c_api.h>
 #include <stdint.h>
@@ -16,13 +16,8 @@
 static const double pi = 3.14159265358979323846;
 
 struct YrLava {
-    void *library;
-    const OrtApi *api;
-    OrtEnv *env;
-    OrtSession *backbone, *head;
-    OrtMemoryInfo *memory;
+    YrInference net;
     float window[FFT], filters[MELS][BINS];
-    char error[512];
 };
 
 static float mel(float hz) {
@@ -33,69 +28,30 @@ static float hz(float value) {
     return value < 15 ? value * (200.0f / 3) : 1000 * expf((value - 15) * logf(6.4f) / 27);
 }
 
-static int checked(YrLava *s, OrtStatus *status) {
-    if (!status)
-        return 1;
-    snprintf(s->error, sizeof(s->error), "%s", s->api->GetErrorMessage(status));
-    s->api->ReleaseStatus(status);
-    return 0;
-}
-
 void yr_lava_close(YrLava *s) {
-    if (!s)
-        return;
-    if (s->api) {
-        if (s->memory)
-            s->api->ReleaseMemoryInfo(s->memory);
-        if (s->head)
-            s->api->ReleaseSession(s->head);
-        if (s->backbone)
-            s->api->ReleaseSession(s->backbone);
-        if (s->env)
-            s->api->ReleaseEnv(s->env);
-    }
-    if (s->library)
-        dlclose(s->library);
+    if (!s) return;
+    yr_inference_close(&s->net);
     free(s);
 }
 
 YrLava *yr_lava_open(const char *library, const char *directory, int threads, char *error,
                      size_t size) {
+    return yr_lava_open_ex(library, directory, threads, 0, error, size);
+}
+
+YrLava *yr_lava_open_ex(const char *library, const char *directory, int threads, int gpu,
+                        char *error, size_t size) {
+    const char *models[] = {"enhancer_backbone.onnx", "enhancer_spec_head.onnx"};
     YrLava *s = calloc(1, sizeof(*s));
-    OrtSessionOptions *options = NULL;
     if (!s) {
         snprintf(error, size, "Out of memory");
         return NULL;
     }
-    s->library = dlopen(library, RTLD_NOW | RTLD_LOCAL);
-    if (!s->library) {
-        snprintf(s->error, sizeof(s->error), "%s", dlerror());
-        goto failed;
+    if (!yr_inference_open(&s->net, library, directory, models, 2, threads, gpu)) {
+        snprintf(error, size, "%s", s->net.error);
+        yr_lava_close(s);
+        return NULL;
     }
-    const OrtApiBase *(*get_api)(void) =
-        (const OrtApiBase *(*)(void))dlsym(s->library, "OrtGetApiBase");
-    if (!get_api || !(s->api = get_api()->GetApi(ORT_API_VERSION))) {
-        snprintf(s->error, sizeof(s->error), "Unsupported inference runtime");
-        goto failed;
-    }
-    const OrtApi *api = s->api;
-    if (!checked(s, api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "myrec-lava", &s->env)) ||
-        !checked(s, api->CreateSessionOptions(&options)) ||
-        !checked(s, api->SetIntraOpNumThreads(options, threads)) ||
-        !checked(s, api->SetInterOpNumThreads(options, 1)) ||
-        !checked(s,
-                 api->AddSessionConfigEntry(options, "session.intra_op.allow_spinning", "0")) ||
-        !checked(s, api->SetSessionGraphOptimizationLevel(options, ORT_ENABLE_ALL)) ||
-        !checked(s, api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &s->memory)))
-        goto failed;
-    char path[4096];
-    snprintf(path, sizeof(path), "%s/enhancer_backbone.onnx", directory);
-    if (!checked(s, api->CreateSession(s->env, path, options, &s->backbone)))
-        goto failed;
-    snprintf(path, sizeof(path), "%s/enhancer_spec_head.onnx", directory);
-    if (!checked(s, api->CreateSession(s->env, path, options, &s->head)))
-        goto failed;
-    api->ReleaseSessionOptions(options);
     for (int i = 0; i < FFT; i++)
         s->window[i] = .5f - .5f * cosf((float)(2 * pi * i / FFT));
     float edges[MELS + 2];
@@ -109,15 +65,9 @@ YrLava *yr_lava_open(const char *library, const char *directory, int threads, ch
             s->filters[m][f] = fmaxf(0, fminf(left, right)) * 2 / (edges[m + 2] - edges[m]);
         }
     return s;
-failed:
-    if (options)
-        s->api->ReleaseSessionOptions(options);
-    snprintf(error, size, "%s", s->error);
-    yr_lava_close(s);
-    return NULL;
 }
 
-const char *yr_lava_error(const YrLava *s) { return s->error; }
+const char *yr_lava_error(const YrLava *s) { return s->net.error; }
 
 static int reflect(int sample, int count) {
     while (sample < 0 || sample >= count)
@@ -127,10 +77,10 @@ static int reflect(int sample, int count) {
 
 int yr_lava_process(YrLava *s, const float *input, float *output, int samples) {
     if (samples < FFT || samples > 48000 * 30) {
-        snprintf(s->error, sizeof(s->error), "Audio block must contain 2048..1440000 samples");
+        snprintf(s->net.error, sizeof(s->net.error), "Audio block must contain 2048..1440000 samples");
         return 0;
     }
-    const OrtApi *api = s->api;
+    const OrtApi *api = s->net.api;
     int frames = (samples - HOP) / HOP + 1, pad = (FFT - HOP) / 2;
     int length = (frames - 1) * HOP + FFT;
     int merge_size = 1;
@@ -142,7 +92,7 @@ int yr_lava_process(YrLava *s, const float *input, float *output, int samples) {
     OrtTensorTypeAndShapeInfo *shape = NULL;
     int success = 0;
     if (!features || !wave || !difference) {
-        snprintf(s->error, sizeof(s->error), "Out of memory");
+        snprintf(s->net.error, sizeof(s->net.error), "Out of memory");
         goto done;
     }
     float complex buffer[FFT];
@@ -161,30 +111,30 @@ int yr_lava_process(YrLava *s, const float *input, float *output, int samples) {
         }
     }
     int64_t dims[3] = {1, MELS, frames};
-    if (!checked(s, api->CreateTensorWithDataAsOrtValue(
-                        s->memory, features, (size_t)frames * MELS * sizeof(float), dims, 3,
+    if (!yr_inference_check(&s->net, api->CreateTensorWithDataAsOrtValue(
+                        s->net.memory, features, (size_t)frames * MELS * sizeof(float), dims, 3,
                         ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &mel_input)))
         goto done;
     const char *in_names[] = {"mel"}, *out_names[] = {"hidden"};
     const OrtValue *inputs[] = {mel_input};
-    if (!checked(s, api->Run(s->backbone, NULL, in_names, inputs, 1, out_names, 1, &hidden)))
+    if (!yr_inference_check(&s->net, api->Run(s->net.sessions[0], NULL, in_names, inputs, 1, out_names, 1, &hidden)))
         goto done;
     const char *head_in[] = {"hidden"}, *head_out[] = {"real", "imag"};
     const OrtValue *hidden_input[] = {hidden};
-    if (!checked(s, api->Run(s->head, NULL, head_in, hidden_input, 1, head_out, 2, head)))
+    if (!yr_inference_check(&s->net, api->Run(s->net.sessions[1], NULL, head_in, hidden_input, 1, head_out, 2, head)))
         goto done;
-    if (!checked(s, api->GetTensorTypeAndShape(head[0], &shape)))
+    if (!yr_inference_check(&s->net, api->GetTensorTypeAndShape(head[0], &shape)))
         goto done;
     size_t elements;
-    if (!checked(s, api->GetTensorShapeElementCount(shape, &elements)))
+    if (!yr_inference_check(&s->net, api->GetTensorShapeElementCount(shape, &elements)))
         goto done;
     if (elements != (size_t)BINS * frames) {
-        snprintf(s->error, sizeof(s->error), "Unexpected model output");
+        snprintf(s->net.error, sizeof(s->net.error), "Unexpected model output");
         goto done;
     }
     float *real, *imag;
-    if (!checked(s, api->GetTensorMutableData(head[0], (void **)&real)) ||
-        !checked(s, api->GetTensorMutableData(head[1], (void **)&imag)))
+    if (!yr_inference_check(&s->net, api->GetTensorMutableData(head[0], (void **)&real)) ||
+        !yr_inference_check(&s->net, api->GetTensorMutableData(head[1], (void **)&imag)))
         goto done;
     for (int t = 0; t < frames; t++) {
         for (int f = 0; f < BINS; f++)
@@ -215,7 +165,7 @@ int yr_lava_process(YrLava *s, const float *input, float *output, int samples) {
     for (int i = 0; i < samples; i++) {
         output[i] = input[i] + crealf(difference[i]);
         if (!isfinite(output[i])) {
-            snprintf(s->error, sizeof(s->error), "Invalid model output");
+            snprintf(s->net.error, sizeof(s->net.error), "Invalid model output");
             goto done;
         }
     }

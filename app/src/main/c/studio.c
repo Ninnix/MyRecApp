@@ -33,13 +33,13 @@ JNIEXPORT jboolean JNICALL Java_org_myrec_app_Native_studioAvailable(JNIEnv *env
 }
 
 JNIEXPORT jlong JNICALL Java_org_myrec_app_Native_studioLoad(JNIEnv *env, jobject self,
-                                                              jstring path, jint threads) {
+                                                              jstring path, jint threads, jboolean gpu) {
     (void)self;
     const char *directory = (*env)->GetStringUTFChars(env, path, NULL);
     if (!directory)
         return 0;
     char error[512];
-    YrLava *state = yr_lava_open("libonnxruntime.so", directory, threads, error, sizeof(error));
+    YrLava *state = yr_lava_open_ex("libonnxruntime.so", directory, threads, gpu, error, sizeof(error));
     (*env)->ReleaseStringUTFChars(env, path, directory);
     if (!state)
         failure(env, error);
@@ -86,12 +86,12 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_studioFree(JNIEnv *env, jobject
 }
 
 JNIEXPORT jlong JNICALL Java_org_myrec_app_Native_neuralLoad(JNIEnv *env, jobject self,
-    jstring path, jint kind, jint threads) {
+    jstring path, jint kind, jint threads, jboolean gpu) {
     (void)self;
     const char *directory = (*env)->GetStringUTFChars(env, path, NULL);
     if (!directory) return 0;
     char error[512];
-    YrNeural *state = yr_neural_open("libonnxruntime.so", directory, kind, threads, error, sizeof(error));
+    YrNeural *state = yr_neural_open_ex("libonnxruntime.so", directory, kind, threads, gpu, error, sizeof(error));
     (*env)->ReleaseStringUTFChars(env, path, directory);
     if (!state) failure(env, error);
     return (jlong)(intptr_t)state;

@@ -57,7 +57,21 @@ class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     internal val remoteEditor by lazy { RemoteEditor(this) }
     private var capture: Capture? = null
-    private var captureMode = false
+    @Volatile private var captureMode = false
+    @Volatile private var focused = false
+    @Volatile internal var lastInteraction=0L
+        private set
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        lastInteraction=android.os.SystemClock.uptimeMillis()
+    }
+    internal fun canUseAudioGpu(interactive:Boolean,started:Long) =
+        (!interactive || focused && lastInteraction<=started) && !captureMode && !playback.playing
+
+    override fun onWindowFocusChanged(hasFocus:Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        focused=hasFocus
+    }
     private data class MediaImport(
         val project: String, val at: Double, val layer: Boolean, val audio: Boolean,
         val base: Project? = null,
@@ -158,6 +172,7 @@ class MainActivity : Activity() {
         Studio.cacheDirectory = File(cacheDir, "studio-audio")
         AudioModels.configure(this, File(getExternalFilesDir(null), "models"))
         MediaThermalGate.configure(this)
+        AudioAcceleration.configure(this)
         Person.configure(this)
         TitleStyle.configure(this)
         audioCache = AudioCache(File(cacheDir, "audio"))

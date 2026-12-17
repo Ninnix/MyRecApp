@@ -47,7 +47,7 @@ def native():
         '-I' + str(ROOT / '.build/runtime-sources/onnxruntime-current'),
         '-I' + str(ROOT / '.build/runtime-sources/ncnn-20261020'),
         '-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384',
-        *sorted(p for p in ROOT.glob('app/src/main/c/*.c') if p.name not in ('qwen.c', 'gguf.c')), '-o', lib / 'libmyrec.so',
+        *sorted(p for p in ROOT.glob('app/src/main/c/*.c') if p.name not in ('qwen.c', 'gguf.c', 'person_htp.c')), '-o', lib / 'libmyrec.so',
         ROOT / '.build/runtime-sources/onnxruntime-current/libonnxruntime.so',
         ROOT / '.build/runtime-sources/ncnn-20261020/libncnn.so',
         '-landroid', '-ljnigraphics', '-llog', '-lm', '-ldl')

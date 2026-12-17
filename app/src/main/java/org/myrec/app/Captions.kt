@@ -6,7 +6,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import kotlin.math.*
 
-class Captions(private val cache: AudioCache, val directory: File) {
+class Captions(private val cache: AudioCache, val directory: File, private val context: android.content.Context? = null) {
     companion object {
         private val inferenceLock = Any()
         private val verifiedModels = mutableSetOf<String>()
@@ -89,7 +89,7 @@ class Captions(private val cache: AudioCache, val directory: File) {
         val mix = File(cache.root, "mix-${uid()}.partial")
         val start = max(0.0, scope.start); val end = min(project.duration, scope.endInclusive)
         require(end > start) { "Select some audio first" }
-        var handle = 0L
+        val session = SpeechSession(context, File(directory, model))
         try {
             val total = ((end - start) * 48000).roundToLong()
             var mixed = 0L
@@ -134,8 +134,6 @@ class Captions(private val cache: AudioCache, val directory: File) {
             val saved = checkpoint.load()
             val words = saved.words.toMutableList()
             if (saved.completed < plan.size) {
-                handle = Native.asrLoad(File(directory, model).absolutePath, min(6, Runtime.getRuntime().availableProcessors()))
-                check(handle != 0L) { "Cannot load the caption model" }
                 java.io.RandomAccessFile(audio, "r").use { input ->
                     for ((i, chunk) in plan.withIndex().drop(saved.completed)) {
                         if (cancelled) throw InterruptedIOException("Captions cancelled")
@@ -144,7 +142,7 @@ class Captions(private val cache: AudioCache, val directory: File) {
                         val bytes = ByteArray(count * 4)
                         input.seek(first * 4); input.readFully(bytes)
                         val mono = FloatArray(count).also { java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(it) }
-                        val text = Native.asrTranscribe(handle, mono, language)?.toString(Charsets.UTF_8)
+                        val text = session.transcribe(mono, language) { cancelled }?.toString(Charsets.UTF_8)
                             ?.substringAfter("<asr_text>")?.trim()
                             ?: error("Speech recognition failed. Please retry this range.")
                         val speech = chunk.speech.map { (start + it.start)..(start + it.endInclusive) }
@@ -163,7 +161,7 @@ class Captions(private val cache: AudioCache, val directory: File) {
                 Caption(group.first().start, group.last().end, group.joinToString(" ") { it.text }, group)
             }
         } finally {
-            if (handle != 0L) Native.asrFree(handle)
+            session.close()
             audio.delete(); mix.delete()
         }
     }

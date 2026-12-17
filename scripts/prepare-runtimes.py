@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fetch pinned external C runtimes; their implementation stays outside application sources."""
-import hashlib, json, pathlib, subprocess, tarfile, sys
+import hashlib, json, os, pathlib, subprocess, tarfile, sys
 ROOT=pathlib.Path(__file__).resolve().parent.parent
 DEST=ROOT/'.build/runtime-sources'
 RUNTIMES=json.loads((ROOT/'runtimes.json').read_text())
@@ -25,3 +25,5 @@ if not ort.exists():
 if hashlib.sha256(ort.read_bytes()).hexdigest()!=RUNTIMES['onnxruntime']['sha256_arm64']:
  raise SystemExit('ONNX Runtime 1.31.1 checksum mismatch')
 subprocess.run([sys.executable,str(ROOT/'scripts/prepare-ncnn.py')],check=True)
+if os.environ.get('HEXAGON_SDK_ROOT'):
+ subprocess.run([sys.executable,str(ROOT/'scripts/prepare-hexagon.py')],check=True)

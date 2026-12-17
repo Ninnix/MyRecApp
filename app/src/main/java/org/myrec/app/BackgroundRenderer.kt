@@ -58,7 +58,7 @@ class BackgroundRenderer : Closeable {
             val data=stage("spatial") { Native.backgroundMatte(small,person,plate,options,true) }
             val count=width*height
             val guide=data.copyOfRange(count+3,data.size)
-            fun values(v: FloatArray)=if (canonical) BackgroundJournal.canonical(v) else v
+            fun values(v: FloatArray)=if (canonical) Native.maskCanonical(v) else v
             return BackgroundMatte(width,height,values(data.copyOfRange(0,count+3)),values(guide),time,(width+3)/4,(height+3)/4,person?.let(::values)).also {
                 if (mattes.size>=24) mattes.remove(mattes.keys.first())
                 mattes[fingerprint]=it
@@ -109,8 +109,8 @@ class BackgroundRenderer : Closeable {
                 live[signature]=history.toList()
             }
             val filtered=stage("temporal") { BackgroundTemporal.fast(history,effect.kind=="Chroma Key",effect.values["matteVersion"]=="2") }
-            val alpha=if (capture!=null) BackgroundJournal.canonical(filtered) else filtered
-            capture?.invoke(current,alpha)
+            val alpha=if (capture!=null) Native.maskCanonical(filtered) else filtered
+            if (capture!=null) stage("journal") { capture(current,alpha) }
             val background=backgroundFrame ?: stage("background") { background(bitmap,effect,max(0.0,backgroundTime-origin)) }
             try { stage("composite") { Native.backgroundComposite(bitmap,background,plate,alpha,current.width,current.height,BackgroundEffect.options(effect)) } }
             finally { if (backgroundFrame==null) background.recycle() }

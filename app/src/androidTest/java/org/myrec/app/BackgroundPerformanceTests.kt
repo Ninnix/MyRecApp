@@ -7,6 +7,49 @@ import java.io.File
 import org.json.JSONObject
 
 object BackgroundPerformanceTests {
+    fun hexagon(i:Instrumentation,a:MainActivity,test:(String,()->Unit)->Unit) {
+        test("Hexagon matches person probabilities on moving video") {
+            val file=File(a.cacheDir,"person-htp.mp4")
+            i.context.assets.open("person.mp4").use { input -> file.outputStream().use { input.copyTo(it) } }
+            try {
+                PersonGpu(a,PersonGpu.HEXAGON).use { accelerator ->
+                    val times=mutableListOf<Double>()
+                    val cpu=mutableListOf<Double>()
+                    val service=mutableListOf<Double>()
+                    var mean=0.0
+                    var peak=0f
+                    VideoDecoder(file.path).use { decoder ->
+                        repeat(12) { index ->
+                            val frame=checkNotNull(decoder.frame(index/24.0,352,200))
+                            try {
+                                if (index==0) {
+                                    val deadline=System.nanoTime()+4_000_000_000L
+                                    while (accelerator.mask(frame)==null && System.nanoTime()<deadline) Thread.sleep(25)
+                                }
+                                val start=System.nanoTime()
+                                val mask=checkNotNull(accelerator.mask(frame)) { "No Hexagon mask" }
+                                val mid=System.nanoTime()
+                                val reference=Person.mask(frame)
+                                times.add((mid-start)/1e6)
+                                service.add(accelerator.inferenceNs/1e6)
+                                cpu.add((System.nanoTime()-mid)/1e6)
+                                check(accelerator.backend==PersonGpu.HEXAGON)
+                                mean=maxOf(mean,mask.indices.sumOf { j ->
+                                    val diff=kotlin.math.abs(mask[j]-reference[j])
+                                    peak=maxOf(peak,diff)
+                                    diff.toDouble()
+                                }/mask.size)
+                            } finally { frame.recycle() }
+                        }
+                    }
+                    val message="Person median Hexagon ${times.sorted()[6]} ms (service ${service.sorted()[6]} ms), CPU ${cpu.sorted()[6]} ms, worst MAE $mean peak $peak"
+                    i.sendStatus(0,Bundle().apply { putString("stream",message+"\n") })
+                    check(mean<.001 && peak<.025) { message }
+                }
+            } finally { file.delete() }
+        }
+    }
+
     fun run(i: Instrumentation,a: MainActivity,main: (()->Unit)->Unit,test: (String,()->Unit)->Unit) {
         check(a.captureSettings!==a.getSharedPreferences("capture",android.content.Context.MODE_PRIVATE)) { "Performance tests need an isolated session" }
         val normal=a.getSharedPreferences("capture",android.content.Context.MODE_PRIVATE)
@@ -77,7 +120,7 @@ object BackgroundPerformanceTests {
             val source=File(a.cacheDir,"person-gpu-test.png")
             i.context.assets.open("person.png").use { input -> source.outputStream().use { input.copyTo(it) } }
             val bitmap=PhotoSource.frame(source.path,352,199)
-            PersonGpu(a).use { gpu ->
+            PersonGpu(a,PersonGpu.VULKAN).use { gpu ->
                 try {
                     val expected=Person.mask(bitmap)
                     var actual=gpu.mask(bitmap)
@@ -213,14 +256,19 @@ object BackgroundPerformanceTests {
                     capture.previewDraw={ if (it!==previous) { previous=it;displayed.add(System.nanoTime()) } }
                 }
                 Thread.sleep(4000)
-                fun fps(): Double {
+                fun cadence():Pair<Double,Double> {
                     val start=System.nanoTime();Thread.sleep(10000);val end=System.nanoTime()
-                    val count=displayed.count { it in start..end }
-                    check(count>2) { "The background preview stopped" }
-                    return count*1e9/(end-start)
+                    val frames=displayed.filter { it in start..end }
+                    check(frames.size>2) { "The background preview stopped" }
+                    return frames.size*1e9/(end-start) to frames.zipWithNext { x,y -> (y-x)/1e6 }.max()
                 }
-                val preview=fps()
-                val backend=if (capture.gpuBackground) "GPU FP32" else "CPU FP32"
+                val (preview,previewGap)=cadence()
+                val edge=capture.backgroundPreviewEdge
+                val backend=when(capture.backgroundBackend) {
+                    PersonGpu.HEXAGON -> "Hexagon"
+                    PersonGpu.VULKAN -> "GPU FP32"
+                    else -> "CPU FP32"
+                }
                 val previewRender=renderTimes.toList().sorted().let { it[it.size/2] }
                 val read=readTimes.toList().sorted().let { it[it.size/2] }
                 val profile=JSONObject()
@@ -228,21 +276,38 @@ object BackgroundPerformanceTests {
                 if (segmentation.isNotEmpty()) profile.put("segmentation",segmentation.toList().sorted().let { it[it.size/2] })
                 waitFor("Recording not ready") { main { if (!capture.recording) capture.start() };capture.recording }
                 renderTimes.clear()
+                stages.clear()
                 main {
-                    val recorder=Capture::class.java.getDeclaredField("recordedBackground").apply { isAccessible=true }.get(capture)
+                    val recorder=Capture::class.java.getDeclaredField("recordedBackground").apply { isAccessible=true }.get(capture) as RecordedBackground
+                    recorder.stageTime={ name,time -> stages.getOrPut(name) { java.util.Collections.synchronizedList(mutableListOf()) }.add(time) }
                     val renderer=RecordedBackground::class.java.getDeclaredField("renderer").apply { isAccessible=true }.get(recorder) as BackgroundRenderer
                     renderer.frameTime={ renderTimes.add(it) }
+                    renderer.stageTime={ name,time -> stages.getOrPut(name) { java.util.Collections.synchronizedList(mutableListOf()) }.add(time) }
                 }
-                Thread.sleep(1000);val recording=fps()
-                main { capture.stop() }
+                Thread.sleep(1000);val (recording,recordingGap)=cadence()
+                lateinit var movie:File
+                main {
+                    movie=Capture::class.java.getDeclaredField("recordingFile").apply { isAccessible=true }.get(capture) as File
+                    capture.stop()
+                }
+                waitFor("Movie did not finish") { !capture.finalizing }
+                val times=RecordedBackground.movieTimes(movie)
+                check(times.size>2)
+                val encoded=(times.size-1)/(times.last()-times.first())
+                val gap=(1 until times.size).maxOf { times[it]-times[it-1] }*1000
                 val file=File(a.getExternalFilesDir(null),"background-performance.json")
                 val report=JSONObject(file.readText()).put("preview_fps",preview).put("recording_fps",recording)
-                    .put("preview_backend",backend)
+                    .put("preview_max_gap_ms",previewGap).put("recording_preview_max_gap_ms",recordingGap)
+                    .put("encoded_fps",encoded).put("encoded_max_gap_ms",gap)
+                    .put("preview_backend",backend).put("preview_edge",edge)
                     .put("preview_render_ms",previewRender).put("camera_read_ms",read)
                     .put("preview_stages_ms",profile)
                     .put("recording_render_ms",renderTimes.toList().sorted().let { it[it.size/2] })
+                val recordingStages=JSONObject()
+                for ((name,samples) in stages) recordingStages.put(name,samples.toList().sorted().let { it[it.size/2] })
+                report.put("recording_stages_ms",recordingStages)
                 val orientations=report.optJSONObject("orientations") ?: JSONObject()
-                orientations.put(if (landscape) "landscape" else "portrait",JSONObject().put("preview_fps",preview).put("recording_fps",recording).put("backend",backend))
+                orientations.put(if (landscape) "landscape" else "portrait",JSONObject().put("preview_fps",preview).put("recording_fps",recording).put("backend",backend).put("encoded_fps",encoded).put("encoded_max_gap_ms",gap))
                 report.put("orientations",orientations)
                 file.writeText(report.toString(2));i.sendStatus(0,Bundle().apply { putString("stream","Live preview: $preview FPS; recording preview: $recording FPS\n") })
                 i.sendStatus(0,Bundle().apply { putString("stream",report.toString(2)+"\n") })

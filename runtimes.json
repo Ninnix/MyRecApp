@@ -14,6 +14,19 @@
     "archive": "https://codeload.github.com/antirez/qwen-asr/tar.gz/924694251d9e0f18e5d86bbd06aa3ab5f870002d",
     "sha256": "c197e4381a14019f254b910260fdbae08ea28fdfb7ec3003dbf22560f37f839f"
   },
+  "qwen-asr-hexagon": {
+    "url": "https://github.com/Ninnix/qwen-asr",
+    "revision": "a48aecfdc925dbe16853f8544a2e7f8fa1e4a0cd",
+    "archive": "https://codeload.github.com/Ninnix/qwen-asr/tar.gz/a48aecfdc925dbe16853f8544a2e7f8fa1e4a0cd",
+    "sha256_archive": "433879c7249b3fdcfa0c4028c31b41419a8b378fe5bacee81d02bbfebe2a2d35",
+    "sdk": "6.7.0.0"
+  },
+  "ggml-hexagon": {
+    "url": "https://github.com/ggml-org/ggml",
+    "revision": "1b7fc2e968acd728a254926a97e673ce375e0942",
+    "archive": "https://codeload.github.com/ggml-org/ggml/tar.gz/1b7fc2e968acd728a254926a97e673ce375e0942",
+    "sha256_archive": "599f23a93a771419598462322a404708e2d41a243600f31dca6fd79bb43d7c5a"
+  },
   "onnxruntime": {
     "url": "https://github.com/microsoft/onnxruntime",
     "version": "1.31.1",

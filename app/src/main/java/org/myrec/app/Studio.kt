@@ -27,8 +27,6 @@ object Studio {
         )
     lateinit var directory: File
     lateinit var cacheDirectory: File
-    private var handle = 0L
-    private var engine = 2
     private var verified = false
     private val runtime by lazy { "${Native.inferenceVersion()}:${android.os.Build.FINGERPRINT}" }
     @Volatile var downloadCancelled = false
@@ -196,15 +194,7 @@ object Studio {
                     wet = File(cacheDirectory, "$wetKey.wet.f32")
                     if (wet.length() != source.length() || !PcmCache.valid(wet,cancelled)) {
                         wet.delete()
-                        if (handle != 0L && engine != kind) {
-                            if (engine == 2) Native.studioFree(handle) else Native.neuralFree(handle)
-                            handle = 0L
-                        }
-                        engine = kind
                         AudioModels.verify(effect.kind, cancelled)
-                        if (kind!=0 && handle == 0L) handle = if (kind == 2) Native.studioLoad(directory.absolutePath, 2)
-                            else Native.neuralLoad(AudioModels.directory(effect.kind).absolutePath, kind, 2)
-                        check(kind==0 || handle != 0L) { "Cannot prepare ${effect.kind}" }
                         val inferenceInput = if (kind == 1) {
                             val down = File(cacheDirectory, "$wetKey.input441.f32")
                             if (!PcmCache.valid(down,cancelled)) down.delete()
@@ -216,9 +206,9 @@ object Studio {
                         if (rendered.length() != inferenceInput.length() || !PcmCache.valid(rendered,cancelled)) {
                             rendered.delete()
                             if (kind==0) SourceAudio.reduce(inferenceInput,rendered,AudioModels.directory(effect.kind),cancelled) { p -> progress((index+p)/effects.size) }
-                            else SourceAudio.render(inferenceInput, rendered, File(cacheDirectory, "$wetKey.chunks"), window,
-                                cancelled, { p -> progress((index + p) / effects.size) }) {
-                                if (engine == 2) Native.studioProcess(handle, it) else Native.neuralProcess(handle, it)
+                            else AudioAcceleration(kind, AudioModels.directory(effect.kind), inferenceInput.length()/8, cancelled).use { engine ->
+                                SourceAudio.render(inferenceInput, rendered, File(cacheDirectory, "$wetKey.chunks"), window,
+                                    cancelled, { p -> progress((index + p) / effects.size) }, engine::process)
                             }
                             PcmCache.seal(rendered,cancelled)
                         }

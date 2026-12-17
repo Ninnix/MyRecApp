@@ -55,6 +55,8 @@ restores access, retries the save, and verifies the latest edit was retained.
 | `--effect-audit` | Every available spatial effect with non-neutral controls, moving-source time effects and zero intensity, Gaussian blur/linear strength, reference frame ratios/Black/Blur fill/colored horizontal flares, clean bars after rotation over another track with text above, legacy and typed schema persistence, portrait/landscape controls, live Letterbox/Blur recording and decoded export |
 | `--background-effects` | Linear green/blue keying, border detection, clean plates, transparent fringes in ARGB/half float, real person inference, background fit/fill and loops, frozen foreground motion, deterministic matte seeks, −18 dB/keyed background audio, held-audio cut, owned assets and ZIP clocks, portrait/landscape apply/undo, live screen sampling, camera preview and recorded recipe/export |
 | `--recorded-backgrounds` | Accepted-mask playback/export, reverse seeks and holds, split/undo/archive ownership, corruption, rejected/paused candidates, continuous background audio, live recording, fixed-canvas preview geometry through both starting orientations and live rotation with decoded tail export, mask analysis after paused camera rebuilds |
+| `--background-hexagon` | Require the optional Hexagon build and a compatible phone. Measure 12 moving frames and compare masks with the CPU graph. |
+| `--audio-performance` | With the three audio packs installed, compare CPU and WebGPU samples, frame times, interaction and worker failure. The benchmark explicitly runs GPU variants that normal editing avoids. |
 | `--background-performance` | Camera startup before surface layout, scalar/native and compact-guide agreement, exact camera readback orientation, fresh frames under an opaque preview, matched frame/mask prefetch, GPU/CPU FP32 agreement and service-death recovery, warm timings and actual drawn portrait/landscape preview and recording frame rates |
 | `--camera-assistance` | Actual face detection and manual-pan cancellation, gravity and Max angle preview, HDR HLG preservation, portrait/landscape dual dividers/diagonal/shapes/reset, starting-picture gesture ownership across the diagonal, paused camera setup changes; controlled GPU fixtures for no-face hold, mirrored panning, leveled edges, matching decoded movie pixels and reference diagonal coverage/opacity |
 | `--microphone` | Encoded AAC gain/stereo/priming, remembered input gain, portrait/landscape volume controls and clipping hold, one input across camera switches, read-failure recovery, SDR/HDR pause/resume, missing-audio pause/restart and one-minute SDR timing |
@@ -72,7 +74,7 @@ restores access, retries the save, and verifies the latest edit was retained.
 | `--covers` | Scoped chronological choices, refresh, immutable full-resolution composed JPEGs through rotation, read-only provider metadata/bytes and traversal rejection, cancelled generation and unchanged edit history |
 | `--originals` | Original access with unreadable/newer metadata, bounded path scanning, external symlinks/cycles, verified bulk copies and real Android Files folder permission/write/read/cleanup, duplicate names, failure/cancel cleanup, independent recovered projects and sidecars, failed-index recovery, review Start/End through rotation and append/undo, both orientations and picker cancellation |
 | `--preview` | Continuous pinch, pan/reset, inspection without changing edits, Crop Inspect, immediate pause state, cancelled startup, actual draft EOF and replay |
-| Instrumentation suite `editor-performance` | Overlay image reuse and sampling, filmstrip reuse after a move or split, on-screen SDR Surface playback and bitmap handoff, and the final frame after a burst of seeks |
+| `--editor-performance` | Overlay and filmstrip reuse, on-screen SDR Surface playback and bitmap handoff, mixed-rate edited playback and the final frame after a burst of seeks |
 | `--effect-contracts` | Linear RGB sampling, source-time parameters, fixed rendering order, old-project conversion, shared/per-clip drafts, source keys and A/B motion/history/ZIP transfer, channel pads and touch/accessibility, primary grading, film-color/Halation/Noir goldens and grain presentation clock, inspector controls in both orientations, Kaleidoscope wedge math/guide gestures; CUBE/Log, Dolly separation, RNNoise source stereo/tails, pause/subtitle/hold persistence and portrait/landscape workspaces |
 | `--storage` | Persistent history/redo, typed capture recipes in originals/ledger/receipts/ZIPs, immutable revisions, bounded decoded history cache/private copies and changed/missing disk checks, read timing for 65 states × 15 clips, legacy upgrade, recovery indexes, future-schema refusal, save failure, independent copies, deletion safety, checksum relinking, staging cleanup, damaged-history repair and Record here/voiceover receipt recovery |
 | `--archives` | ZIP checksums, source/history/redo assets, sidecars, missing/damaged media and checked relinking, unsafe paths, future versions, cancellation, no overwrite; native-only crop/mirror pixels, animated image opacity, placement/title composition, held-frame styling/audio offsets, generated Still joins, shared photo/overlay assets; nested/trimmed OTIO tracks and dissolve phase, actual document-provider tree copies, ambiguous media and changed/cancelled imports |
@@ -82,7 +84,8 @@ restores access, retries the save, and verifies the latest edit was retained.
 | No option | Native image/audio calls, runtimes, persistence, decode/export, stabilization, composition, camera switching, pause/resume, AF, microphone labels, portrait recording |
 | `--parity` | Portrait/landscape tools, drafts, cancellation, rotation, placement, volume, sliders, timeline, Settings, Animate controls |
 | `--exports` | Transition pixels, person-isolation ranges, 720p/1080p/4K and longer multitrack export |
-| `--speech` | RNNoise, offline Qwen transcription, automatic language detection, completed-section reuse with stable word identities, cancellation and invalid-input rejection; caption model required |
+| `--speech` | RNNoise, offline Qwen transcription, automatic language detection, completed-section reuse with stable word identities, cancellation and invalid-input rejection. Requires the caption model |
+| `--speech-hexagon` | Compare first and repeat Hexagon transcripts with CPU, check completed DSP operations and verify CPU recovery after stopping the speech process. Requires the caption model and a Hexagon build on supported hardware |
 | `--studio` | Neural filters, order, ranges, mute, cache, cancellation, live changes, audio export; models required |
 | `--gaps` | DeepFilterNet3/VoiceFixer inference, all neural ranges, multi-model order, camera inventory, Kaleidoscope/Widescreen pixels |
 | `--orientation` | Asymmetric markers, four metadata rotations, different input sizes, real camera switches, frame orientation, AV timing |
@@ -277,9 +280,78 @@ used locally for validation and not bundled in the application.
 
 Run `scripts/prepare-model.py`, `scripts/install-model.py` and the device
 `--speech` suite to check the complete mixer/resampler/JNI/checkpoint path.
-The installed caption runtime requires only libc, libdl and libm, and keeps
+The CPU caption runtime requires only libc, libdl and libm, and keeps
 16 KB ELF alignment. The model download is 635,475,022 bytes including the
 tokenizer. Previous BF16 files are retained rather than deleted during migration.
+
+### Hexagon and editor measurements
+
+On a OnePlus 15 (CPH2747, Hexagon v81), `--speech-hexagon` ran the 3.64 s
+English fixture through the Q4_K adapter in two separate test sessions.
+The first call includes loading the model. The accelerated first call also
+starts the speech service and uploads weights. The repeat call reuses them.
+Each accelerated call completed 3,471 Hexagon operations.
+
+| Call | First session | Second session |
+| --- | ---: | ---: |
+| CPU, first call | 4.991 s | 5.073 s |
+| Hexagon, first call | 1.874 s | 1.922 s |
+| Hexagon, repeat | 1.160 s | 1.153 s |
+| CPU after worker loss | 4.999 s | 4.991 s |
+
+All calls returned the same transcript on this clip. In a separate comparison
+with added noise, the backends spelled a name differently. Only v81 was
+tested on hardware. The separate `--speech` suite includes the mixer, file
+checks and checkpoints.
+
+The editor test trims 7 ms from 30 fps footage on a 640 × 360, 60 fps
+timeline. Mirror and Mono use the decoder Surface. PixelCopy checks that
+the mirrored picture is grayscale. A four-second run delivered 120 Surface
+updates with a longest gap of 58.3 ms. Mirror and Vignette use the bitmap
+renderer. The same run delivered 240 bitmap updates with a longest gap of
+33.3 ms. These counts
+measure preview updates. A source frame can appear in multiple updates.
+
+### Segmentation and audio on OnePlus 15
+
+With the Hexagon build the app took a median 8.8 ms per mask on 12 moving
+frames, including transfer, against 29.6 ms on CPU. The largest mean absolute
+probability difference was 0.000050. The largest individual difference was
+0.00259. A later run after sustained use took 9.1 ms on Hexagon and 33.3 ms
+on CPU. `--background-performance` counts newly drawn bitmaps over ten
+seconds per orientation and reads presentation timestamps from the saved
+movies. The following measurements come from a sustained run with the
+adaptive preview at a 384-pixel long edge. Recorded mask readback retained
+its 512-pixel limit.
+
+| Auto Background | Preview | Preview during recording | Saved movie |
+| --- | ---: | ---: | ---: |
+| Portrait, fps | 27.6 | 30.0 | 30.01 |
+| Portrait, longest gap | 67.1 ms | 66.5 ms | 33.44 ms |
+| Landscape, fps | 30.1 | 30.0 | 30.01 |
+| Landscape, longest gap | 66.6 ms | 66.7 ms | 33.44 ms |
+
+The 30 fps recording preview can still have uneven frame spacing. In a separate
+build without Hexagon, Vulkan handled live preview and CPU handled mask
+recording. Before adaptive sizing, the preview reached 21.9–22.7 fps before
+recording and 17.1–21.6 fps during recording. Both movies averaged 30.01 fps.
+
+The audio benchmark forces each backend to run on the same mono speech.
+These times are the last two of three calls, excluding model load.
+
+| Job | Audio per call | CPU | WebGPU |
+| --- | ---: | ---: | ---: |
+| Speech detail | 4 s | 266–269 ms | 194–196 ms |
+| Studio restoration | 2.55 s | 4.07–4.11 s | 1.57–1.60 s |
+| Noise reduction | 1 s | 205 ms, one thread | 3.12 s |
+
+During Speech detail the longest UI callback gap was 16.7 ms. A simulated
+interaction during a live GPU window ran 1 ms after its scheduled time and
+caused the window to be recomputed on CPU. Terminating the service separately
+also recovered the same CPU samples. Studio restoration produced a rendered
+frame of 83.7 ms in this run, so normal interactive use stays on CPU.
+The Android Neural Networks API on this device listed only `nnapi-reference`
+(CPU). No DeepFilterNet3 NPU timing was obtained.
 
 ## Processing fidelity comparisons
 

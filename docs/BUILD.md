@@ -39,8 +39,34 @@ sdk.dir=/absolute/path/to/Android/Sdk
 For an NDK outside the SDK, pass
 `-PmyrecNdkPath=/absolute/path/to/android-ndk` to the build command.
 The app targets ARM64 and needs Android 9 or later. Auto Background preview can
-use Vulkan through ncnn; ONNX Runtime remains the CPU fallback. There is no
-manufacturer SDK to install.
+use Vulkan through ncnn with ONNX Runtime as the CPU fallback. The standard
+build needs only the Android toolchain for native code.
+
+## Optional Hexagon acceleration
+
+On Linux, install Ninja, the Android NDK r28c and the
+[Hexagon SDK 6.7.0.0](https://github.com/snapdragon-toolchain/hexagon-sdk/releases/tag/v6.7.0.0).
+Use the SDK directory containing `hexagon_sdk.json`. Set the following variables
+before preparing the runtimes.
+
+```sh
+export ANDROID_NDK_ROOT=/path/to/android-ndk-r28c
+export HEXAGON_SDK_ROOT=/path/to/6.7.0.0
+python3 scripts/prepare-person.py
+python3 scripts/prepare-runtimes.py
+./scripts/build.sh -PmyrecHexagon=true :app:assembleDebug :app:assembleDebugAndroidTest
+```
+
+The optional step downloads the pinned [Qwen fork](https://github.com/Ninnix/qwen-asr/tree/a48aecfdc925dbe16853f8544a2e7f8fa1e4a0cd/hexagon)
+and builds upstream ggml, its v73, v75, v79, v81 and v85 DSP kernels and the
+MyRec GGUF and PPHumanSeg adapters. Segmentation reuses the bundled preview
+tensors. ONNX Runtime already includes the WebGPU provider for audio.
+Run `python3 scripts/prepare-hexagon.py` again after changes
+to the adapters, person graph or runtime revisions. Gradle includes prepared libraries by
+default. Set `-PmyrecHexagon=true` to require them or `-PmyrecHexagon=false`
+to omit the Hexagon libraries. Android extracts the native
+libraries so FastRPC can open the matching DSP kernel by path.
+The manual build below omits Hexagon.
 
 ## Install
 

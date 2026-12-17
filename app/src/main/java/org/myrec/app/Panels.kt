@@ -4897,7 +4897,7 @@ class Panels(private val a: MainActivity) {
         val job =
             Captions(
                 a.audioCache,
-                java.io.File(a.getExternalFilesDir(null), "models/qwen3-asr-0.6b"),
+                java.io.File(a.getExternalFilesDir(null), "models/qwen3-asr-0.6b"), a,
             )
         var language = ""
         val body =

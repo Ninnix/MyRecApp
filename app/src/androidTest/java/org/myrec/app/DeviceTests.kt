@@ -67,7 +67,7 @@ class DeviceTests : Instrumentation() {
             } finally { activity?.let { onMain { it.finish() } } }
             return
         }
-        if (suite == "hdr-playback" || suite == "capture-rates" || suite == "capture-motion" || suite == "capture-cadence" || suite == "transition-parity" || suite == "zoom-cadence" || suite == "reliability" || suite == "background-performance" || suite == "recorded-backgrounds" || suite == "remaining-parity" || suite == "hdr-color-parity" || suite == "text" || suite == "existing-effects" || suite == "effect-audit" || suite == "background-effects" || suite == "camera-assistance" || suite == "microphone" || suite == "responsive-layout" || suite == "stabilization" || suite == "hdr-full" || suite == "scene" || suite == "restoration" || suite == "time-effects" || suite == "hdr-pipeline" || suite == "storage-ui" || suite == "effect-contracts" || suite == "preview" || suite == "audio-editing" || suite == "movie-exports" || suite == "covers" || suite == "originals") {
+        if (suite == "hdr-playback" || suite == "capture-rates" || suite == "capture-motion" || suite == "capture-cadence" || suite == "transition-parity" || suite == "zoom-cadence" || suite == "reliability" || suite == "background-hexagon" || suite == "background-performance" || suite == "recorded-backgrounds" || suite == "remaining-parity" || suite == "hdr-color-parity" || suite == "text" || suite == "existing-effects" || suite == "effect-audit" || suite == "background-effects" || suite == "camera-assistance" || suite == "microphone" || suite == "responsive-layout" || suite == "stabilization" || suite == "hdr-full" || suite == "scene" || suite == "audio-performance" || suite == "restoration" || suite == "time-effects" || suite == "hdr-pipeline" || suite == "storage-ui" || suite == "effect-contracts" || suite == "preview" || suite == "audio-editing" || suite == "movie-exports" || suite == "covers" || suite == "originals") {
             var activity: MainActivity? = null
             try {
                 val a = startActivitySync(Intent(targetContext, MainActivity::class.java)
@@ -81,6 +81,7 @@ class DeviceTests : Instrumentation() {
                 else if (suite=="transition-parity") TransitionParityTests.run(this,a,::onMain,::test)
                 else if (suite=="zoom-cadence") test("recording follows camera cadence through repeated zoom changes") { ZoomCadenceTest.run(a,allowCadenceDrops,::onMain) }
                 else if (suite=="reliability") ReliabilityTests.run(this,a,reliabilityPhase,::onMain,::test)
+                else if (suite=="background-hexagon") BackgroundPerformanceTests.hexagon(this,a,::test)
                 else if (suite=="background-performance") BackgroundPerformanceTests.run(this,a,::onMain,::test)
                 else if (suite=="recorded-backgrounds") RecordedBackgroundTests.run(this,a,::onMain,::test)
                 else if (suite=="remaining-parity") RemainingParityTests.run(this,a,::onMain,::test)
@@ -94,6 +95,7 @@ class DeviceTests : Instrumentation() {
                 else if (suite == "responsive-layout") ResponsiveLayoutTests.run(this,a,::onMain,::test)
                 else if (suite == "stabilization") StabilizationDeviceTests.run(this,a,::onMain,::test)
                 else if (suite == "scene") SceneTests.run(this, a, ::test)
+                else if (suite == "audio-performance") RestorationTests.performance(this, a, ::test)
                 else if (suite == "restoration") RestorationTests.run(this, a, ::test)
                 else if (suite == "time-effects") TimeEffectsDeviceTests.run(this, a, ::onMain, ::test)
                 else if (suite == "hdr-pipeline" || suite == "hdr-full") HdrPipelineTests.run(this, a, ::onMain, ::test, requireFull = suite == "hdr-full")
@@ -190,7 +192,7 @@ class DeviceTests : Instrumentation() {
             gaps()
             return
         }
-        if (suite == "speech") {
+        if (suite == "speech" || suite == "speech-hexagon") {
             speech()
             return
         }
@@ -3323,6 +3325,7 @@ class DeviceTests : Instrumentation() {
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 )
                     as MainActivity
+            RestorationTests.stagedModels(activity)
             Studio.cacheDirectory = processing
             val source = File(targetContext.cacheDir, "studio-speech.wav")
             context.assets.open("speech.wav").use { input ->
@@ -3545,8 +3548,47 @@ class DeviceTests : Instrumentation() {
             context.assets.open("speech.wav").use { src ->
                 file.outputStream().use { src.copyTo(it) }
             }
-            val directory = File(targetContext.getExternalFilesDir(null), "models/qwen3-asr-0.6b")
-            val captions = Captions(cache, directory)
+            val directory = File(targetContext.filesDir,"processing-fidelity/models/qwen3-asr-0.6b").takeIf { it.isDirectory }
+                ?: File(targetContext.getExternalFilesDir(null), "models/qwen3-asr-0.6b")
+            val captions = Captions(cache, directory, targetContext)
+            if (suite=="speech-hexagon") {
+                val model=File(directory,"qwen3-asr-0.6b-q4_k.gguf")
+                val wav=java.nio.ByteBuffer.wrap(file.readBytes()).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                wav.position(12)
+                while (wav.int!=0x61746164) {
+                    val bytes=wav.int
+                    wav.position(wav.position()+bytes+(bytes and 1))
+                }
+                val samples=FloatArray(wav.int/2) { wav.short/32768f }
+                fun transcript(session:SpeechSession):String {
+                    val start=android.os.SystemClock.elapsedRealtime()
+                    val text=checkNotNull(session.transcribe(samples,"English")).toString(Charsets.UTF_8)
+                    val elapsed=android.os.SystemClock.elapsedRealtime()-start
+                    sendStatus(0,Bundle().apply {
+                        putString("stream","Qwen $elapsed ms, ${session.operations} Hexagon operations\n")
+                    })
+                    return text
+                }
+                val expected=SpeechSession(null,model).use { transcript(it) }
+                check("speech" in expected.lowercase())
+                SpeechSession(targetContext,model).use { session ->
+                    test("Hexagon matches the CPU transcript on both cold and warm runs") {
+                        repeat(2) {
+                            check(transcript(session)==expected)
+                            check(session.operations>0) { "Speech fell back to the CPU" }
+                        }
+                    }
+                    test("a lost speech worker retries the chunk on CPU") {
+                        val pid=session.processId
+                        check(pid>0 && pid!=android.os.Process.myPid())
+                        android.os.Process.killProcess(pid)
+                        Thread.sleep(300)
+                        check(transcript(session)==expected && session.operations==0)
+                    }
+                }
+                finish(Activity.RESULT_OK,Bundle().apply { putString("stream",report.toString()) })
+                return
+            }
             test("RNNoise processes actual audio samples") {
                 val state = Native.noiseCreate()
                 check(state != 0L)

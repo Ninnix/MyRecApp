@@ -168,7 +168,9 @@ when you choose captions or a neural audio filter.
 | LavaSR v2 | Speech detail | 56 MB |
 | Qwen3-ASR-0.6B Q4_K | Captions | 636 MB |
 
-Auto Background preview can use Vulkan; other inference uses the CPU.
+Auto Background preview can use Vulkan. Long audio jobs can use WebGPU.
+An [optional Hexagon build](docs/BUILD.md#optional-hexagon-acceleration) adds
+NPU acceleration for captions and Auto Background. Each path has CPU fallback.
 [Models](docs/MODELS.md) explains storage,
 processing, and licenses. Downloads are pinned in [data/models.json](data/models.json).
 

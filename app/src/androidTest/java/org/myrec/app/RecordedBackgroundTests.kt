@@ -68,17 +68,30 @@ object RecordedBackgroundTests {
                 val damaged=File(root,"damaged.masks").apply { writeBytes(file.readBytes().also { it[80]=(it[80].toInt() xor 1).toByte() }) }
                 BackgroundJournal.Reader(damaged).use { check(runCatching { it.at("subject",.1) }.isFailure) }
             }
+            test("plain recording opens no matte journal") {
+                val path=File(root,"plain.masks")
+                RecordedBackground(path,30,{ _,_ -> error("Unexpected frame") },{ throw it }).use { gate ->
+                    gate.offer(1_000_000_000) { error("Unexpected readback") }
+                    check(!path.exists())
+                }
+                check(!path.exists())
+            }
             test("rejected and paused camera candidates cannot enter saved matte history") {
                 val journal=File(root,"acceptance.masks")
                 val gate=RecordedBackground(journal,30,{ bitmap,_ -> bitmap.recycle() },{ throw it })
                 val effect=fx.copyEffect().apply { values["matteTrack"]="subject" }
                 gate.effects=listOf(effect)
                 fun bitmap()=Bitmap.createBitmap(64,48,Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GREEN) }
-                gate.offer(1_000_000_000,::bitmap);gate.rejected(1_000_000)
-                gate.offer(2_000_000_000,::bitmap);gate.accepted(2_000_000,.1)
+                gate.offer(1_000_000_000,::bitmap)
+                gate.offer(1_033_000_000,::bitmap)
+                gate.offer(1_066_000_000,::bitmap)
+                gate.offer(1_099_000_000) { error("Encoder backlog allowed unbounded readback") }
+                gate.rejected(1_000_000)
+                gate.accepted(1_033_000,.1)
+                gate.accepted(1_066_000,.133)
                 gate.running=false;gate.offer(3_000_000_000) { error("Paused recorder read a frame") }
                 gate.finish(source)
-                BackgroundJournal.Reader(journal).use { check(it.times("subject")==listOf(.1)) }
+                BackgroundJournal.Reader(journal).use { check(it.times("subject")==listOf(.1,.133)) }
             }
             test("background audio retains continuous pitch-preserved clocks across constant and animated speed cuts") {
                 val video=File(root,"audio-video.mp4").also { f -> i.context.assets.open("fixture.mp4").use { input -> f.outputStream().use { input.copyTo(it) } } }
@@ -231,6 +244,7 @@ object RecordedBackgroundTests {
                     check(capture.recording) { "Rotation stopped the recording" }
                 }
                 main { capture.stop() }
+                waitFor("Recording did not finish") { !capture.finalizing }
                 val clip=a.editor.project.clips.first { it.path !in paths }
                 val effect=clip.effects.first { it.kind=="Auto Background" }
                 BackgroundJournal.Reader(File(effect.values.getValue("matteJournal"))).use { reader ->

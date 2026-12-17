@@ -3,6 +3,8 @@ package org.myrec.app
 import android.graphics.Bitmap
 
 object Native {
+    external fun maskCanonical(values:FloatArray):FloatArray
+    external fun maskPack(values:FloatArray):ByteArray
     external fun personInput(bitmap: Bitmap,values: FloatArray)
     external fun personGpuLoad(param: String,weights: String): Long
     external fun personGpuMask(handle: Long,values: FloatArray): FloatArray
@@ -58,7 +60,9 @@ object Native {
 
     external fun asrAvailable(): Boolean
 
-    external fun asrLoad(path: String, threads: Int): Long
+    external fun asrLoad(path: String, threads: Int, hexagon: Boolean = false): Long
+
+    external fun asrOperations(handle: Long): Int
 
     external fun asrTranscribe(handle: Long, audio: FloatArray, language: String): ByteArray?
 
@@ -97,7 +101,7 @@ object Native {
     external fun studioAvailable(): Boolean
     external fun inferenceVersion(): String
 
-    external fun neuralLoad(path: String, kind: Int, threads: Int): Long
+    external fun neuralLoad(path: String, kind: Int, threads: Int, gpu: Boolean = false): Long
 
     external fun neuralProcess(handle: Long, mono: FloatArray): FloatArray
     external fun neuralHop(handle: Long,mono: FloatArray): FloatArray
@@ -106,7 +110,7 @@ object Native {
 
     external fun neuralFree(handle: Long)
 
-    external fun studioLoad(path: String, threads: Int): Long
+    external fun studioLoad(path: String, threads: Int, gpu: Boolean = false): Long
 
     external fun studioProcess(handle: Long, mono: FloatArray): FloatArray
 

@@ -1,10 +1,10 @@
 # Models and inference
 
-Models run on the phone. The application calls external runtimes through C APIs;
-[runtimes.json](../runtimes.json) pins them. Download URLs, sizes, and hashes are
-in [data/models.json](../data/models.json). Android uses ONNX Runtime on the CPU,
-ncnn/Vulkan for standalone Auto Background preview, and the Qwen C runtime for
-captions.
+Models run on the phone. The app calls external runtimes through C APIs.
+[runtimes.json](../runtimes.json) pins the sources. [data/models.json](../data/models.json)
+lists download URLs, sizes and hashes. The standard build includes ONNX Runtime
+with WebGPU, ncnn with Vulkan, and the Qwen C runtime. The optional Hexagon
+build adds ggml for captions and person segmentation.
 
 ## Included models
 
@@ -16,27 +16,48 @@ person hint reuse this model, without another download. Their C11 path refines
 edges against the source, then uses finite source-bound matte history, motion
 gating for keying and scene-cut resets.
 
-Standalone Auto Background preview runs the same 146 FP32 weight and bias tensors
-through ncnn's C API on Vulkan. FP16 and INT8 inference are disabled. The bundled
-preview representation is a lossless repacking of the pinned ONNX graph; its
-final transpose/softmax/transpose becomes channel softmax. The original ONNX
-file remains available for CPU fallback, recording, editing and export.
-`scripts/prepare-person-preview.py` reproduces the representation with host
-`onnx` and `numpy`; normal builds only verify the bundled files and their hashes.
+Standalone Auto Background uses the same 146 FP32 weight and bias tensors
+on all backends. The [optional Hexagon build](BUILD.md#optional-hexagon-acceleration)
+translates the verified preview graph to ggml operations at build time.
+At runtime MyRec checks the device supports the full graph, runs it on the DSP
+and normalizes the two output scores on CPU. The standalone preview can also
+use ncnn's FP32 Vulkan backend. During recording, camera composition has
+priority, so segmentation uses Hexagon or CPU. Other effect stacks and offline
+rendering use the original ONNX model or recorded masks.
 
-GPU inference runs in a private bound service process. The camera uses CPU masks
-while GPU shaders warm up, and pairs each returned mask with its source frame.
-Initialization errors, timeouts and service death disable the GPU path for the
-current app process and retain CPU rendering. Camera readback and inference run
-away from the UI thread. Background preparation shares the inference worker,
-overlapping matte rendering on the preceding frame. Work remains bounded to
-avoid a growing queue. Other effect stacks and recording retain CPU inference.
+`scripts/prepare-person-preview.py` reproduces the preview representation with
+host `onnx` and `numpy`. Normal builds verify the bundled files and hashes.
+All backends reuse existing models.
+
+A private service exchanges input pixels and masks through Android shared
+memory. The camera uses CPU masks during warm-up or if the worker fails.
+Each mask stays paired with its source frame. While recording, the muxer
+must accept the frame before it can enter matte history. Preparation of
+the next mask and background overlaps rendering. The writer compresses one
+sample at a time. When the pipeline is full, the camera skips analysis
+of new frames and keeps feeding the encoder. Before recording, sustained
+frame times above 30 ms let the preview reduce its long edge from 512 to
+448 or 384 pixels. The camera recording and its mask samples keep their
+original dimensions.
 
 Hair, occlusion, movement, and multiple people need more testing. The model
 neither identifies people nor sends frames away. It does not reproduce Apple's
 Vision segmentation. Recorded live matte journals preserve accepted masks for
 playback and export; unsampled source frames derive a fresh matte against that
 accepted history.
+
+## Audio acceleration
+
+For sources of at least 30 seconds, Speech detail can use ONNX Runtime's
+WebGPU backend. Studio restoration can use WebGPU while the display is off.
+Its analysis graph and four vocoder upsampling nodes stay on CPU to preserve
+waveform alignment. Noise reduction uses a single CPU thread per stream.
+
+A private worker handles one audio window at a time. Camera use, playback,
+battery saver and moderate thermal pressure keep audio work on CPU. While
+the display is on, a new interaction, loss of focus or a long display
+callback gap also retires the GPU for the job. A worker failure retries
+the unfinished window on CPU. Completed audio checkpoints stay valid.
 
 ## Audio downloads
 
@@ -111,19 +132,32 @@ Qwen3-ASR-0.6B. Tools → Auto captions offers the download; recognition then wo
 offline. An existing BF16 download is retained when upgrading and can be removed
 from the model directory after the new pack is installed.
 
-The Android backend uses C11 GGUF loading and quantized decoding with the external
+The Android CPU backend uses C11 GGUF loading and quantized decoding with the external
 Qwen C runtime's audio encoder, tokenizer, normalization and attention kernels.
 Float matrix and convolution work shares its persistent workers and uses NEON
 on ARM64. Packed decoder rows stay mapped during generation; the current prefill
 matrix and audio encoder weights are expanded to float. Model size is not peak RAM.
-No C++ runtime or new inference dependency is required.
+The [optional Hexagon build](BUILD.md#optional-hexagon-acceleration) reuses the same
+weights and tokenizer. The [Qwen fork](https://github.com/Ninnix/qwen-asr/tree/a48aecfdc925dbe16853f8544a2e7f8fa1e4a0cd/hexagon)
+calls the [upstream ggml Hexagon backend](https://github.com/ggml-org/ggml/tree/1b7fc2e968acd728a254926a97e673ce375e0942/src/ggml-hexagon)
+through its C API. This external library includes C++ code. Hexagon runs the
+two large convolutions and the encoder, decoder and vocabulary projections.
+Audio preprocessing, attention, normalization and token selection stay on CPU.
+
+Local and remote caption jobs reuse a separate speech process across sections.
+The accelerator must return a transcript and report completed DSP work. If the
+driver is unavailable, the worker dies or a section times out, MyRec retries
+that section on CPU and uses CPU for the rest of the app process. Already
+completed sections keep their original words. Rounding differences can change
+recognition, particularly for names in noisy audio.
 
 A band-limited mono conversion feeds 20 ms speech-island planning and recognition
 sections of at most twelve seconds. Estimated word anchors support transcript
 correction, regrouping and copy. Completed sections are checkpointed by edited-audio
 hash, language, range, speech plan and runtime/model identity, separately from BF16
-results. Up to eight jobs are retained in the app cache. An active C inference call
-must finish before cancellation returns. All three files have pinned sizes and
+results. Up to eight jobs are retained in the app cache. Cancelling a running accelerator call
+stops its worker. An active CPU inference call must finish before cancellation
+returns. All three files have pinned sizes and
 SHA-256 checks. Failed recognition does not mark a section complete.
 
 The iOS app uses a 4-bit MLX pack. Quantization and numerical backends differ;

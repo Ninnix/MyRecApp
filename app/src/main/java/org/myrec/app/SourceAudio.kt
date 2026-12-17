@@ -32,19 +32,19 @@ object SourceAudio {
         require(input.length()>0 && input.length()%8==0L && !output.exists() && input.canonicalFile!=output.canonicalFile)
         val handles=LongArray(2);val partial=File(output.parentFile,"${output.name}.stream.partial")
         val checkpoint=File(output.parentFile,"${output.name}.stream.state")
-        val key=hashText("dfn-stream-state-1:${Native.inferenceVersion()}:${android.os.Build.FINGERPRINT}:${identity(input,cancelled)}:"+
+        val key=hashText("dfn-stream-state-2:${Native.inferenceVersion()}:${android.os.Build.FINGERPRINT}:${identity(input,cancelled)}:"+
             listOf("enc.onnx","erb_dec.onnx","df_dec.onnx").joinToString(":") { identity(File(models,it),cancelled) })
         val total=input.length()/8;var read=0L;var written=0L
         var digest=MessageDigest.getInstance("SHA-256")
-        fun open() { for (ch in 0..1) handles[ch]=Native.neuralLoad(models.path,0,2).also { check(it!=0L) } }
+        fun open() { for (ch in 0..1) handles[ch]=Native.neuralLoad(models.path,0,1).also { check(it!=0L) } }
         fun close() { handles.indices.forEach { if (handles[it]!=0L) Native.neuralFree(handles[it]);handles[it]=0 } }
         try {
-            open()
             val resumed=runCatching {
                 val saved=AudioCheckpoint.read(checkpoint,key) ?: return@runCatching false
                 require(saved.read in 480 until total && saved.read%480==0L && saved.written==max(0L,saved.read-1440) && partial.length()>=saved.written*8)
                 digest=AudioCheckpoint.prefix(partial,saved.written*8,cancelled)
                 require(MessageDigest.isEqual((digest.clone() as MessageDigest).digest(),saved.prefix))
+                open()
                 for (ch in 0..1) Native.neuralState(handles[ch],saved.states[ch])
                 read=saved.read;written=saved.written;true
             }.getOrElse { if (it is InterruptedIOException) throw it;false }

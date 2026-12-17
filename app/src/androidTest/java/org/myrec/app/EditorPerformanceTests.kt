@@ -83,6 +83,23 @@ object EditorPerformanceTests {
                 }
             } finally { main { index.close() } }
         }
+        fun screen(): List<Int> {
+            val image=Bitmap.createBitmap(80,45,Bitmap.Config.ARGB_8888)
+            try {
+                val done=CountDownLatch(1)
+                var status=PixelCopy.ERROR_UNKNOWN
+                main {
+                    val view=a.editorView
+                    val (x,y)=IntArray(2).apply { view.getLocationInWindow(this) }
+                    val r=view.controlBounds("preview")!!
+                    val box=Rect((x+r.centerX()-r.width()*.25f).roundToInt(),(y+r.centerY()-r.height()*.18f).roundToInt(),
+                        (x+r.centerX()+r.width()*.25f).roundToInt(),(y+r.centerY()+r.height()*.18f).roundToInt())
+                    PixelCopy.request(a.window,box,image,{ status=it;done.countDown() },Handler(Looper.getMainLooper()))
+                }
+                check(done.await(3,TimeUnit.SECONDS) && status==PixelCopy.SUCCESS)
+                return (4 until image.height step 4).flatMap { y -> (4 until image.width step 4).map { x -> image.getPixel(x,y) } }
+            } finally { image.recycle() }
+        }
         test("direct SDR draws live frames and hands off to bitmap on pause and edited footage") {
             val clip=ProjectStore.inspect(source)
             main {
@@ -90,23 +107,6 @@ object EditorPerformanceTests {
                 a.playback.play()
             }
             until("Plain SDR did not reach the preview surface") { a.editorView.directPreview?.showing==true }
-            fun screen(): Set<Int> {
-                val image=Bitmap.createBitmap(80,45,Bitmap.Config.ARGB_8888)
-                try {
-                    val done=CountDownLatch(1)
-                    var status=PixelCopy.ERROR_UNKNOWN
-                    main {
-                        val view=a.editorView
-                        val (x,y)=IntArray(2).apply { view.getLocationInWindow(this) }
-                        val r=view.controlBounds("preview")!!
-                        val box=Rect((x+r.centerX()-r.width()*.25f).roundToInt(),(y+r.centerY()-r.height()*.18f).roundToInt(),
-                            (x+r.centerX()+r.width()*.25f).roundToInt(),(y+r.centerY()+r.height()*.18f).roundToInt())
-                        PixelCopy.request(a.window,box,image,{ status=it;done.countDown() },Handler(Looper.getMainLooper()))
-                    }
-                    check(done.await(3,TimeUnit.SECONDS) && status==PixelCopy.SUCCESS)
-                    return (4 until image.height step 4).flatMap { y -> (4 until image.width step 4).map { x -> image.getPixel(x,y) } }.toSet()
-                } finally { image.recycle() }
-            }
             val first=screen()
             check(first.any { it and 0xffffff != 0 }) { "The surface picture is black" }
             Thread.sleep(360)
@@ -116,7 +116,7 @@ object EditorPerformanceTests {
                 a.editorView.directPreview?.showing==false && a.editorView.bitmap!=null
             }
             main {
-                val edited=clip.duplicate().apply { effects.add(Effect(kind="Mirror")) }
+                val edited=clip.duplicate().apply { effects.add(Effect(kind="Blur")) }
                 a.editor.load(Project(name="Edited playback",clips=mutableListOf(edited)))
                 a.playback.play()
             }
@@ -125,6 +125,84 @@ object EditorPerformanceTests {
                 check(a.editorView.directPreview?.showing==false)
                 a.playback.pause()
             }
+        }
+        test("hardware playback mirrors and grades SDR while keeping the Surface moving") {
+            val clip=ProjectStore.inspect(source).apply {
+                sourceIn=.007
+                effects.add(Effect(kind="Mirror"))
+                effects.add(Effect(kind="Mono"))
+            }
+            main {
+                a.editor.load(Project(name="GPU effects",width=640,height=360,fps=60,clips=mutableListOf(clip)))
+                a.editor.cursor=0.0
+                a.playback.play()
+            }
+            until("Effect playback did not reach the Surface") { a.editorView.directPreview?.showing==true && a.editor.cursor>.5 }
+            // The fixture has bright green just left of center and dark blue
+            // on the right. Check the actual window after both effects.
+            val pixels=screen()
+            val rows=pixels.chunked(19)
+            check(pixels.all { abs(Color.red(it)-Color.green(it))<=2 && abs(Color.red(it)-Color.blue(it))<=2 })
+            check(rows.count { Color.red(it[13])-Color.red(it[5])>40 } > rows.size/2)
+            val ticks=mutableListOf<Long>()
+            val clock=object:android.view.Choreographer.FrameCallback {
+                var last=-1L
+                override fun doFrame(time:Long) {
+                    val count=a.editorView.directPreview!!.presented
+                    if (last!=count) ticks.add(time)
+                    last=count
+                    android.view.Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
+            main { android.view.Choreographer.getInstance().postFrameCallback(clock) }
+            try { Thread.sleep(4000) } finally {
+                main {
+                    android.view.Choreographer.getInstance().removeFrameCallback(clock)
+                    a.playback.pause()
+                }
+            }
+            val gap=ticks.zipWithNext { x,y -> (y-x)/1e6 }.maxOrNull()
+            val message="Edited Surface over 4 s, ${ticks.size} updates, max gap $gap ms"
+            i.sendStatus(0,android.os.Bundle().apply { putString("stream",message+"\n") })
+            check(ticks.size>=100 && gap!=null && gap<150) { message }
+        }
+        test("mixed frame rates keep edited playback moving across source timestamps") {
+            val clip=ProjectStore.inspect(source).apply {
+                sourceIn=.007
+                effects.add(Effect(kind="Mirror"))
+                effects.add(Effect(kind="Vignette"))
+            }
+            val frames=mutableListOf<Long>()
+            val ticks=mutableListOf<Long>()
+            val clock=object: android.view.Choreographer.FrameCallback {
+                var last: Bitmap?=null
+                override fun doFrame(time: Long) {
+                    if (a.editor.cursor in .75..4.75) {
+                        ticks.add(time)
+                        val picture=a.editorView.bitmap
+                        if (picture!=null && picture!==last) frames.add(time)
+                        last=picture
+                    }
+                    android.view.Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
+            main {
+                a.editor.load(Project(name="Mixed rates",width=640,height=360,fps=60,clips=mutableListOf(clip)))
+                a.editor.cursor=0.0
+                android.view.Choreographer.getInstance().postFrameCallback(clock)
+                a.playback.play()
+            }
+            try { until("Edited playback stalled") { a.editor.cursor>4.8 } }
+            finally {
+                main {
+                    android.view.Choreographer.getInstance().removeFrameCallback(clock)
+                    a.playback.pause()
+                }
+            }
+            fun gap(times: List<Long>)=times.zipWithNext { x,y -> (y-x)/1e6 }.maxOrNull()
+            val message="Edited preview over 4 s, ${frames.size} bitmap updates, max gap ${gap(frames)} ms, UI ${gap(ticks)} ms"
+            i.sendStatus(0,android.os.Bundle().apply { putString("stream","$message\n") })
+            check(frames.size>=60 && (gap(frames) ?: Double.MAX_VALUE)<250) { message }
         }
         test("a scrub burst keeps the newest cursor and renders the release position") {
             main {

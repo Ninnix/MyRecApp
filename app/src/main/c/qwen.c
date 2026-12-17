@@ -1,4 +1,7 @@
 #include "gguf.h"
+#ifdef USE_HEXAGON
+#include "hexagon/htp.h"
+#endif
 #include "qwen_asr.h"
 #include "qwen_asr_audio.h"
 #include "qwen_asr_kernels.h"
@@ -57,6 +60,16 @@ static float *floats(model *m, const char *name, unsigned dims, size_t width, si
     return out;
 }
 
+static void encoder_matrix(model *m, float **slot, const char *name, int width, int rows) {
+#ifdef USE_HEXAGON
+    // The encoder uses the slot address to select the packed DSP matrix.
+    const gguf_tensor *w=tensor(m,name,2,width,rows);
+    if (!w || !qwen_htp_add(m->base->htp,slot,w->type,w->data,w->bytes,width,rows)) m->failed=1;
+#else
+    *slot=floats(m,name,2,width,rows);
+#endif
+}
+
 void myrec_qwen_free(void *handle) {
     model *m = handle;
     if (!m) return;
@@ -74,6 +87,10 @@ void *myrec_qwen_load(const char *path, int threads) {
     if (!m->file) goto fail;
     m->base = calloc(1, sizeof(*m->base));
     if (!m->base) goto fail;
+#ifdef USE_HEXAGON
+    m->base->htp=qwen_htp_open();
+    if (!m->base->htp) goto fail;
+#endif
     qwen_set_threads(threads > 0 && threads <= 8 ? threads : 4);
     m->base->config = (qwen_config_t){
         .enc_d_model=896, .enc_layers=18, .enc_heads=14, .enc_head_dim=64,
@@ -90,13 +107,21 @@ void *myrec_qwen_load(const char *path, int threads) {
     e->conv1_bias = floats(m,"audio.conv.1.bias",1,480,1);
     e->conv2_bias = floats(m,"audio.conv.2.bias",1,480,1);
     e->conv3_bias = floats(m,"audio.conv.3.bias",1,480,1);
-    e->conv_out_weight = floats(m,"audio.conv_out.weight",2,7680,896);
+#ifdef USE_HEXAGON
+    for (int i=2;i<=3;i++) {
+        const gguf_tensor *w=myrec_gguf_find(m->file,i==2?"audio.conv.2.weight":"audio.conv.3.weight");
+        float **slot=i==2?&e->conv2_weight:&e->conv3_weight;
+        if (!w || !qwen_htp_add(m->base->htp,slot,w->type,w->data,w->bytes,4320,480)) goto fail;
+    }
+#endif
+    encoder_matrix(m,&e->conv_out_weight,"audio.conv_out.weight",7680,896);
     char name[128];
     for (int i = 0; i < 18 && !m->failed; i++) {
         qwen_enc_layer_t *l = &e->layers[i];
 #define ENC(field, suffix, width, rows) do { \
         snprintf(name,sizeof(name),"audio.blk.%d.%s",i,suffix); \
-        l->field = floats(m,name,(rows)==1?1:2,width,rows); \
+        if ((rows)==1) l->field = floats(m,name,1,width,1); \
+        else encoder_matrix(m,&l->field,name,width,rows); \
     } while (0)
         ENC(wq_weight,"attn_q.weight",896,896); ENC(wq_bias,"attn_q.bias",896,1);
         ENC(wk_weight,"attn_k.weight",896,896); ENC(wk_bias,"attn_k.bias",896,1);
@@ -110,9 +135,9 @@ void *myrec_qwen_load(const char *path, int threads) {
     }
     e->ln_post_weight = floats(m,"audio.ln_post.weight",1,896,1);
     e->ln_post_bias = floats(m,"audio.ln_post.bias",1,896,1);
-    e->proj1_weight = floats(m,"audio.proj1.weight",2,896,896);
+    encoder_matrix(m,&e->proj1_weight,"audio.proj1.weight",896,896);
     e->proj1_bias = floats(m,"audio.proj1.bias",1,896,1);
-    e->proj2_weight = floats(m,"audio.proj2.weight",2,896,DIM);
+    encoder_matrix(m,&e->proj2_weight,"audio.proj2.weight",896,DIM);
     e->proj2_bias = floats(m,"audio.proj2.bias",1,DIM,1);
     m->embedding = tensor(m,"token_embd.weight",2,DIM,VOCAB);
     m->output = tensor(m,"output.weight",2,DIM,VOCAB);
@@ -137,6 +162,19 @@ void *myrec_qwen_load(const char *path, int threads) {
 #undef NORM
     }
     if (m->failed) goto fail;
+#ifdef USE_HEXAGON
+    for (int i=0;i<LAYERS;i++) {
+        decoder_layer *l=&m->layers[i];
+        const gguf_tensor *weights[]={l->q,l->k,l->v,l->o,l->gate,l->up,l->down};
+        for (int j=0;j<7;j++) {
+            const gguf_tensor *w=weights[j];
+            if (!qwen_htp_add(m->base->htp,w,w->type,w->data,w->bytes,w->shape[0],w->shape[1])) goto fail;
+        }
+    }
+    const gguf_tensor *out=m->output;
+    if (!qwen_htp_add(m->base->htp,out,out->type,out->data,out->bytes,DIM,VOCAB) ||
+        !qwen_htp_upload(m->base->htp)) goto fail;
+#endif
     char vocab[1024];
     if (snprintf(vocab,sizeof(vocab),"%s",path) >= (int)sizeof(vocab)) goto fail;
     char *slash = strrchr(vocab,'/');
@@ -150,6 +188,15 @@ fail:
     return NULL;
 }
 
+#ifdef USE_HEXAGON
+int myrec_qwen_operations(void *handle) {
+    return qwen_htp_operations(((model *)handle)->base->htp);
+}
+
+static int linear(model *m, float *y, const float *x, const gguf_tensor *w, int seq) {
+    return qwen_htp_mul(m->base->htp,w,y,x,seq,w->shape[0],w->shape[1]);
+}
+#else
 static float dot(const float *x, const float *w, int n) {
 #ifdef __aarch64__
     float32x4_t a = vdupq_n_f32(0), b = a;
@@ -177,7 +224,8 @@ static void matvec_worker(int tid, int threads, void *arg) {
     }
 }
 
-static int linear(float *y, const float *x, const gguf_tensor *w, int seq) {
+static int linear(model *m, float *y, const float *x, const gguf_tensor *w, int seq) {
+    (void)m;
     int width = (int)w->shape[0], rows = (int)w->shape[1];
     if (seq == 1) {
         matvec task = {w,x,y,rows};
@@ -192,6 +240,8 @@ static int linear(float *y, const float *x, const gguf_tensor *w, int seq) {
     }
     return 1;
 }
+
+#endif
 
 static int decoder(model *m, float *x, int seq) {
     if (seq <= 0 || m->used > m->cache_size - seq) return -1;
@@ -208,7 +258,7 @@ static int decoder(model *m, float *x, int seq) {
     for (int i=0; i<LAYERS && ok; i++) {
         decoder_layer *l=&m->layers[i];
         qwen_rms_norm(xn,x,l->norm,seq,DIM,1e-6f);
-        ok=linear(q,xn,l->q,seq) && linear(k,xn,l->k,seq) && linear(v,xn,l->v,seq);
+        ok=linear(m,q,xn,l->q,seq) && linear(m,k,xn,l->k,seq) && linear(m,v,xn,l->v,seq);
         if (!ok) break;
         qwen_rms_norm_per_head(q,l->q_norm,seq,16,128,1e-6f);
         qwen_rms_norm_per_head(k,l->k_norm,seq,8,128,1e-6f);
@@ -219,15 +269,15 @@ static int decoder(model *m, float *x, int seq) {
         memcpy(keys+(size_t)m->used*DIM,k,n*DIM*sizeof(float));
         memcpy(values+(size_t)m->used*DIM,v,n*DIM*sizeof(float));
         qwen_causal_attention(attn,q,keys,values,seq,m->used+seq,16,8,128,1.f/sqrtf(128.f),m->used);
-        ok=linear(proj,attn,l->o,seq);
+        ok=linear(m,proj,attn,l->o,seq);
         if (!ok) break;
         qwen_add_inplace(x,proj,seq*DIM);
         qwen_rms_norm(xn,x,l->ffn_norm,seq,DIM,1e-6f);
-        ok=linear(gate,xn,l->gate,seq) && linear(up,xn,l->up,seq);
+        ok=linear(m,gate,xn,l->gate,seq) && linear(m,up,xn,l->up,seq);
         if (!ok) break;
         qwen_silu(gate,seq*FF);
         qwen_mul_inplace(gate,up,seq*FF);
-        ok=linear(proj,gate,l->down,seq);
+        ok=linear(m,proj,gate,l->down,seq);
         if (!ok) break;
         qwen_add_inplace(x,proj,seq*DIM);
     }
@@ -235,7 +285,7 @@ static int decoder(model *m, float *x, int seq) {
     if (ok) {
         qwen_rms_norm(xn,x+(n-1)*DIM,m->norm,1,DIM,1e-6f);
         float *logits=malloc(VOCAB*sizeof(float));
-        if (logits && linear(logits,xn,m->output,1)) {
+        if (logits && linear(m,logits,xn,m->output,1)) {
             for (int i=0; i<VOCAB; i++) if (isfinite(logits[i]) && (best<0 || logits[i]>logits[best])) best=i;
         }
         free(logits);

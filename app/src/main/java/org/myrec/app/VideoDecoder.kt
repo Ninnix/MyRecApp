@@ -18,6 +18,8 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
     private var inputDone = false
     private var outputDone = false
     private var lastTime = -1L
+    private var lastRequest = -1L
+    private var positioned = false
     private var lastDecodedTime = -1L
     private var surfaceTime = 0L
     private var last: Bitmap? = null
@@ -118,7 +120,6 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
 
     internal fun sampledFrame(time: Double, width: Int, height: Int, cancelled: () -> Boolean): Pair<Bitmap, Double>? {
         check(surface == null)
-        if (lastTime < 0 && lastDecodedTime < 0 && time > .75) seek((time * 1_000_000).toLong())
         var bitmap = frame(time, width, height, cancelled)
         if (bitmap == null && outputDone && lastDecodedTime >= 0 && !cancelled()) {
             val tail = lastDecodedTime
@@ -139,17 +140,23 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
         inputDone = false
         outputDone = false
         lastTime = -1
+        lastRequest = -1
         lastDecodedTime = -1
         surfaceTime = 0
     }
 
     fun frame(time: Double, width: Int, height: Int, cancelled: () -> Boolean = { false }): Bitmap? {
         val target = (time.coerceAtLeast(0.0) * 1_000_000).toLong()
-        if (last != null && target in lastTime - 2..lastTime)
+        // A 60 fps timeline can request the same 30 fps source frame twice.
+        // We decoded the first frame at or after lastRequest. Every target
+        // between that request and its timestamp selects the same picture.
+        if (last != null && lastRequest >= 0 && target in min(lastRequest, lastTime - 2)..(lastTime + 1000))
             return last!!.copy(last!!.config!!, true)
-        if (surface != null && target in lastTime - 100000..lastTime) return null
-        if (lastTime >= 0 && (target < lastTime - 2 && surface == null || target > lastTime + 750000) ||
-            surface != null && (lastTime < 0 && target > 750000 || lastTime >= 0 && target < lastTime - 100000)) seek(target)
+        if (surface != null && target in lastTime - 100000..(lastTime + 1000)) return null
+        val tolerance = if (surface == null) 2 else 100000
+        if (!positioned && target > 750000 ||
+            lastTime >= 0 && (target > lastTime + 750000 || target < lastTime - tolerance)) seek(target)
+        positioned = true
         val deadline = System.nanoTime() + 10_000_000_000L
         while (!outputDone && !cancelled() && System.nanoTime() < deadline) {
             if (!inputDone) {
@@ -230,6 +237,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                             last?.recycle()
                             last = if (mirrored) SourceMirror.flip(bitmap) else bitmap
                             lastTime = info.presentationTimeUs
+                            lastRequest = target
                         } finally {
                             image.close()
                         }

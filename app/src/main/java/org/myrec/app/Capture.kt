@@ -268,7 +268,7 @@ class Capture(
     private val frameWork=FrameWork(activity,15_000_000L)
     private val segmentationWork=FrameWork(activity,15_000_000L)
     private val personGpu=PersonGpu(activity)
-    internal val gpuBackground get()=personGpu.active
+    internal val backgroundBackend get()=personGpu.backend
     private val segmentationWorker=Executors.newSingleThreadExecutor { task ->
         Thread({
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
@@ -277,6 +277,9 @@ class Capture(
     }
     private var segmenting=false
     private var nextBackgroundRead=0L
+    internal var backgroundPreviewEdge=512
+        private set
+    private var previewPressure=0
     private var pendingBackground: Pair<()->Unit,()->Unit>?=null
     internal var segmentationTime: ((Double)->Unit)?=null
     internal var segmentationCpuTime: ((Double)->Unit)?=null
@@ -1583,7 +1586,7 @@ class Capture(
 
     internal val readyToRecord get() = device != null && session!=null || dualReady
 
-    internal var finalizing = false
+    @Volatile internal var finalizing = false
         private set
 
     private var prepared: CaptureRecorder.Encoders?=null
@@ -2058,7 +2061,7 @@ class Capture(
             }
         }
         // Keep the receipt until the sealed movie and project are both durable.
-        if (r!=null && (background || r.storedBytes>=32L*1024*1024)) {
+        if (r!=null && (background || (masks?.accepted ?: 0)>0 || r.storedBytes>=32L*1024*1024)) {
             finalizing=true
             ProjectStore.captureWork.execute {
                 if (completed!=null) runCatching { store.checkpoint(completed,marks,effects) }
@@ -2805,6 +2808,21 @@ class Capture(
         }
     }
 
+    // Only the live preview may trade resolution for cadence. A long run
+    // of spare capacity is required before growing the working bitmap again.
+    private fun paceBackground(nanos:Long) {
+        previewPressure=when {
+            nanos>30_000_000L -> max(0,previewPressure)+1
+            nanos<18_000_000L -> min(0,previewPressure)-1
+            else -> 0
+        }
+        if (previewPressure>=4 || previewPressure<=-90) {
+            val step=if (previewPressure>0) -64 else 64
+            backgroundPreviewEdge=(backgroundPreviewEdge+step).coerceIn(384,512)
+            previewPressure=0
+        }
+    }
+
     private fun updateLiveFrame() {
         if (closed || !texture.isAvailable) return
         if (recording && recordedBackground!=null && liveEffects.any { it.enabled && it.kind in BackgroundEffect.kinds }) return
@@ -2827,8 +2845,9 @@ class Capture(
         if (cadenceKey!=null && lastCadence==cadenceKey && liveFrame!=null) return
         val renderClock=cadence?.boundary ?: clock
         val backdrop=liveEffects.any { it.enabled && it.kind in BackgroundEffect.kinds }
-        val frameWidth=if (backdrop) if (width>height) 512 else 288 else 640
-        val frameHeight=if (backdrop) if (width>height) 288 else 512 else if (width>height) 360 else 1138
+        val edge=if (pipeline) backgroundPreviewEdge else 512
+        val frameWidth=if (backdrop) if (width>height) edge else edge*9/16 else 640
+        val frameHeight=if (backdrop) if (width>height) edge*9/16 else edge else if (width>height) 360 else 1138
         val flip = front && dualLayout == 4 && mirrorPreview != mirrorRecording
         if (pipeline) nextBackgroundRead=max(now,nextBackgroundRead+33)
         val generation = effectGeneration
@@ -2837,7 +2856,7 @@ class Capture(
         val effects = EffectOrder.ordered(liveEffects).filter {
             it.enabled && it.kind!="Dolly Zoom" && (it.kind!="Crash Zoom" || it.values["triggered"]=="1") && (it.kind != "Negative Strobe" || recording || now < strobePreviewUntil)
         }.map { it.copyEffect() }
-        fun render(input: Bitmap,personMask: FloatArray?,background: Bitmap?=null) {
+        fun render(input: Bitmap,personMask: FloatArray?,background: Bitmap?=null,preparation:Long=0) {
         var raw=input
         if (generation!=effectGeneration || closed || recording && pipeline) { raw.recycle();background?.recycle();return }
         rendering=true
@@ -2885,10 +2904,12 @@ class Capture(
             }
             if (flip) raw = SourceMirror.flip(raw)
             if (focusPeaking && dualLayout == 4) Native.focusPeaking(raw)
+            val work=max(preparation,System.nanoTime()-workStart)
             ui.post {
                 rendering = false
                 if (generation != effectGeneration || closed) raw.recycle()
                 else {
+                    if (pipeline && edge==backgroundPreviewEdge) paceBackground(work)
                     lastCadence=cadenceKey
                     liveFrame?.recycle()
                     liveFrame = raw
@@ -2953,12 +2974,13 @@ class Capture(
                 val backgroundAt=System.nanoTime()
                 val background=backgroundSource.background(input,effect,max(0.0,backgroundClock-(effect.values["origin"]?.toDoubleOrNull() ?: 0.0)))
                 ownedBackground=background
+                val preparation=System.nanoTime()-start
                 backgroundPrepareTime?.invoke((System.nanoTime()-backgroundAt)/1e6)
                 ui.post {
                     segmenting=false
                     if (generation!=effectGeneration || closed || recording) { input.recycle();background.recycle() }
                     else {
-                        if (rendering) pendingBackground=({ input.recycle();background.recycle() }) to { render(input,mask,background) } else render(input,mask,background)
+                        if (rendering) pendingBackground=({ input.recycle();background.recycle() }) to { render(input,mask,background,preparation) } else render(input,mask,background,preparation)
                         ui.removeCallbacks(nextBackgroundFrame);ui.post(nextBackgroundFrame)
                     }
                 }

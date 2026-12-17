@@ -195,7 +195,7 @@ internal class RemoteEditorApi(private val activity: MainActivity, original: Pro
         return sources
     }
 
-    private fun captionEngine() = Captions(activity.audioCache, File(activity.getExternalFilesDir(null), "models/qwen3-asr-0.6b"))
+    private fun captionEngine() = Captions(activity.audioCache, File(activity.getExternalFilesDir(null), "models/qwen3-asr-0.6b"), activity)
 
     private fun cues(state: State) = transcript?.takeIf { it.revision == state.revision }?.cues ?: state.project.remoteCues()
 
