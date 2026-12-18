@@ -109,10 +109,11 @@ reference; see the editing guide for current limits.
 Read the [recording guide](docs/RECORDING.md) and
 [editing guide](docs/EDITING.md) for the controls and their limits.
 
-Release 0.1.10 speeds up timeline scrubbing, filmstrip rendering and image
-overlays. Eligible SDR clips decode directly to the preview surface. This release
-also adds Software HDR for supported SDR cameras, improves camera and microphone
-compatibility, and expands YouRec project interchange and recording recovery.
+Release 0.1.11 adds Fast flip for switching between two active cameras,
+reduces recording and saving delays, and fixes landscape recording with
+rotation lock on. The editor preserves additional audio tracks on import and
+applies volume edits to the selected range. Compatible Snapdragon devices can
+use Hexagon for offline captions and background segmentation.
 
 The offline caption download is 636 MB, including the
 tokenizer, while retaining Qwen3-ASR-0.6B. Its C11 GGUF backend keeps the decoder
@@ -123,7 +124,7 @@ the phone and audio. Existing projects and subtitles remain usable.
 ## Try it
 
 You need Android 9 or later and an ARM64 device. Download the APK from
-[release 0.1.10](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.10), install it, and
+[release 0.1.11](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.11), install it, and
 allow camera and microphone access when you start recording. Open Projects to
 start a project, import video, or continue an existing recording.
 

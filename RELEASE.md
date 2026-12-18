@@ -1,6 +1,6 @@
 # Releasing MyRec
 
-Release 0.1.10 targets ARM64 devices running Android 9 or later. GitHub releases
+Release 0.1.11 targets ARM64 devices running Android 9 or later. GitHub releases
 contain a signed APK, a signed Android App Bundle and SHA-256 checksums. Build
 products and private signing material stay outside Git.
 
@@ -24,8 +24,11 @@ keyAlias=myrec
 keyPassword=your-private-password
 ```
 
+The 0.1.11 release includes Hexagon acceleration. Prepare the
+[Hexagon runtimes](docs/BUILD.md#optional-hexagon-acceleration) before building.
+
 ```sh
-./scripts/build.sh :app:assembleRelease :app:bundleRelease
+./scripts/build.sh -PmyrecHexagon=true :app:assembleRelease :app:bundleRelease
 ```
 
 The signed APK is `app/build/outputs/apk/release/app-release.apk`. Without local
