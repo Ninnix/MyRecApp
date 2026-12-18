@@ -14,6 +14,7 @@ class CaptureAudio internal constructor(
     private val file: File,
     private val clock: RecordingClock,
     private val failure: (Throwable) -> Unit,
+    private val live: CaptureSamples.Live? = null,
 ) : Closeable {
     private data class Block(val pcm: FloatArray, val timestamp: Long)
     private val queue = ArrayBlockingQueue<Block>(64)
@@ -73,6 +74,7 @@ class CaptureAudio internal constructor(
             } else if (index >= 0) {
                 if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                     checkNotNull(samples).append(codec.getOutputBuffer(index)!!,info)
+                    live?.sound?.release()
                 }
                 outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                 codec.releaseOutputBuffer(index,false)

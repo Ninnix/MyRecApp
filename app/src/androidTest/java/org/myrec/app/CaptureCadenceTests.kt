@@ -56,12 +56,14 @@ object CaptureCadenceTests {
         }
         try {
             waitFor { c.readyToRecord && c.latestResult!=null }
-            for (fps in listOf(24,30,60)) test("live rate selection and saved 1080p video at $fps fps") {
+            for (fps in listOf(24,30,60)) test("1080p rate selection at $fps fps") {
+                val previous=a.captureSettings.getInt("fps",30)
                 main {
                     a.editor.load(Project(name="Camera $fps"))
                     c.setFrameRate(fps)
                 }
                 if (a.captureSettings.getInt("fps",30)!=fps) {
+                    check(a.captureSettings.getInt("fps",30)==previous && a.lastMessage.contains("cannot record $fps fps"))
                     report.put("$fps","Unavailable. ${a.lastMessage}"); output.writeText(report.toString(2)); return@test
                 }
                 Thread.sleep(850)
@@ -168,6 +170,18 @@ object CaptureCadenceTests {
                 c.suspendCamera()
                 a.showEditor()
             }
+        }
+        test("a fresh direct decoder presents the first frame when playback starts at zero") {
+            val clip=clips.getValue(30)
+            val (w,h)=ProjectStore.shape(clip.path)
+            val texture=android.graphics.SurfaceTexture(false)
+            val surface=android.view.Surface(texture)
+            try {
+                VideoDecoder(clip.path,surface=surface,surfaceAspect=w.toDouble()/h).use { decoder ->
+                    val first=checkNotNull(decoder.draw(0.0) { false })
+                    check(decoder.draw(0.0) { false }==first)
+                }
+            } finally { surface.release(); texture.release() }
         }
         for ((fps,clip) in clips) test("displayed editor frames for a $fps fps take") {
             val shown=mutableListOf<Long>()

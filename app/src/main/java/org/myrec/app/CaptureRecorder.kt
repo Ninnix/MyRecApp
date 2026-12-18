@@ -10,7 +10,7 @@ import kotlin.math.*
 class CaptureRecorder internal constructor(
     private val file: File,
     encoders: Encoders,
-    private val orientation: Int,
+    internal val orientation: Int,
     private val cache: AudioCache,
     private val failure: (Throwable) -> Unit,
 ) : Closeable {
@@ -69,6 +69,8 @@ class CaptureRecorder internal constructor(
     private val videoFile = CaptureSamples.video(file)
     private val audioFile = CaptureSamples.audio(file)
     internal val storedBytes get() = videoFile.length() + audioFile.length()
+    private val live=CaptureSamples.Live(file)
+    internal val remainingBytes get() = (storedBytes-live.bytes).coerceAtLeast(0)
     private var audio: CaptureAudio? = null
     private var worker: Thread? = null
     @Volatile private var ended = false
@@ -88,14 +90,14 @@ class CaptureRecorder internal constructor(
         private set
     init {
         try {
-            audio=CaptureAudio(encoders.audio,audioFile,clock,failure)
+            audio=CaptureAudio(encoders.audio,audioFile,clock,failure,live)
             worker=Thread({ drain() },"camera-encoder-output").apply { start() }
         } catch (e: Throwable) { close(); throw e }
     }
     fun appendAudio(pcm: FloatArray,timestamp: Long) { audio?.append(pcm,timestamp) }
     fun start() {
-        began=true; resumeAfter=System.nanoTime(); clock.start(resumeAfter)
-        syncAt=resumeAfter; syncFrame()
+        began=true; resumeAfter=System.nanoTime(); clock.start(resumeAfter,waitForVideo=true)
+        syncFrame()
     }
     fun videoFrame(timestamp: Long) {
         if (timestamp>=syncAt) { syncAt=Long.MAX_VALUE; syncFrame() }
@@ -122,16 +124,21 @@ class CaptureRecorder internal constructor(
                 } else if (index>=0) {
                     idle=0
                     val original=info.presentationTimeUs*1000
-                    val time=clock.time(original)?.div(1000)
                     val key=info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME!=0
+                    val picture=info.size>0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG==0
+                    if (lastVideo<0 && picture && key && samples!=null) clock.firstPicture(original)
+                    val time=clock.time(original)?.div(1000)
                     var accepted=false
                     if (key && original>=resumeAfter) waitKey=false
-                    if (info.size>0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG==0 && time!=null && !(waitKey && original>=resumeAfter)) {
+                    if (picture && time!=null && !(waitKey && original>=resumeAfter)) {
                         if ((lastVideo>=0 || key) && samples!=null) {
                             info.presentationTimeUs=time.coerceAtLeast(lastVideo+1)
                             lastVideo=info.presentationTimeUs
+                            if (acceptedFrames==0) elapsedSeconds=max(elapsedSeconds,1.0/fps)
                             samples.append(video.getOutputBuffer(index)!!,info)
-                            onVideoAccepted?.invoke(original/1000,info.presentationTimeUs/1_000_000.0,acceptedFrames++)
+                            live.pictures.release()
+                            onVideoAccepted?.invoke(original/1000,info.presentationTimeUs/1_000_000.0,acceptedFrames)
+                            acceptedFrames++
                             accepted=true
                         }
                     }
@@ -157,7 +164,7 @@ class CaptureRecorder internal constructor(
         audio!!.finish((duration*48000).roundToLong())
         insertedAudioSilence=audio!!.insertedSilence
         audioClockCorrections=audio!!.clockCorrections
-        CaptureSamples.seal(file,cache,duration)
+        CaptureSamples.seal(file,cache,duration,live)
         completed=true
     }
     override fun close() {
@@ -165,9 +172,11 @@ class CaptureRecorder internal constructor(
         released=true; ended=true
         runCatching { video.signalEndOfInputStream() }
         worker?.join(6000)
-        runCatching { video.stop() }; video.release()
-        runCatching { surface.release() }
-        audio?.close(); audio=null
+        try {
+            runCatching { video.stop() }; video.release()
+            runCatching { surface.release() }
+            audio?.close(); audio=null
+        } finally { live.close() }
         if (completed || !began || videoFile.length()==0L) videoFile.delete()
         if (completed || !began || audioFile.length()==0L) audioFile.delete()
     }

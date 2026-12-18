@@ -26,6 +26,7 @@ object CaptureControlsTest {
         val folder = File(a.getExternalFilesDir(null), "capture-controls-checks").apply { mkdirs() }
         val manager = a.getSystemService(CameraManager::class.java)
         val pair = DualCamera.pair(manager)
+        val canTryPair = CameraPairs(manager).candidates.isNotEmpty()
         val front =
             manager.cameraIdList.first {
                 manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
@@ -56,7 +57,9 @@ object CaptureControlsTest {
                 while (nodes.isNotEmpty()) {
                     val node = nodes.removeFirst()
                     visible.append("${node.text} / ${node.contentDescription} (click=${node.isClickable}, enabled=${node.isEnabled})\n")
-                    if ((node.contentDescription?.toString() == title || node.text?.toString()?.equals(title, ignoreCase = true) == true) && (!clickable || node.isClickable) && node.isEnabled == enabled && (!range || node.rangeInfo!=null)) return node
+                    val matches=node.contentDescription?.toString()==title || node.text?.toString()?.equals(title,true)==true ||
+                        (title=="HDR" && node.contentDescription?.toString()=="Software HDR")
+                    if (matches && (!clickable || node.isClickable) && node.isEnabled == enabled && (!range || node.rangeInfo!=null)) return node
                     for (i in 0 until node.childCount) node.getChild(i)?.let { nodes.add(it) }
                 }
                 Thread.sleep(100)
@@ -183,7 +186,7 @@ object CaptureControlsTest {
                     render("$name-toolbar").recycle()
                     tap("settings")
                     control("SDR"); control("More settings")
-                    check(control("Use two cameras", pair != null).isChecked.not())
+                    check(control("Use two cameras", canTryPair).isChecked.not())
                     instrumentation.uiAutomation.takeScreenshot()?.let { image ->
                         File(folder, "$name-camera-settings.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
                         image.recycle()
@@ -310,7 +313,9 @@ object CaptureControlsTest {
                         "Front torch requested a hardware flash"
                     }
                     onMain { capture.switchCamera(back) }
-                    Thread.sleep(900)
+                    val deadline=SystemClock.uptimeMillis()+3000
+                    while (capture.latestResult==null && SystemClock.uptimeMillis()<deadline) Thread.sleep(25)
+                    check(capture.latestResult!=null) { "No rear camera result after the switch. ${a.lastMessage}" }
                     check(a.window.attributes.screenBrightness == .42f)
                     if (
                         manager
@@ -321,7 +326,7 @@ object CaptureControlsTest {
                             capture.latestResult?.request?.get(CaptureRequest.FLASH_MODE) ==
                                 CaptureRequest.FLASH_MODE_TORCH
                         ) {
-                            "Rear hardware torch did not turn on"
+                            "Rear hardware torch did not turn on. Front=${capture.front}, flash=${capture.latestResult?.request?.get(CaptureRequest.FLASH_MODE)}"
                         }
                     }
                     onMain { capture.switchCamera(front) }

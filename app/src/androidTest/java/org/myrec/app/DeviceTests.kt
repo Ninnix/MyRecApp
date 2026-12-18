@@ -654,7 +654,7 @@ class DeviceTests : Instrumentation() {
                     }
                 }
             }
-            test("splitting and inserting inside a blend preserves rendered frames and audio") {
+            test("splitting preserves a blend and insertion restores the source handles") {
                 val edit = Editor(project.duplicate())
                 edit.cursor = 3.0
                 edit.split()
@@ -682,12 +682,14 @@ class DeviceTests : Instrumentation() {
                             val b = audio(edit.project)
                             check(a.indices.maxOf { abs(a[it] - b[it]) } < .00001f)
                         }
+                        val split=edit.project.duplicate()
                         edit.cursor = 2.6
                         edit.insert(clip.duplicate(true).apply { sourceOut = .6 })
                         val store = ProjectStore(File(targetContext.cacheDir, "blend-fragments"))
                         store.save(edit.project)
                         val restored = store.current()
                         check(restored == edit.project)
+                        check(restored.transitions.isEmpty() && abs(restored.duration-project.duration-.6)<.00001)
                         for (time in times) {
                             val actual =
                                 frames.render(
@@ -696,11 +698,13 @@ class DeviceTests : Instrumentation() {
                                     320,
                                     180,
                                 )
-                            check(actual.sameAs(images.getValue(time))) {
-                                "Insertion changed frame at $time"
-                            }
-                            actual.recycle()
+                            val original=frames.render(project,time,320,180)
+                            try {
+                                check(actual.sameAs(original)) { "Insertion changed source picture at $time" }
+                            } finally { actual.recycle(); original.recycle() }
                         }
+                        edit.undo()
+                        check(edit.project==split)
                     } finally {
                         images.values.forEach { it.recycle() }
                     }
@@ -752,10 +756,10 @@ class DeviceTests : Instrumentation() {
                     check(
                         r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH) == "640"
                     )
-                    val duration =
-                        r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)!!
-                            .toDouble() / 1000
-                    check(abs(duration - 6) < 0.15) { "Exported duration $duration" }
+                    // API 29 includes unpresented AAC priming in the retriever duration.
+                    val durations=Mp4Audio.trackDurations(exported)
+                    for (track in listOf("vide","soun"))
+                        check(abs(durations.getValue(track)-6)<.15) { "Exported durations $durations" }
                     val frame = r.getFrameAtTime(2_000_000, MediaMetadataRetriever.OPTION_CLOSEST)
                     check(frame != null)
                     frame.recycle()
@@ -946,9 +950,10 @@ class DeviceTests : Instrumentation() {
                     },
                 )
                 tapCameraControl("mic")
+                lateinit var route: android.view.View
                 onMain {
-                    val popup=Capture::class.java.getDeclaredField("routeReadout").apply { isAccessible=true }.get(camera) as android.widget.TextView
-                    popup.performClick()
+                    route=Capture::class.java.getDeclaredField("routeReadout").apply { isAccessible=true }.get(camera) as android.view.View
+                    check(route.performClick())
                 }
                 Thread.sleep(250)
                 screenshot("microphones-portrait", activity, true)
@@ -960,6 +965,15 @@ class DeviceTests : Instrumentation() {
                     "Missing microphone label $label"
                 }
                 onMain { activity.onBackPressed() }
+                // The microphone chooser sits over the gain popup. Wait for
+                // focus to return before sending Back to the underlying window.
+                val end=android.os.SystemClock.uptimeMillis()+3000
+                var focused=false
+                while (!focused && android.os.SystemClock.uptimeMillis()<end) {
+                    onMain { focused=route.hasWindowFocus() }
+                    if (!focused) Thread.sleep(25)
+                }
+                check(focused)
                 sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
             }
             test("portrait camera records correctly oriented playable video") {
@@ -1358,7 +1372,7 @@ class DeviceTests : Instrumentation() {
                                         id == front,
                                     )
                                 val frame = cameraReference(manager, id, rotation)
-                                if (id == front) SourceMirror.flip(frame) else frame
+                                if (id == front && capture.mirrorRecording) SourceMirror.flip(frame) else frame
                             }
                         onMain { capture.resumeCamera() }
                         Thread.sleep(700)
@@ -1378,15 +1392,27 @@ class DeviceTests : Instrumentation() {
                                 a.windowManager.defaultDisplay.rotation * 90,
                                 first == front,
                             )
+                        // A single-camera reopen can take longer than half a
+                        // second. Sample each lens once it is actually streaming.
+                        fun picture(): Long {
+                            val end=android.os.SystemClock.uptimeMillis()+5000
+                            var ready=false
+                            while (!ready && android.os.SystemClock.uptimeMillis()<end) {
+                                onMain { ready=capture.recording && capture.latestResult!=null && capture.readyToRecord }
+                                if (!ready) Thread.sleep(25)
+                            }
+                            check(ready && !capture.paused) { "Camera did not start. ${a.lastMessage}" }
+                            Thread.sleep(700)
+                            val time=(capture.elapsedSeconds()*1e6).toLong()
+                            Thread.sleep(300)
+                            return time
+                        }
                         onMain { capture.start() }
-                        Thread.sleep(1000)
-                        check(capture.recording && !capture.paused)
+                        val begin=picture()
                         onMain { capture.switchCamera(next) }
-                        Thread.sleep(1200)
-                        check(capture.recording && !capture.paused)
+                        val switched=picture()
                         onMain { capture.switchCamera(first) }
-                        Thread.sleep(1000)
-                        check(capture.recording && !capture.paused)
+                        val returned=picture()
                         onMain { capture.stop() }
                         Thread.sleep(300)
                         check(a.editor.project.clips.size == before + 1)
@@ -1403,9 +1429,9 @@ class DeviceTests : Instrumentation() {
                             check(actual == expected) { "Rotation $actual, expected $expected" }
                             for ((time, id) in
                                 listOf(
-                                    500_000L to first,
-                                    1_600_000L to next,
-                                    2_700_000L to first,
+                                    begin to first,
+                                    switched to next,
+                                    returned to first,
                                 )) {
                                 val frame =
                                     reader.getFrameAtTime(
@@ -1450,27 +1476,26 @@ class DeviceTests : Instrumentation() {
                                         .getTrackFormat(index)
                                         .getString(android.media.MediaFormat.KEY_MIME)!!
                                 extractor.selectTrack(index)
+                                extractor.seekTo(0,android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                                 var low = Long.MAX_VALUE
                                 var high = 0L
-                                while (extractor.sampleTime >= 0) {
+                                // AAC priming can start before zero. Only the track
+                                // index indicates end of input on all tested APIs.
+                                while (extractor.sampleTrackIndex>=0) {
                                     low = min(low, extractor.sampleTime)
                                     high = max(high, extractor.sampleTime)
-                                    extractor.advance()
+                                    if (!extractor.advance()) break
                                 }
+                                check(low!=Long.MAX_VALUE) { "Empty $mime track" }
                                 ranges[mime.substringBefore('/')] = low to high
                                 extractor.unselectTrack(index)
-                                extractor.seekTo(
-                                    0,
-                                    android.media.MediaExtractor.SEEK_TO_PREVIOUS_SYNC,
-                                )
                             }
                             val video = ranges.getValue("video")
                             val audio = ranges.getValue("audio")
-                            check(
-                                abs(video.first - audio.first) < 250_000 &&
-                                    abs(video.second - audio.second) < 250_000
-                            ) {
-                                "Camera audio/video drift: $ranges"
+                            val durations=Mp4Audio.trackDurations(File(clip.path))
+                            check(abs(durations.getValue("vide")-durations.getValue("soun"))<.25 &&
+                                abs(video.first-audio.first)<500_000 && abs(video.second-audio.second)<500_000) {
+                                "Camera audio/video drift: $durations, raw packets: $ranges"
                             }
                         } finally {
                             extractor.release()
@@ -1766,11 +1791,7 @@ class DeviceTests : Instrumentation() {
                 fun square() {
                     onMain {
                         a.panels.effect("Crop")
-                        findView(a.root) {
-                                it is android.widget.TextView &&
-                                    it.text.toString().startsWith("Video shape")
-                            }!!
-                            .let { (it.parent as android.view.View).performClick() }
+                        check(findView(a.root) { it.contentDescription=="Video shape" && it.isClickable }!!.performClick())
                     }
                     Thread.sleep(150)
                     var item: android.view.accessibility.AccessibilityNodeInfo? = null
@@ -3210,7 +3231,7 @@ class DeviceTests : Instrumentation() {
             }
             for ((name, kind) in listOf("Noise reduction" to 0, "Studio restoration" to 1)) {
                 test("$name loads and processes through the Android C API") {
-                    check(AudioModels.ready(name))
+                    AudioModels.verify(name) { false }
                     val input =
                         FloatArray(if (kind == 1) 255 * 441 else 48000) { i ->
                             val rate = if (kind == 1) 44100 else 48000

@@ -89,6 +89,20 @@ object RecordingAudioTests {
             route.retry()
             check(route.pinned=="headset" && route.resolve(listOf("headset","phone"),"phone","headset",true,41.0).request=="headset")
         }
+        test("video and buffered audio start together at the first key frame") {
+            val clock=RecordingClock()
+            clock.start(100_000_000,waitForVideo=true)
+            clock.firstPicture(90_000_000)
+            check(!clock.started && clock.slices(100_000_000,480).isEmpty())
+            clock.pause(160_000_000)
+            clock.resume(200_000_000)
+            clock.firstPicture(125_000_000)
+            check(clock.started && clock.time(125_000_000)==0L)
+            check(clock.time(158_333_000)==33_333_000L && clock.time(200_000_000)==35_000_000L)
+            check(clock.slices(120_000_000,480).single()==RecordingClock.Slice(240,240,0,0))
+            clock.firstPicture(210_000_000)
+            check(clock.time(210_000_000)==45_000_000L)
+        }
         test("recording clocks map queued frames around pause and resume without changing old times") {
             val c=RecordingClock(); val origin=1_000_000_000L
             c.start(origin); c.pause(origin+20_000_000); c.resume(origin+40_000_000); c.stop(origin+60_000_000)

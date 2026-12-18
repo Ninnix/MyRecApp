@@ -35,7 +35,7 @@ object HdrPlaybackTest {
                 Thread.sleep(25)
             }
             main { a.playback.pause() }
-            val sought=mutableSetOf<Int>()
+            val sought=mutableListOf<Int>()
             for (fraction in listOf(.75,.2,.55)) {
                 main { last=a.editorView.bitmap; a.playback.seek(clip.duration*fraction) }
                 val until=SystemClock.elapsedRealtime()+3500
@@ -48,7 +48,7 @@ object HdrPlaybackTest {
                     if (!arrived) Thread.sleep(35)
                 }
             }
-            val result=JSONObject().put("different_playback_pictures_3s",pictures.size).put("different_seek_pictures",sought.size)
+            val result=JSONObject().put("different_playback_pictures_3s",pictures.size).put("different_seek_pictures",sought.distinct().size)
             VideoDecoder(file.path).use { decoder ->
                 val frame=checkNotNull(decoder.frame(minOf(.8,clip.duration/2),360,640))
                 try {
@@ -61,7 +61,16 @@ object HdrPlaybackTest {
             }
             stats.put(file.name,result)
             File(folder.parentFile,"hdr-playback.json").writeText(stats.toString(2))
-            check(pictures.size>=12 && sought.size==3) { "Preview produced ${pictures.size} moving pictures and ${sought.size} distinct seeks. ${a.lastMessage}" }
+            check(pictures.size>=12 && sought.distinct().size==3) {
+                val decoded=VideoDecoder(file.path).use { decoder ->
+                    listOf(.75,.2,.55).map { fraction ->
+                        decoder.sampledFrame(clip.duration*fraction,768,432) { false }?.let { (frame,at) ->
+                            try { at to signature(frame) } finally { frame.recycle() }
+                        }
+                    }
+                }
+                "Preview produced ${pictures.size} moving pictures. Seeks=$sought, decoded=$decoded, duration=${clip.duration}. ${a.lastMessage}"
+            }
         }
     }
 }

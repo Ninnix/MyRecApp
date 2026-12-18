@@ -132,6 +132,20 @@ fun main() {
         e.setGain(-12f)
         check(e.session().undo.size == 1)
     }
+    test("rotation lock keeps preview coordinates and tags the physical take") {
+        check(CameraOrientation.physical(-1,90)==null)
+        check(CameraOrientation.physical(44,0)==0)
+        check(CameraOrientation.physical(267,null)==90)
+        check(CameraOrientation.physical(359,null)==0)
+        for (display in listOf(0,90,180,270)) for (physical in listOf(0,90,180,270)) {
+            val rear=CameraOrientation.recording(90,display,false)
+            val front=CameraOrientation.recording(270,display,true)
+            check(CameraOrientation.movie(rear,display,physical,false,false)==CameraOrientation.recording(90,physical,false))
+            check(CameraOrientation.movie(front,display,physical,true,false)==CameraOrientation.recording(270,physical,true))
+            check(CameraOrientation.movie(front,display,null,true,true)==front)
+            check(CameraOrientation.movie(front,display,physical,true,true)==(front+display-physical+360)%360)
+        }
+    }
     test("recording rotation follows each sensor and the locked display orientation") {
         for (display in listOf(0, 90, 180, 270)) {
             val rear = CameraOrientation.recording(90, display, false)

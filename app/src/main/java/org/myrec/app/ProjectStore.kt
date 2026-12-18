@@ -357,12 +357,14 @@ class ProjectStore(val root: File) {
     fun checkpoint(receipt: CaptureReceipt, marks: List<Double>, effects: List<Effect>) {
         val file = receiptFile(receipt)
         if (!file.isFile) return
-        val o = JSONObject(file.readText())
+        val previous = file.readText()
+        val o = JSONObject(previous)
         if (o.optBoolean("complete")) return
         o.put("recipe", clips(listOf(Clip(id = receipt.id, path = recordingFile(receipt).absolutePath,
             sourceOut = 1.0, marks = marks.toMutableList(),
             effects = effects.map { it.copyEffect() }.toMutableList()))))
-        write(file, o.toString().toByteArray())
+        val updated = o.toString()
+        if (previous != updated) write(file, updated.toByteArray())
     }
 
     @Synchronized

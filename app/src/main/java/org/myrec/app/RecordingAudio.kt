@@ -158,8 +158,29 @@ class RecordingClock {
     data class Slice(val from: Int, val count: Int, val frame: Long, val segment: Int)
     private val spans = mutableListOf<Span>()
     private var ended = false
-    val started: Boolean @Synchronized get() = spans.isNotEmpty()
-    @Synchronized fun start(now: Long) { spans.clear(); spans.add(Span(now, Long.MAX_VALUE, 0)); ended = false }
+    private var waitingForVideo = false
+    val started: Boolean @Synchronized get() = spans.isNotEmpty() && !waitingForVideo
+    @Synchronized fun start(now: Long, waitForVideo: Boolean = false) {
+        spans.clear()
+        spans.add(Span(now, Long.MAX_VALUE, 0))
+        waitingForVideo = waitForVideo
+        ended = false
+    }
+
+    // Older muxers stretch the first picture back to zero. Anchor both tracks
+    // to the first usable key frame while the microphone still holds its preroll.
+    @Synchronized fun firstPicture(now: Long) {
+        if (!waitingForVideo) return
+        val index = spans.indexOfLast { it.start <= now }
+        if (index < 0 || now >= spans[index].end) return
+        spans.subList(0, index).clear()
+        spans[0] = Span(now, spans[0].end, 0)
+        for (i in 1 until spans.size) {
+            val last = spans[i-1]
+            spans[i] = spans[i].copy(offset = last.offset + last.end - last.start)
+        }
+        waitingForVideo = false
+    }
     @Synchronized fun pause(now: Long) {
         spans.lastOrNull()?.takeIf { it.end == Long.MAX_VALUE }?.let { it.end = max(it.start, now) }
     }
@@ -170,11 +191,13 @@ class RecordingClock {
     @Synchronized fun stop(now: Long) { pause(now); ended = true }
     @Synchronized fun closedTime()=spans.lastOrNull()?.takeIf { it.end!=Long.MAX_VALUE }?.let { it.offset+it.end-it.start } ?: 0L
     @Synchronized fun time(now: Long): Long? {
+        if (waitingForVideo) return null
         val index = spans.indexOfLast { it.start <= now }
         val span = spans.getOrNull(index) ?: return null
         return if (now < span.end) span.offset + now - span.start else null
     }
     @Synchronized fun slices(start: Long, frames: Int): List<Slice> {
+        if (waitingForVideo) return emptyList()
         val end = start + frames * 1_000_000_000L / 48000
         val result = mutableListOf<Slice>()
         var first = spans.binarySearch { it.start.compareTo(start) }

@@ -9,6 +9,10 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
+import java.util.concurrent.FutureTask
+import java.util.concurrent.Semaphore
 import java.util.zip.CRC32
 import kotlin.math.min
 
@@ -26,11 +30,15 @@ internal object CaptureSamples {
     fun video(file: File) = File(file.path + suffixes[0])
     fun audio(file: File) = File(file.path + suffixes[1])
 
-    class Writer(file: File, format: MediaFormat, private val orientation: Int = 0, private val fps: Int = 0) : Closeable {
+    private val flushers = Executors.newFixedThreadPool(2)
+
+    class Writer(file: File, format: MediaFormat, private val orientation: Int = 0, private val fps: Int = 0,
+                 private val flusher: Executor = flushers) : Closeable {
         private val output = FileOutputStream(file)
         private val header = ByteBuffer.allocate(SAMPLE_HEADER)
         private val checksum = CRC32()
         private var lastSync = System.nanoTime()
+        private var pending: FutureTask<Unit>? = null
 
         init {
             try {
@@ -50,12 +58,28 @@ internal object CaptureSamples {
                     }
                 }
                 output.write(config.toByteArray())
-                output.fd.sync()
-                syncDirectory(file.parentFile!!)
+                checkpoint(file.parentFile!!)
             } catch (failure: Throwable) {
                 output.close()
                 throw failure
             }
+        }
+
+        // A slow fsync must not hold a codec buffer. Keep at most one flush per
+        // track in flight, and surface any failure before sealing the movie.
+        private fun checkpoint(directory: File? = null) {
+            val previous = pending
+            if (previous != null) {
+                if (!previous.isDone) return
+                previous.get()
+            }
+            val task = FutureTask<Unit> {
+                output.fd.sync()
+                if (directory != null) syncDirectory(directory)
+            }
+            flusher.execute(task)
+            pending = task
+            lastSync = System.nanoTime()
         }
 
         fun append(buffer: ByteBuffer, info: MediaCodec.BufferInfo) {
@@ -70,15 +94,14 @@ internal object CaptureSamples {
             header.putInt(checksum.value.toInt())
             output.write(header.array())
             while (sample.hasRemaining()) output.channel.write(sample)
-            val now = System.nanoTime()
-            if (now - lastSync >= 1_000_000_000L) {
-                output.fd.sync()
-                lastSync = now
-            }
+            if (System.nanoTime() - lastSync >= 1_000_000_000L) checkpoint()
         }
 
         override fun close() {
-            output.use { it.fd.sync() }
+            output.use {
+                pending?.get()
+                it.fd.sync()
+            }
         }
     }
 
@@ -143,14 +166,62 @@ internal object CaptureSamples {
         override fun close() = input.close()
     }
 
-    fun seal(file: File, cache: AudioCache, expectedDuration: Double? = null) {
+    // The sample journals double as a disk-backed queue. A permit is released
+    // only after an entire sample is readable, so slow storage never holds
+    // a codec buffer waiting for the other track or for MediaMuxer.
+    class Live(private val file: File) : Closeable {
+        val pictures=Semaphore(0)
+        val sound=Semaphore(0)
+        private val partial=File(file.path+".finalizing.mp4")
+        val bytes get()=partial.length()
+        private var flushed=0L
+        private val task=FutureTask {
+            pictures.acquire()
+            sound.acquire()
+            mux(video(file),audio(file),partial,true,this)
+        }
+        private val thread=Thread(task,"camera-mux").apply { start() }
+
+        fun flush() {
+            // Spread the movie's writeback across the take. The final index
+            // still gets a full sync before the rename.
+            val size=bytes
+            if (size-flushed<8L*1024*1024) return
+            FileOutputStream(partial,true).use { Os.fdatasync(it.fd) }
+            flushed=size
+        }
+
+        fun finish(): Timing? {
+            // Both writers are closed. One final read per track will see EOF.
+            pictures.release()
+            sound.release()
+            return try { task.get() }
+            catch (e: java.util.concurrent.ExecutionException) {
+                android.util.Log.w("MyRec","Remuxing from the recording journals",e.cause)
+                partial.delete()
+                null
+            }
+        }
+
+        override fun close() {
+            if (!task.isDone) {
+                thread.interrupt()
+                thread.join()
+            }
+            partial.delete()
+        }
+    }
+
+    fun seal(file: File, cache: AudioCache, expectedDuration: Double? = null, live: Live? = null) {
         val picture=video(file)
         val sound=audio(file)
-        check(file.parentFile!!.usableSpace>=picture.length()+sound.length()) { "Not enough space to finalize the recording" }
         val partial=File(file.path+".finalizing.mp4")
-        val sealed=File(file.path+".sealed.mp4")
         try {
-            val audio = mux(picture,sound,partial,expectedDuration!=null)
+            val audio = live?.finish() ?: run {
+                partial.delete()
+                check(file.parentFile!!.usableSpace>=picture.length()+sound.length()) { "Not enough space to finalize the recording" }
+                mux(picture,sound,partial,expectedDuration!=null)
+            }
             val duration=audio.videoDuration
             val skip=if (audio.lastAudio>=0) runCatching {
                 Mp4Audio.PREFIX+Mp4Audio.delay(cache.head(partial.path,12288))
@@ -163,21 +234,21 @@ internal object CaptureSamples {
                 Mp4Audio.trim(partial,skip,expectedDuration)
             } else if (skip>0 && audio.lastAudio/1_000_000.0+(1024-skip)/48000.0>0) {
                 Mp4Audio.trim(partial,skip,min(duration,audio.lastAudio/1_000_000.0+(1024-skip)/48000.0))
-            } else if (audio.lastAudio>=0) {
+            } else {
                 // Never expose the internal timing probe as part of a recovered take.
-                mux(picture,null,partial,false)
+                if (audio.lastAudio>=0) mux(picture,null,partial,false)
+                FileOutputStream(partial,true).use { it.fd.sync() }
             }
-            FileOutputStream(partial,true).use { it.fd.sync() }
-            Os.rename(partial.path,sealed.path)
-            syncDirectory(file.parentFile!!)
-            Os.rename(sealed.path,file.path)
+            // trim already synced the index. Publish in one atomic rename while
+            // the journals are still available for interrupted-take recovery.
+            Os.rename(partial.path,file.path)
             syncDirectory(file.parentFile!!)
         } finally { partial.delete() }
     }
 
-    private data class Timing(val videoDuration: Double, val lastAudio: Long)
+    data class Timing(val videoDuration: Double, val lastAudio: Long)
 
-    private fun mux(picture: File,sound: File?,partial: File,requireAudio: Boolean): Timing = Reader(picture).use { video ->
+    private fun mux(picture: File,sound: File?,partial: File,requireAudio: Boolean,live: Live?=null): Timing = Reader(picture).use { video ->
         require(video.fps>0 && video.format.getString(MediaFormat.KEY_MIME)!!.startsWith("video/"))
         val audio=if (requireAudio) Reader(checkNotNull(sound))
             else sound?.takeIf { it.length()>0 }?.let { runCatching { Reader(it) }.getOrNull() }
@@ -198,10 +269,13 @@ internal object CaptureSamples {
                         val input=checkNotNull(audio)
                         output.writeSampleData(audioTrack,samples,input.info)
                         lastAudio=input.info.presentationTimeUs
+                        live?.sound?.acquire()
                         samples=input.next()
                     } else {
                         output.writeSampleData(videoTrack,checkNotNull(image),video.info)
                         lastVideo=video.info.presentationTimeUs
+                        if (live!=null && video.info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME!=0) live.flush()
+                        live?.pictures?.acquire()
                         image=video.next()
                     }
                 }

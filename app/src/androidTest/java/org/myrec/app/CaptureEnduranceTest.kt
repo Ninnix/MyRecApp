@@ -15,6 +15,8 @@ object CaptureEnduranceTest {
     fun run(a: MainActivity, onMain: (() -> Unit) -> Unit, test: (String, () -> Unit) -> Unit) {
         check(a.store.root.canonicalPath.startsWith(File(a.cacheDir,"test-projects").canonicalPath+File.separator))
         check(a.store.media.usableSpace >= 2L*1024*1024*1024) { "This recording check needs 2 GiB of working space" }
+        // The journal and live MP4 coexist until the take is safely committed.
+        val minutes=if (a.store.media.usableSpace<4L*1024*1024*1024) 3 else 11
         onMain { a.editor.load(Project(name = "SDR endurance fixture")); a.showCapture() }
         val capture = (0 until a.root.childCount).map { a.root.getChildAt(it) }.filterIsInstance<Capture>().single()
         val power = a.getSystemService(PowerManager::class.java)
@@ -40,8 +42,8 @@ object CaptureEnduranceTest {
             onMain { check(capture.recording) { "Capture could not start. ${a.lastMessage}" } }
             Thread.sleep(1000)
             val started = SystemClock.elapsedRealtime(); var pausedFor = 0L
-            test("eleven-minute SDR capture stays awake and responsive across pause and resume") {
-                repeat(22) { index ->
+            test("$minutes-minute SDR capture stays awake and responsive across pause and resume") {
+                repeat(minutes*2) { index ->
                     Thread.sleep(30000)
                     var seconds = 0.0
                     var locked = false
@@ -55,7 +57,7 @@ object CaptureEnduranceTest {
                         .put("pss_kib",Debug.getPss()).put("awake",true).put("locked",locked)
                         .put("thermal_status",MediaThermalGate.currentStatus())
                     samples.put(sample); publish()
-                    if (index == 9) {
+                    if (index == minutes-2) {
                         var held = 0.0
                         onMain { capture.addMark(); capture.pause(); check(capture.paused); held = capture.elapsedSeconds() }
                         val before = SystemClock.elapsedRealtime(); Thread.sleep(3000)
@@ -84,7 +86,7 @@ object CaptureEnduranceTest {
             }
             val clip = a.editor.project.clips.single(); val file = File(clip.path)
             test("long SDR take has continuous presentation timestamps bounded AV drift and decodable endpoints") {
-                check(file.isFile && clip.duration > 650 && clip.marks.size == 1)
+                check(file.isFile && clip.duration > minutes*60-10 && clip.marks.size == 1)
                 val tracks = JSONArray(); val ends = mutableMapOf<String,Long>()
                 val extractor = MediaExtractor()
                 try {
@@ -94,7 +96,7 @@ object CaptureEnduranceTest {
                         if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
                         extractor.selectTrack(index); extractor.seekTo(0,MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                         val times = mutableListOf<Long>()
-                        while (extractor.sampleTime >= 0) {
+                        while (extractor.sampleTrackIndex >= 0) {
                             times.add(extractor.sampleTime)
                             if (!extractor.advance()) break
                         }
@@ -102,7 +104,7 @@ object CaptureEnduranceTest {
                         val ordered = times.sorted()
                         check(ordered.size == ordered.distinct().size) { "$mime repeats presentation timestamps" }
                         val maximumGap = ordered.zipWithNext().maxOf { (a,b) -> b-a }
-                        check(times.size > if (mime.startsWith("video/")) 15000 else 20000)
+                        check(times.size > (if (mime.startsWith("video/")) 15000 else 20000)*minutes/11)
                         check(maximumGap < 500000) { "$mime has a long pause/resume gap" }
                         ends[if (mime.startsWith("video/")) "video" else "audio"] = ordered.last()
                         tracks.put(JSONObject().put("mime",mime).put("first_pts_us",ordered.first()).put("last_pts_us",ordered.last())

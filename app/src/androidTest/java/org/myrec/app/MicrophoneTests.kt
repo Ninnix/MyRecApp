@@ -19,6 +19,30 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.*
 
 object MicrophoneTests {
+    internal fun delayedFlush(file: File) {
+        val format=MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC,48000,2)
+        format.setByteBuffer("csd-0",ByteBuffer.wrap(byteArrayOf(0x11,0x90.toByte())))
+        val tasks=mutableListOf<Runnable>()
+        val info=MediaCodec.BufferInfo()
+        CaptureSamples.Writer(file,format,flusher={ tasks.add(it) }).use { writer ->
+            try {
+                // Hold the initial flush past the next checkpoint, as on busy flash storage.
+                Thread.sleep(1050)
+                repeat(100) { i ->
+                    info.set(0,4,i*21333L,0)
+                    writer.append(ByteBuffer.allocate(4).putInt(0,i),info)
+                }
+                check(tasks.size==1)
+            } finally { tasks.forEach { it.run() } }
+        }
+        CaptureSamples.Reader(file).use { reader ->
+            repeat(100) { i ->
+                check(reader.next()?.int==i && reader.info.presentationTimeUs==i*21333L)
+            }
+            check(reader.next()==null)
+        }
+    }
+
     fun run(instrumentation: Instrumentation, a: MainActivity, main: (() -> Unit) -> Unit,
         test: (String, () -> Unit) -> Unit) {
         main { a.showCapture() }
@@ -52,6 +76,9 @@ object MicrophoneTests {
         val evidence=File(a.getExternalFilesDir(null),"microphone-evidence").apply { mkdirs() }
         val scratch=File(a.cacheDir,"microphone-${uid()}").apply { mkdirs() }
         try {
+            test("a delayed journal flush preserves every encoded sample without queuing more flushes") {
+                delayedFlush(File(scratch,"delayed.samples"))
+            }
             test("recording gain reaches encoded AAC samples with correct stereo, priming and duration") {
                 val file=File(scratch,"gain.m4a")
                 val journal=CaptureSamples.audio(file)
@@ -169,6 +196,7 @@ object MicrophoneTests {
                 main { a.requestedOrientation=ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
                 Thread.sleep(700)
             }
+            val interrupted=File(scratch,"interrupted.mp4")
             test("SDR recording keeps one microphone clock across camera switches, input recovery and pause") {
                 val manager=a.getSystemService(CameraManager::class.java)
                 val rear=manager.cameraIdList.first { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK }
@@ -200,6 +228,12 @@ object MicrophoneTests {
                 val paused=capture.elapsedSeconds()
                 Thread.sleep(350)
                 check(abs(capture.elapsedSeconds()-paused)<.02)
+                // Snapshot the journals while the encoder is paused, before it
+                // can write the end of the MP4 or clean up the original take.
+                val source=field<File>("recordingFile")
+                check(File(source.path+".finalizing.mp4").exists() && !source.exists())
+                CaptureSamples.video(source).copyTo(CaptureSamples.video(interrupted))
+                CaptureSamples.audio(source).copyTo(CaptureSamples.audio(interrupted))
                 main { capture.pause() }
                 check(!capture.paused)
                 Thread.sleep(700)
@@ -212,6 +246,18 @@ object MicrophoneTests {
                 File(clip.path).copyTo(File(evidence,"camera-switch.mp4"),true)
                 File(evidence,"camera-switch.txt").writeText("active=$active duration=${clip.duration} insertedSilence=${recorder.insertedAudioSilence} corrections=${recorder.audioClockCorrections}\n")
                 check(recorder.insertedAudioSilence<48000) { "Recovery inserted more than one second of silence" }
+            }
+            test("an incomplete live MP4 and torn final sample recover from both journals") {
+                val partial=File(interrupted.path+".finalizing.mp4")
+                partial.writeBytes(byteArrayOf(1,2,3))
+                java.io.RandomAccessFile(CaptureSamples.video(interrupted),"rw").use { it.setLength(it.length()-1) }
+                CaptureSamples.seal(interrupted,a.audioCache)
+                val clip=ProjectStore.inspect(interrupted)
+                check(!partial.exists() && clip.audio && clip.video && clip.duration>.5)
+                check(pcm(interrupted).size>48000)
+                VideoDecoder(clip.path).use { decoder ->
+                    checkNotNull(decoder.frame(0.0,160,90)).recycle()
+                }
             }
             test("phone audio mode pauses a take until the microphone has reopened") {
                 val before = a.editor.project.clips.size

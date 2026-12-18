@@ -220,13 +220,20 @@ object ReferenceTests {
                 }
                 check(shown) { "Privacy dialog does not show the bundled policy" }
                 instrumentation.sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
-                onMain { check(find(a.root, "Recently deleted (1)")!!.performClick()) }
+                onMain {
+                    val header=checkNotNull(find(a.root,"⇩ Import"))
+                    val list=generateSequence(header.parent) { it.parent }.filterIsInstance<android.widget.ListView>().first()
+                    list.setSelection(list.count-1)
+                }
+                instrumentation.waitForIdleSync()
+                onMain { check(checkNotNull(find(a.root, "Recently deleted (1)")).performClick()) }
                 snapshot("deleted-$name")
                 onMain { check(find(a.root, "Restore") != null) }
             }
+            onMain { a.panels.projects(true) }
+            instrumentation.waitForIdleSync()
             onMain {
-                a.panels.projects(true)
-                check(find(a.root, "Restore")!!.performClick())
+                check(checkNotNull(find(a.root, "Restore")).performClick())
                 check(a.store.recentlyDeleted().isEmpty())
                 a.panels.close(false)
                 a.showEditor()

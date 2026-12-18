@@ -165,7 +165,11 @@ class Playback(
                             directDecoder=VideoDecoder(direct.path,surface=direct.surface,surfaceAspect=ratio)
                             directKey=direct
                         }
-                        directDecoder?.draw(clip.sourceTime(position)) { closed || ticket!=generation || preparation!=preparationEpoch }
+                        // The surface decoder takes the first picture at or after
+                        // its target. A 24 fps take sampled from a 30 Hz sensor
+                        // has early pictures that still belong to this slot.
+                        val from=position-.5/snapshot.fps.coerceIn(24,60)
+                        directDecoder?.draw(clip.sourceTime(from)) { closed || ticket!=generation || preparation!=preparationEpoch }
                     } catch (_: Exception) {
                         failedDirect=direct
                         null

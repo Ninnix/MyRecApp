@@ -15,7 +15,7 @@ class AudioCache(internal val root: File) {
     fun get(path: String, cancelled: () -> Boolean = { false }): File {
         if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
         val source = File(path)
-        val hash = SourceAudio.identity(source, cancelled) + "-pcm-v9"
+        val hash = SourceAudio.identity(source, cancelled) + "-pcm-v10"
         val file = File(root, "$hash.f32")
         if (PcmCache.valid(file,cancelled)) return file
         val temp = File(root, "$hash.partial")
@@ -163,6 +163,9 @@ class AudioCache(internal val root: File) {
                 extractor.seekTo((seek*1_000_000).toLong(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 if (extractor.sampleTime > 0) format.setInteger(MediaFormat.KEY_ENCODER_DELAY,0)
             }
+            // Some AAC decoders discard the priming samples but timestamp the
+            // first PCM buffer several coded packets into the stream.
+            val trimmedAtStart = extractor.sampleTime==0L && format.integer(MediaFormat.KEY_ENCODER_DELAY)>0
             codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
             codec.configure(format, null, null, 0)
             codec.start()
@@ -218,7 +221,7 @@ class AudioCache(internal val root: File) {
                             if (info.size > 0) {
                                 if (!started) {
                                     // Some extractors report a leading empty edit in their timestamps.
-                                    val time = info.presentationTimeUs / 1e6
+                                    val time = if (trimmedAtStart) 0.0 else info.presentationTimeUs / 1e6
                                     val origin = if (rawClock) 0.0 else time + delay
                                     pcm.start((origin*rate).roundToLong(),rate)
                                     started = true

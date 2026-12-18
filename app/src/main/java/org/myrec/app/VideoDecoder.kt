@@ -131,9 +131,14 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
 
     private fun seek(target: Long) {
         extractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-        // Some Main10 decoders stop producing images after flush.
+        if (!positioned) return
+        // Never return the image from the previous position when a decoder
+        // reaches EOS without producing a picture after a seek.
+        last?.recycle()
+        last=null
+        // Older Qualcomm Main10 decoders retain EOF across stop/configure.
         if (sourceHdr) {
-            codec.stop()
+            if (android.os.Build.VERSION.SDK_INT <= 29) codec.reset() else codec.stop()
             codec.configure(configuredFormat, null, null, 0)
             codec.start()
         } else codec.flush()
@@ -152,7 +157,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
         // between that request and its timestamp selects the same picture.
         if (last != null && lastRequest >= 0 && target in min(lastRequest, lastTime - 2)..(lastTime + 1000))
             return last!!.copy(last!!.config!!, true)
-        if (surface != null && target in lastTime - 100000..(lastTime + 1000)) return null
+        if (surfaceTime != 0L && target in lastTime - 100000..(lastTime + 1000)) return null
         val tolerance = if (surface == null) 2 else 100000
         if (!positioned && target > 750000 ||
             lastTime >= 0 && (target > lastTime + 750000 || target < lastTime - tolerance)) seek(target)

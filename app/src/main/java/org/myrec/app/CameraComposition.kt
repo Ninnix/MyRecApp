@@ -43,6 +43,7 @@ class CameraComposition(
     private var encoderWidth = 0
     private var encoderHeight = 0
     private var orientation = 0
+    private var analysisRotation = 0
     private var fps = 30
     private var nextFrame = Long.MIN_VALUE
     private var recordingClock: ((Long) -> Unit)? = null
@@ -74,6 +75,7 @@ class CameraComposition(
     private var sceneHorizon=false
     private var stabilized=false
     @Volatile internal var softwareHdr = emptyMap<String, Float>()
+    @Volatile internal var midtones = 0f
     private var exposureMap: CameraExposureMap? = null
     private var exposureMapFailed = false
     @Volatile var followStatus="Looking for a face"
@@ -305,6 +307,7 @@ class CameraComposition(
             ${if (retained) "" else "#extension GL_OES_EGL_image_external : require"}
             precision highp float; varying vec2 v; varying vec2 world; uniform ${if (retained) "sampler2D" else "samplerExternalOES"} image; uniform float side; uniform vec4 circle; uniform float diagonalFlip; uniform vec4 separator;
             uniform float softwareHdr;
+            uniform float midtones;
             ${SoftwareHdr.shader}
             void main(){if(circle.z>0. && length((world-circle.xy)/circle.zw)>1.)discard;
                 float distance=diagonalFlip>.5?world.y-world.x:world.x+world.y-1.;
@@ -312,6 +315,7 @@ class CameraComposition(
                 if(side>.5 && distance<=0.)discard;
                 vec4 pixel=texture2D(image,v);
                 if(softwareHdr>0.)pixel.rgb=recoverExposure(pixel.rgb,softwareHdr,v);
+                else pixel.rgb+=midtones*pixel.rgb*(1.-max(pixel.r,max(pixel.g,pixel.b)));
                 if(abs(side)>.5)pixel.rgb=mix(vec3(.12),pixel.rgb,clamp(abs(distance)/length(separator.zw)-.5,0.,1.));
                 if((separator.x>0. && abs(world.x-separator.x)<separator.z) ||
                     (separator.y>0. && abs(world.y-separator.y)<separator.w))pixel.rgb=vec3(.12);
@@ -732,7 +736,10 @@ class CameraComposition(
 
     fun startRecording(recorder: CaptureRecorder, w: Int, h: Int, hint: Int) {
         check(handler.post {
-            try { record(recorder.surface,w,h,hint,recorder.fps,recorder::videoFrame) }
+            try {
+                record(recorder.surface,w,h,hint,recorder.fps,recorder::videoFrame)
+                analysisRotation=recorder.orientation
+            }
             catch (e: Exception) { failure(e) }
         })
     }
@@ -772,6 +779,7 @@ class CameraComposition(
             encoderWidth = w
             encoderHeight = h
             orientation = hint
+            analysisRotation = hint
             fps = framesPerSecond.coerceIn(1, 60)
             nextFrame = Long.MIN_VALUE
         }
@@ -787,12 +795,13 @@ class CameraComposition(
     @Volatile var previewCovered=false
     private fun hasFrame()=inputs.isNotEmpty() && inputs.all { it.frame.time!=Long.MIN_VALUE }
 
-    // At 60 fps a camera callback can land on either side of the display
+    // A camera callback can land on either side of the display
     // deadline. Keep one completed picture in the window back buffer. A second
     // arrival still reaches the encoder immediately and supplies the next draw.
     private val vsync by lazy { android.view.Choreographer.getInstance() }
     private var waiting=false
     private var newer=false
+    private var nextPreview=0L
     private val present=Runnable {
         waiting=false
         if (!closed && !previewCovered && hasFrame()) try {
@@ -801,9 +810,21 @@ class CameraComposition(
             if (newer) render()
         } catch (e: Throwable) { failure(e) }
     }
-    private val displayFrame=android.view.Choreographer.FrameCallback { time ->
-        // Hand off after the current UI traversal and before the next refresh.
-        handler.postDelayed(present,((time+4_000_000L-System.nanoTime())/1_000_000L).coerceIn(0,4))
+    private val displayFrame=object : android.view.Choreographer.FrameCallback {
+        override fun doFrame(time: Long) {
+            // Hand off after the current UI traversal and before the next refresh.
+            val target=time+4_000_000L
+            if (inputs.singleOrNull()?.maximumFps==30) {
+                // Use the display clock when the picture is ready early. The
+                // actual refresh rate can be a little below the nominal 60 Hz.
+                if (nextPreview-target in 6_000_000L..26_000_000L) {
+                    vsync.postFrameCallback(this)
+                    return
+                }
+                nextPreview=target+33_333_333L
+            } else nextPreview=0L
+            handler.postDelayed(present,((target-System.nanoTime())/1_000_000L).coerceIn(0,4))
+        }
     }
 
     private fun render() {
@@ -876,6 +897,7 @@ class CameraComposition(
                 val strength = if (snapshot < 0) softwareHdr[source.id] ?: 0f else 0f
                 val map = if (strength > 0f && !exposureMapFailed) source.exposureHistory?.texture ?: 0 else 0
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"softwareHdr"),strength)
+                GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"midtones"),if (snapshot<0 && inputs.size==1) midtones else 0f)
                 GLES20.glUniform1f(GLES20.glGetUniformLocation(program,"useExposureMap"),if (map == 0) 0f else 1f)
                 if (map != 0) {
                     GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
@@ -946,13 +968,20 @@ class CameraComposition(
         if (analysis) return
         if (target === encoder) {
             val timestamp=encoderFrameTime
-            analysisFrame?.invoke(timestamp) { readback.read(w,h,hint) { sw,sh -> draw(target,sw,sh,hint,analysis=true) } }
+            analysisFrame?.invoke(timestamp) { readback.read(w,h,analysisRotation) { sw,sh -> draw(target,sw,sh,hint,analysis=true) } }
             recordingClock?.invoke(timestamp)
             EGLExt.eglPresentationTimeANDROID(display, target, timestamp)
         }
-        if (target===window && (inputs.singleOrNull()?.maximumFps ?: 0)>=50) {
+        val rate=inputs.singleOrNull()?.maximumFps
+        if (target===window && rate!=null && rate>=30) {
             waiting=true
-            vsync.postFrameCallback(displayFrame)
+            // A 30 Hz source often straddles the UI deadline on a 60 Hz
+            // display. Keep the same phase across small delivery jitters.
+            val delay=nextPreview-System.nanoTime()
+            if (rate==30 && delay in -7_000_000L..10_000_000L) {
+                nextPreview+=33_333_333L
+                handler.postDelayed(present,(delay/1_000_000L).coerceAtLeast(0))
+            } else vsync.postFrameCallback(displayFrame)
         } else swap(target)
     }
 
@@ -966,6 +995,7 @@ class CameraComposition(
     internal fun inputDataSpaces(): List<Int> = call { inputs.map { it.frame.dataSpace } }
 
     fun clearInputs() = call {
+        nextPreview=0L
         if (waiting) {
             vsync.removeFrameCallback(displayFrame)
             handler.removeCallbacks(present)

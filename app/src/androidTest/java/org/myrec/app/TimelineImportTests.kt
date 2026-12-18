@@ -60,7 +60,7 @@ object TimelineImportTests {
                 check(a.indices.all { abs(a[it]-b[it])<.00003 }) { "Composition trim shifted the sound fade" }
             }
             test("OTIO imports referenced media through a real DocumentsProvider tree") {
-                val tree=DocumentsContract.buildTreeDocumentUri("org.myrec.app.debug.timeline","root")
+                val tree=DocumentsContract.buildTreeDocumentUri("${i.targetContext.packageName}.debug.timeline","root")
                 try {
                 val media=TimelineMedia(i.targetContext.contentResolver,tree) { false }
                 val doc=File(root,"provider.otio").apply { writeText(timeline(container("Stack",container("Track",clip("../Media/take.mp4",duration=1.0)))).toString()) }

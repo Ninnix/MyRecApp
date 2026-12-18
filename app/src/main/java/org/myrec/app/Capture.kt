@@ -51,6 +51,12 @@ class Capture(
     }
     private val displays = activity.getSystemService(DisplayManager::class.java)
     private var displayRotation = activity.windowManager.defaultDisplay.rotation
+    private var physicalRotation: Int? = null
+    private val orientationListener = object : OrientationEventListener(activity) {
+        override fun onOrientationChanged(angle: Int) {
+            physicalRotation = CameraOrientation.physical(angle,physicalRotation)
+        }
+    }
     private val displayListener =
         object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(id: Int) {}
@@ -334,7 +340,7 @@ class Capture(
                     lastPressureCheck = now
                     val reason = when {
                         thermalStatus() >= android.os.PowerManager.THERMAL_STATUS_CRITICAL -> "Device too warm. Recording stopped to save the take."
-                        !mediaStorage.fits(store.media, recorder?.storedBytes ?: 0L) -> "Storage is low. Recording stopped to save the take."
+                        !mediaStorage.fits(store.media, recorder?.remainingBytes ?: 0L) -> "Storage is low. Recording stopped to save the take."
                         else -> null
                     }
                     if (reason != null) { stop(); activity.message(reason) }
@@ -437,6 +443,7 @@ class Capture(
 
     fun resumeCamera() {
         closed = false
+        if (orientationListener.canDetectOrientation()) orientationListener.enable()
         updateLight()
         val now = System.nanoTime()
         nextAudioModeCheck = now
@@ -728,6 +735,8 @@ class Capture(
                         .filter { it.width <= videoSize.width }
                         .maxByOrNull { it.width * it.height }
                     ?: sizes.first()
+            if (!recording && captureFps==60 && supportedRate(chars,60)==null)
+                prefs.edit().putInt("fps",30).apply()
             val generation=colorGeneration
             val callback=object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
@@ -802,6 +811,10 @@ class Capture(
             val chars=manager.getCameraCharacteristics(cameraId)
             composition!!.softwareHdr=softwareHdrStrength(listOf(cameraId))
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+            composition!!.midtones=if (galaxyA54 && !front && !hdr) .1f else 0f
+            if (galaxyA54 && !front && !hdr && captureFps<=30 &&
+                chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY)==true)
+                builder.set(CaptureRequest.EDGE_MODE,CaptureRequest.EDGE_MODE_HIGH_QUALITY)
             val rate = cameraFrameRate(chars) ?: builder.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
             val surfaces=mutableListOf(composition!!.input(captureSize.width,captureSize.height,
                 chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,front,hdrColor.profile(cameraId),cameraId,
@@ -926,16 +939,22 @@ class Capture(
     }
 
     private val captureFps get()=if (dualLayout==4) prefs.getInt("fps",30) else 30
+    private val galaxyA54=Build.MODEL.startsWith("SM-A546")
 
-    internal fun setFrameRate(fps: Int) {
-        if (recording || dualLayout!=4 || cameraId.isEmpty() || fps !in listOf(24,30,60)) return
-        val chars=manager.getCameraCharacteristics(cameraId)
-        val rate=cameraFrameRate(chars,fps)
+    private fun supportedRate(chars: CameraCharacteristics,fps: Int): Range<Int>? {
+        val rate=cameraFrameRate(chars,fps) ?: return null
         val duration=runCatching {
             chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?.getOutputMinFrameDuration(SurfaceTexture::class.java,captureSize)
         }.getOrNull() ?: 0L
-        if (rate==null || duration>1_020_000_000L/fps) {
+        return rate.takeIf { duration<=1_020_000_000L/fps }
+    }
+
+    internal fun setFrameRate(fps: Int) {
+        if (recording || dualLayout!=4 || cameraId.isEmpty() || fps !in listOf(24,30,60)) return
+        val chars=manager.getCameraCharacteristics(cameraId)
+        val rate=supportedRate(chars,fps)
+        if (rate==null) {
             activity.message("This camera cannot record $fps fps at this resolution")
             return
         }
@@ -1705,8 +1724,15 @@ class Capture(
             receipt=store.beginCapture(activity.editor.project,file,liveEffects.filter { it.kind !in setOf("Dolly Zoom","Crash Zoom") }+listOfNotNull(softwareStabilization),activity.recordingInsertion())
             recordingDisplayRotation=activity.windowManager.defaultDisplay.rotation
             recordingOrientation=cameraOrientation()
+            // Keep the preview's coordinate system for composition and lens changes.
+            // Only the movie and its masks need to follow gravity under rotation lock.
+            val locked = activity.requestedOrientation == android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER &&
+                android.provider.Settings.System.getInt(activity.contentResolver,
+                    android.provider.Settings.System.ACCELEROMETER_ROTATION,1)==0
+            val movieOrientation=CameraOrientation.movie(recordingOrientation,recordingDisplayRotation*90,
+                if (locked) physicalRotation else null,front,mirrorRecording)
             prepared=null
-            val r=CaptureRecorder(file,encoders,recordingOrientation,activity.audioCache) { error ->
+            val r=CaptureRecorder(file,encoders,movieOrientation,activity.audioCache) { error ->
                 ui.post {
                     if (recording) stop()
                     activity.message(error.message ?: "Recording interrupted. Completed footage has been kept.")
@@ -1718,7 +1744,7 @@ class Capture(
             if (composition!=null) composition!!.startRecording(r,videoSize.width,videoSize.height,recordingOrientation)
             else recordingSurface=CameraRecordingSurface(r.surface,videoSize.width,videoSize.height,
                 r::videoFrame) { error -> ui.post { if (recording) stop(); activity.message(error.message ?: "Camera frame processing failed") } }
-            recordingSurface?.apply { analysisRotation=recordingOrientation;analysisFrame=masks::offer }
+            recordingSurface?.apply { analysisRotation=movieOrientation;analysisFrame=masks::offer }
             recordingFile=file
             recording=true; paused=false; duration=0
             teleprompter.rewind()
@@ -2008,18 +2034,29 @@ class Capture(
         receipt = null
         val marks=recordingMarks.toList()
         val effects=effectHistory.map { it.copyEffect() }
-        fun publish(stopFailure: Exception?) {
-            if (activity.isDestroyed || activity.isFinishing) return
-            for (fx in effects+liveEffects) if (fx.values["matteJournal"]?.let { !File(it).isFile }==true) {
+        fun clearMissingMasks(items: List<Effect>) {
+            for (fx in items) if (fx.values["matteJournal"]?.let { !File(it).isFile }==true) {
                 fx.values.remove("matteJournal");fx.values.remove("matteTrack")
             }
-            if (file != null && file.length() > 0)
+        }
+        fun prepareClip(): Result<Clip>? {
+            if (file==null || file.length()==0L) return null
+            return runCatching {
+                clearMissingMasks(effects)
+                val inspected = ProjectStore.inspect(file)
+                val clip = if (completed == null) inspected else inspected.copy(id = completed.id, group = completed.id, occurrence = completed.id)
+                clip.marks.addAll(marks.filter { it < clip.sourceOut })
+                effects.forEach { clip.effects.add(it.copyEffect(true)) }
+                if (completed != null) store.finishCapture(completed, clip)
+                clip
+            }
+        }
+        fun publish(stopFailure: Exception?, preparedClip: Result<Clip>?) {
+            if (activity.isDestroyed || activity.isFinishing) return
+            clearMissingMasks(liveEffects)
+            if (preparedClip != null)
                 try {
-                    val inspected = ProjectStore.inspect(file)
-                    val clip = if (completed == null) inspected else inspected.copy(id = completed.id, group = completed.id, occurrence = completed.id)
-                    clip.marks.addAll(marks.filter { it < clip.sourceOut })
-                    effects.forEach { clip.effects.add(it.copyEffect(true)) }
-                    if (completed != null) store.finishCapture(completed, clip)
+                    val clip = preparedClip.getOrThrow()
                     if (completed == null || completed.project == activity.editor.project.id) onClip(clip,completed?.insertion,r?.fps ?: captureFps)
                     else {
                         val target = store.editor(Project(id = completed.project))
@@ -2067,9 +2104,10 @@ class Capture(
                 if (completed!=null) runCatching { store.checkpoint(completed,marks,effects) }
                     .onFailure { android.util.Log.w("MyRec","Could not checkpoint final recording edits",it) }
                 val failure=seal()
+                val clip=prepareClip()
                 val published=java.util.concurrent.CountDownLatch(1)
                 ui.post {
-                    try { publish(failure) } finally {
+                    try { publish(failure,clip) } finally {
                         finalizing=false
                         published.countDown()
                         prepareEncoders()
@@ -2078,7 +2116,7 @@ class Capture(
                 }
                 published.await()
             }
-        } else { publish(seal()); prepareEncoders() }
+        } else { publish(seal(),prepareClip()); prepareEncoders() }
         activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         if (dualLayout == 4 && dualCamera != null) {
             closeCamera()
@@ -2665,10 +2703,12 @@ class Capture(
                         }
                 1 ->
                     if (recording) activity.message("Stop recording to change frame rate")
-                    else
-                        activity.choose("Frame rate", listOf("24 fps", "30 fps", "60 fps")) {
-                            setFrameRate(listOf(24,30,60)[it])
-                        }
+                    else if (dualLayout==4 && cameraId.isNotEmpty()) {
+                        val chars=manager.getCameraCharacteristics(cameraId)
+                        val rates=listOf(24,30,60).filter { supportedRate(chars,it)!=null }
+                        if (rates.isNotEmpty())
+                            activity.choose("Frame rate",rates.map { "$it fps" }) { setFrameRate(rates[it]) }
+                    }
                 2 -> priority(microphoneDevices())
                 3 -> { setMirrorPreview(!mirrorPreview); moreSettings() }
                 4 -> { setMirrorRecording(!mirrorRecording); moreSettings() }
@@ -3143,6 +3183,8 @@ class Capture(
     }
 
     fun suspendCamera() {
+        orientationListener.disable()
+        physicalRotation=null
         teleprompter.dismissSettings()
         lightColorPicker?.dismiss()
         horizonPopup?.dismiss()
@@ -3159,6 +3201,7 @@ class Capture(
     }
 
     fun destroy() {
+        orientationListener.disable()
         teleprompter.dismissSettings()
         lightColorPicker?.dismiss()
         horizonPopup?.dismiss()
