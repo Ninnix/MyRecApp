@@ -118,6 +118,11 @@ class MainActivity : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        if (Build.VERSION.SDK_INT >= 33) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::handleBack
+            )
+        }
         importAsProject=state?.getBoolean("importAsProject")==true
         pendingTimeline=state?.getString("timelineMediaDocument")?.let(Uri::parse)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1803,8 +1808,10 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
-    @Deprecated("Platform back support")
-    override fun onBackPressed() {
+    @Deprecated("Back on Android 12 and earlier")
+    override fun onBackPressed() = handleBack()
+
+    private fun handleBack() {
         if (!::panels.isInitialized) return
         when {
             choices?.isShowing == true -> choices?.dismiss()

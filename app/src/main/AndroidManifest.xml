@@ -10,6 +10,7 @@
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <application android:theme="@style/AppTheme"
         android:label="MyRec" android:icon="@mipmap/ic_launcher"
+        android:enableOnBackInvokedCallback="true"
         android:allowBackup="false" android:supportsRtl="true">
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
         <service android:name=".AudioGpuService" android:process=":audioGpu" android:exported="false" />

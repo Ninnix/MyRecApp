@@ -1,6 +1,7 @@
 # Releasing MyRec
 
-Release 0.1.11 targets ARM64 devices running Android 9 or later. GitHub releases
+MyRec 0.1.12 targets Android 16 (API 36) and supports ARM64 devices
+running Android 9 or later. GitHub releases
 contain a signed APK, a signed Android App Bundle and SHA-256 checksums. Build
 products and private signing material stay outside Git.
 
@@ -24,7 +25,7 @@ keyAlias=myrec
 keyPassword=your-private-password
 ```
 
-The 0.1.11 release includes Hexagon acceleration. Prepare the
+The release includes Hexagon acceleration. Prepare the
 [Hexagon runtimes](docs/BUILD.md#optional-hexagon-acceleration) before building.
 
 ```sh
@@ -39,6 +40,9 @@ Verify the signed APK with Android's `apksigner verify --verbose --print-certs`
 and confirm its package, version and supported ABI before publishing. Increment `versionCode`
 for each release and keep `versionName` in Gradle and the alternative builder
 in sync.
+
+Check the target SDK in the final signed bundle before uploading it to Play
+Console. Compare it with the [Google Play target API requirements](https://developer.android.com/google/play/requirements/target-sdk).
 
 Keep `app/build/outputs/mapping/release/mapping.txt` with the matching release
 artifacts for retracing crash reports. Test JNI callbacks with the optimized APK.

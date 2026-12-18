@@ -294,5 +294,25 @@ object PreviewTests {
                 verify(a.editor.project, preview = false)
             }
         }
+        test("system Back leaves fullscreen, opens Projects and returns to the editor") {
+            fun back(ready: () -> Boolean) {
+                instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                val deadline = SystemClock.uptimeMillis() + 3000
+                while (SystemClock.uptimeMillis() < deadline) {
+                    var done = false
+                    onMain {
+                        check(!a.isFinishing && !a.isDestroyed)
+                        done = ready()
+                    }
+                    if (done) return
+                    Thread.sleep(25)
+                }
+                error("Back did not reach the expected editor state")
+            }
+            onMain { a.editorView.fullscreen = true }
+            back { !a.editorView.fullscreen && !a.panels.isOpen }
+            back { a.panels.isOpen && find(a.root, "Projects") != null }
+            back { !a.panels.isOpen && a.editorView.isShown }
+        }
     }
 }

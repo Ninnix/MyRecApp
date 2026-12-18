@@ -82,7 +82,7 @@ def build():
     manifest.write_text(source)
     run(TOOLS / 'aapt2', 'link', '-o', apk, '-I', ANDROID, '--manifest', manifest,
         '-A', ROOT / 'app/src/main/assets',
-        '--min-sdk-version', '28', '--target-sdk-version', '35', '--version-code', '12', '--version-name', '0.1.11', compiled)
+        '--min-sdk-version', '28', '--target-sdk-version', '36', '--version-code', '13', '--version-name', '0.1.12', compiled)
     classes = BUILD / 'classes'
     if classes.exists(): shutil.rmtree(classes)
     kotlin(sorted(ROOT.glob('app/src/main/java/**/*.kt')), classes)
