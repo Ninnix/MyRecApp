@@ -109,11 +109,10 @@ reference; see the editing guide for current limits.
 Read the [recording guide](docs/RECORDING.md) and
 [editing guide](docs/EDITING.md) for the controls and their limits.
 
-Release 0.1.11 adds Fast flip for switching between two active cameras,
-reduces recording and saving delays, and fixes landscape recording with
-rotation lock on. The editor preserves additional audio tracks on import and
-applies volume edits to the selected range. Compatible Snapdragon devices can
-use Hexagon for offline captions and background segmentation.
+Release 0.1.12 targets Android 16 (API 36). The system Back gesture and
+button keep the same behavior in the recorder and editor. Back leaves a
+fullscreen preview, cancels an open tool or stops a take and returns to
+the editor, depending on what is open.
 
 The offline caption download is 636 MB, including the
 tokenizer, while retaining Qwen3-ASR-0.6B. Its C11 GGUF backend keeps the decoder
@@ -124,7 +123,7 @@ the phone and audio. Existing projects and subtitles remain usable.
 ## Try it
 
 You need Android 9 or later and an ARM64 device. Download the APK from
-[release 0.1.11](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.11), install it, and
+[release 0.1.12](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.12), install it, and
 allow camera and microphone access when you start recording. Open Projects to
 start a project, import video, or continue an existing recording.
 
