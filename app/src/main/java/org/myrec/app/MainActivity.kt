@@ -1824,6 +1824,8 @@ class MainActivity : Activity() {
         super.onStop()
     }
 
+    // onCreate registers handleBack with OnBackInvokedDispatcher on API 33+.
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Deprecated("Back on Android 12 and earlier")
     override fun onBackPressed() = handleBack()
 

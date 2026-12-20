@@ -1,6 +1,6 @@
 # Releasing MyRec
 
-MyRec 0.1.12 targets Android 16 (API 36) and supports ARM64 devices
+MyRec 0.1.13 targets Android 16 (API 36) and supports ARM64 devices
 running Android 9 or later. GitHub releases
 contain a signed APK, a signed Android App Bundle and SHA-256 checksums. Build
 products and private signing material stay outside Git.
