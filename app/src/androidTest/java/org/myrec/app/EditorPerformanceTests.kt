@@ -4,11 +4,13 @@ import android.app.Instrumentation
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
+import android.media.MediaFormat
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.PixelCopy
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
@@ -239,6 +241,61 @@ object EditorPerformanceTests {
             until("Released preview stayed at thumbnail resolution or showed a stale clip") {
                 a.editorView.bitmap?.width == 768 && onPhoto()
             }
+        }
+        test("imported source previews keep decoding when the new project opens") {
+            val clip = ProjectStore.inspect(source)
+            val index = MediaIndex(a.audioCache) {}
+            try {
+                main {
+                    index.prepareImport(clip, android.os.CancellationSignal())
+                    index.editChanged(Project(clips=mutableListOf(clip)))
+                }
+                until("Opening the project discarded the pending preview") {
+                    index.scrubFrame(clip, clip.start) != null
+                }
+            } finally { main { index.close() } }
+        }
+        test("preview skips only recognized non-reference slice headers") {
+            fun disposable(mime: String, vararg bytes: Int): Boolean {
+                val data = ByteBuffer.wrap(ByteArray(bytes.size) { bytes[it].toByte() })
+                return disposablePicture(data, mime).also { check(data.position() == 0) }
+            }
+            val avc = MediaFormat.MIMETYPE_VIDEO_AVC
+            val hevc = MediaFormat.MIMETYPE_VIDEO_HEVC
+            check(disposable(avc, 0,0,0,1,1,9,8))
+            check(disposable(avc, 0,0,1,1,9,8,7))
+            for (header in listOf(0x41,0x21,0x65,7,6,9))
+                check(!disposable(avc, 0,0,0,1,header,9,8))
+            check(disposable(hevc, 0,0,0,1,0,1,9))
+            check(!disposable(hevc, 0,0,0,1,2,1,9))
+            check(!disposable(hevc, 0,0,0,1,0,9,8))
+            check(!disposable(hevc, 0,0,0,1,0,0,8))
+            check(!disposable(avc, 0,0,0,1,1))
+            check(!disposable(avc, 0,0,0,4,1,9,8))
+            check(!disposable("video/other", 0,0,0,1,1,9,8))
+        }
+        test("scrub samples and exact seeks match full decoding across reordered frames") {
+            val file = File(a.store.media,"interframes.mp4")
+            i.context.assets.open("stabilization-shake.mp4").use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            }
+            fun compare(step: Long, frames: Iterable<Int>) {
+                VideoDecoder(file.path).use { full ->
+                    VideoDecoder(file.path, preview=true, sampleStepUs=step).use { preview ->
+                        for (frame in frames) {
+                            val time = frame / 60.0
+                            val (expected, pts) = checkNotNull(full.sampledFrame(time,224,126) { false })
+                            val (image, actual) = checkNotNull(preview.sampledFrame(time,224,126) { false })
+                            try {
+                                check(pts == actual && image.sameAs(expected)) { "Frame $frame at $actual, expected $pts" }
+                            } finally { expected.recycle(); image.recycle() }
+                        }
+                    }
+                }
+            }
+            compare(0, listOf(74,103,5,89,11,100))
+            compare(100_000, 0 until 120 step 6)
+            compare(50_000, 0 until 120 step 3)
         }
         test("a scrub burst keeps the newest cursor and renders the release position") {
             main {

@@ -7,6 +7,7 @@ import android.os.Process
 import android.util.LruCache
 import java.util.TreeMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.*
 
 // Both indexes use source time so cuts of the same recording share pictures.
@@ -43,12 +44,12 @@ internal class ScrubFrames {
     private val worker = Executors.newSingleThreadExecutor()
     private val keys = Pictures(14)
     private val detail = Pictures(20)
-    private val pending = mutableSetOf<Sample>()
-    @Volatile private var generation = 0
+    private val pending = mutableMapOf<Sample, AtomicBoolean>()
 
-    fun reset() {
-        generation++
-        pending.clear()
+    fun reset(keep: Set<String> = emptySet()) {
+        pending.entries.removeAll { (key, stop) ->
+            if (key.path in keep) false else { stop.set(true); true }
+        }
     }
 
     fun close() {
@@ -97,36 +98,37 @@ internal class ScrubFrames {
         return sync?.let { keys.get(Sample(path, it)) }
     }
 
-    fun warm(clip: Clip, from: Double, to: Double): Boolean {
+    fun warm(clip: Clip, from: Double, to: Double, cancelled: () -> Boolean = { false }): Boolean {
         if (clip.frozen != null || to <= from) return true
         if (pending.size >= 320) return false
         val path = clip.path
         val first = floor(from * 20).toLong()
         val end = ceil(to * 20).toLong()
         val step = if (end - first <= 320) 1L else 2L
+        val stop = AtomicBoolean()
         val work = (first until end step step).map { Sample(path, it / 20.0) }
-            .filter { detail.get(it) == null && pending.add(it) }
+            .filter { detail.get(it) == null && pending.putIfAbsent(it, stop) == null }
         if (work.isEmpty()) return true
-        val ticket = generation
+        fun stopped() = stop.get() || cancelled()
         worker.execute {
-            if (ticket != generation) return@execute
-            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
             try {
-                VideoDecoder(path, preview = true).use { decoder ->
+                if (stopped()) return@execute
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                VideoDecoder(path, preview = true, sampleStepUs = step * 50000).use { decoder ->
                     for (key in work) {
-                        if (ticket != generation) break
-                        val frame = decoder.frame(key.time, 224, 224) { ticket != generation } ?: break
+                        if (stopped()) break
+                        val frame = decoder.frame(key.time, 224, 224) { stopped() } ?: break
                         val image = frame.copy(Bitmap.Config.RGB_565, false)
                         frame.recycle()
                         ui.post {
-                            if (ticket == generation) detail.add(key, image) else image.recycle()
+                            if (!stopped()) detail.add(key, image) else image.recycle()
                         }
                     }
                 }
             } catch (_: Exception) {
                 // Some formats only support the normal retriever fallback.
             } finally {
-                ui.post { if (ticket == generation) pending.removeAll(work.toSet()) }
+                ui.post { for (key in work) pending.remove(key, stop) }
             }
         }
         return true

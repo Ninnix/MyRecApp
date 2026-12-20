@@ -60,7 +60,7 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
 
     fun editChanged(project: Project) {
         editGeneration++
-        scrub.reset()
+        scrub.reset(project.clips.filter { it.video }.mapTo(mutableSetOf()) { it.path })
         windows.clear()
         waveTiles.clear()
         filmProject=null
@@ -218,6 +218,12 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
                 if (!closed) { waves[path] = peaks; changed() }
             }
         }
+    }
+
+    internal fun prepareImport(clip: Clip, signal: android.os.CancellationSignal) {
+        if (closed) return
+        val end = if (clip.duration <= 24) clip.sourceOut else min(clip.sourceOut, clip.sourceIn + 12)
+        scrub.warm(clip, clip.sourceIn, end) { signal.isCanceled }
     }
 
     fun request(clip: Clip, start: Double = clip.start, span: Double = clip.duration, playing: Boolean = false) {

@@ -1480,6 +1480,10 @@ class MainActivity : Activity() {
                 signal.throwIfCanceled()
                 store.publishMedia(working,destination)
                 val imported=clips.map { clip -> clip.copy(path=File(destination,File(clip.path).name).absolutePath) }
+                // Build the first preview window while registration reads the original.
+                imported.firstOrNull { it.video && !it.photo }?.let { clip ->
+                    ui.post { if (!isDestroyed && !signal.isCanceled) mediaIndex.prepareImport(clip, signal) }
+                }
                 if (!signal.isCanceled) for (clip in imported) store.registerMedia(projectId,clip.path)
                 ui.post {
                     var saving=false
@@ -1505,15 +1509,20 @@ class MainActivity : Activity() {
                     } catch (e: Exception) {
                         message(e.message ?: "Cannot import these items")
                     } finally {
-                        if (!saving) destination.deleteRecursively()
+                        if (!saving) {
+                            signal.cancel()
+                            destination.deleteRecursively()
+                        }
                         ProjectAssets.end(working,destination)
                     }
                 }
             } catch (e: Exception) {
+                val cancelled = signal.isCanceled
+                signal.cancel()
                 working.deleteRecursively()
                 destination.deleteRecursively()
                 ProjectAssets.end(working,destination)
-                ui.post { if (!isDestroyed) { panels.close();if (!signal.isCanceled) message(e.message ?: "Cannot import these items") } }
+                ui.post { if (!isDestroyed) { panels.close();if (!cancelled) message(e.message ?: "Cannot import these items") } }
             }
         }
     }

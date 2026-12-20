@@ -5,12 +5,13 @@ import android.media.*
 import android.view.Surface
 import java.io.Closeable
 import java.io.File
+import java.nio.ByteBuffer
 import kotlin.math.*
 
 class VideoDecoder(path: String, private val rawColor: Boolean = false, private val linear: Boolean = false,
     private val tenBit: Boolean = false, softwareOnly: Boolean = false, private val surface: Surface? = null,
     surfaceAspect: Double = 0.0, private val depthId: Int? = null, depthIndex: Int = 0,
-    private val preview: Boolean = false) : Closeable {
+    private val preview: Boolean = false, private val sampleStepUs: Long = 0) : Closeable {
     private val mirrored = SourceMirror.enabled(path)
     private val extractor = MediaExtractor()
     private val codec: MediaCodec
@@ -33,6 +34,8 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
     private var fullRange = false
     private var transfer = MediaFormat.COLOR_TRANSFER_SDR_VIDEO
     private val sourceHdr: Boolean
+    private val previewMime: String?
+    private val frameUs: Long
     private val primaries =
         try {
             File(path + ".primaries").readText().trim().toInt().takeIf { it in 0..2 } ?: 0
@@ -91,6 +94,9 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010,
             )
+        val fps = if (sampleStepUs > 0) runCatching { format.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrNull() else null
+        frameUs = if (fps != null && fps > 0) 1_000_000L / fps else Long.MAX_VALUE
+        previewMime = if (preview && !sourceHdr) format.getString(MediaFormat.KEY_MIME) else null
         if (preview && !sourceHdr) format.setInteger(MediaFormat.KEY_OPERATING_RATE, 240)
         configuredFormat = format
         try {
@@ -171,6 +177,15 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
         surfaceTime = 0
     }
 
+    // Keep every reference picture. For exact seeks we can discard only
+    // earlier pictures. The scrub index also knows its next sample times.
+    private fun skipPicture(buffer: ByteBuffer, size: Int, target: Long): Boolean {
+        if (size < 7 || extractor.sampleFlags != 0) return false
+        val delta = extractor.sampleTime - target
+        if (delta >= -1000 && (sampleStepUs <= 0 || (delta + 1000) % sampleStepUs <= frameUs)) return false
+        return disposablePicture(buffer, previewMime)
+    }
+
     fun frame(time: Double, width: Int, height: Int, cancelled: () -> Boolean = { false }): Bitmap? {
         if (cancelled()) return null
         val target = (time.coerceAtLeast(0.0) * 1_000_000).toLong()
@@ -195,7 +210,12 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                 if (index >= 0) {
                     fed = true
                     val buffer = codec.getInputBuffer(index)!!
-                    val size = if (syncStep < 0) -1 else extractor.readSampleData(buffer, 0)
+                    var size = if (syncStep < 0) -1 else extractor.readSampleData(buffer, 0)
+                    while (previewMime != null && skipPicture(buffer, size, target) && !cancelled()) {
+                        extractor.advance()
+                        buffer.clear()
+                        size = extractor.readSampleData(buffer, 0)
+                    }
                     if (size < 0) {
                         codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputDone = true
@@ -307,5 +327,22 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
             last?.recycle()
             last = null
         }
+    }
+}
+
+// Accept only a bare Annex B non-reference slice. Parameter sets, metadata,
+// layered streams and unfamiliar packet layouts go to the decoder intact.
+internal fun disposablePicture(buffer: ByteBuffer, mime: String?): Boolean {
+    if (buffer.limit() < 7 || buffer.get(0).toInt() != 0 || buffer.get(1).toInt() != 0) return false
+    val offset = when (buffer.get(2).toInt()) {
+        1 -> 3
+        0 -> if (buffer.get(3).toInt() == 1) 4 else return false
+        else -> return false
+    }
+    val header = buffer.get(offset).toInt()
+    return when (mime) {
+        MediaFormat.MIMETYPE_VIDEO_AVC -> header == 1 // nal_ref_idc 0, non-IDR
+        MediaFormat.MIMETYPE_VIDEO_HEVC -> header == 0 && buffer.get(offset + 1).toInt() in 1..7 // TRAIL_N, base layer
+        else -> false
     }
 }
