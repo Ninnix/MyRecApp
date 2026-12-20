@@ -6,6 +6,7 @@ import android.os.Looper
 import android.os.Process
 import android.util.LruCache
 import java.util.TreeMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.*
@@ -98,9 +99,9 @@ internal class ScrubFrames {
         return sync?.let { keys.get(Sample(path, it)) }
     }
 
-    fun warm(clip: Clip, from: Double, to: Double, cancelled: () -> Boolean = { false }): Boolean {
-        if (clip.frozen != null || to <= from) return true
-        if (pending.size >= 320) return false
+    fun warm(clip: Clip, from: Double, to: Double, lead: CountDownLatch? = null, cancelled: () -> Boolean = { false }): Boolean {
+        if (clip.frozen != null || to <= from) { lead?.countDown(); return true }
+        if (pending.size >= 320) { lead?.countDown(); return false }
         val path = clip.path
         val first = floor(from * 20).toLong()
         val end = ceil(to * 20).toLong()
@@ -108,12 +109,13 @@ internal class ScrubFrames {
         val stop = AtomicBoolean()
         val work = (first until end step step).map { Sample(path, it / 20.0) }
             .filter { detail.get(it) == null && pending.putIfAbsent(it, stop) == null }
-        if (work.isEmpty()) return true
+        if (work.isEmpty()) { lead?.countDown(); return true }
         fun stopped() = stop.get() || cancelled()
         worker.execute {
             try {
                 if (stopped()) return@execute
-                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                var starting=lead!=null
+                Process.setThreadPriority(if (starting) Process.THREAD_PRIORITY_DEFAULT else Process.THREAD_PRIORITY_BACKGROUND)
                 VideoDecoder(path, preview = true, sampleStepUs = step * 50000).use { decoder ->
                     for (key in work) {
                         if (stopped()) break
@@ -123,11 +125,17 @@ internal class ScrubFrames {
                         ui.post {
                             if (!stopped()) detail.add(key, image) else image.recycle()
                         }
+                        if (starting && key.time>=from+2.0) {
+                            starting=false
+                            lead?.countDown()
+                            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                        }
                     }
                 }
             } catch (_: Exception) {
                 // Some formats only support the normal retriever fallback.
             } finally {
+                lead?.countDown()
                 ui.post { for (key in work) pending.remove(key, stop) }
             }
         }

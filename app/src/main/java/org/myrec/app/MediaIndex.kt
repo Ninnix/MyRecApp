@@ -5,6 +5,7 @@ import android.media.MediaMetadataRetriever
 import android.os.Handler
 import android.os.Looper
 import java.io.File
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -220,10 +221,10 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
         }
     }
 
-    internal fun prepareImport(clip: Clip, signal: android.os.CancellationSignal) {
-        if (closed) return
+    internal fun prepareImport(clip: Clip, signal: android.os.CancellationSignal, lead: CountDownLatch? = null) {
+        if (closed) { lead?.countDown(); return }
         val end = if (clip.duration <= 24) clip.sourceOut else min(clip.sourceOut, clip.sourceIn + 12)
-        scrub.warm(clip, clip.sourceIn, end) { signal.isCanceled }
+        scrub.warm(clip, clip.sourceIn, end, lead) { signal.isCanceled }
     }
 
     fun request(clip: Clip, start: Double = clip.start, span: Double = clip.duration, playing: Boolean = false) {

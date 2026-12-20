@@ -40,8 +40,15 @@ new project's timeline rate. Later takes leave that rate unchanged.
 
 ## Choose a camera
 
-The camera-with-arrows button switches front and rear. The lens selector lists
-available cameras. Zoom presets use the selected duration. Swipe up or down on
+The camera-with-arrows button switches front and rear. At up to 1080p and
+30 fps in SDR, MyRec keeps the current camera live while the next one starts
+if Android lists them as a concurrent pair. The new view appears once its
+sensor is streaming. Other combinations and drivers that refuse the overlap
+can leave a gap while the camera reopens. For repeated cuts, see
+[Fast flip](#record-two-views).
+
+The lens selector lists available cameras. Zoom presets use the selected
+duration. Swipe up or down on
 the duration to change it in half-second steps. Double-tap the same preset for
 a one-second move. Each camera remembers its own zoom and focus state.
 With AF enabled, tap a subject in either camera view. A yellow box marks the

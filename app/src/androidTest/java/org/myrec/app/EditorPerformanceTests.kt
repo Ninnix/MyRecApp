@@ -294,6 +294,18 @@ object EditorPerformanceTests {
                 }
             }
             compare(0, listOf(74,103,5,89,11,100))
+            VideoDecoder(file.path,preview=true).use { preview ->
+                VideoDecoder(file.path).use { full ->
+                    for ((from,to) in listOf(61 to 75,85 to 102,59 to 20,42 to 42)) {
+                        var calls=0
+                        preview.frame(from/60.0,224,126) { ++calls>5 }?.recycle()
+                        val (expected,pts)=checkNotNull(full.sampledFrame(to/60.0,224,126) { false })
+                        val (actual,stamp)=checkNotNull(preview.sampledFrame(to/60.0,224,126) { false })
+                        try { check(stamp==pts && actual.sameAs(expected)) { "Interrupted seek $from to $to" } }
+                        finally { actual.recycle();expected.recycle() }
+                    }
+                }
+            }
             compare(100_000, 0 until 120 step 6)
             compare(50_000, 0 until 120 step 3)
         }

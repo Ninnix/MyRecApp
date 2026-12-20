@@ -84,7 +84,25 @@ object BackgroundPerformanceTests {
                         if (!matched) Thread.sleep(10)
                     }
                     check(matched) { "Covered preview returned an old camera frame" }
+                    checkNotNull(renderer.backgroundFrame(w,h)).recycle()
+                    check(renderer.backgroundFrame(w,h)==null) { "A sensor frame would be segmented twice" }
                 }
+                val switched=java.util.concurrent.CountDownLatch(1)
+                renderer.replaceInput { switched.countDown() }
+                val replacement=renderer.input(96,64,0,true)
+                fun color()=checkNotNull(renderer.previewFrame(96,64)).let { bitmap ->
+                    try { bitmap.getPixel(48,32) } finally { bitmap.recycle() }
+                }
+                check(color()==android.graphics.Color.BLUE)
+                repeat(6) {
+                    if (switched.count>0) {
+                        val canvas=replacement.lockCanvas(null)
+                        canvas.drawColor(android.graphics.Color.YELLOW)
+                        replacement.unlockCanvasAndPost(canvas)
+                        switched.await(50,java.util.concurrent.TimeUnit.MILLISECONDS)
+                    }
+                }
+                check(switched.count==0L && color()==android.graphics.Color.YELLOW && renderer.pairedFrames==0L)
             } finally { renderer.close();reader.close();thread.quitSafely() }
         }
         test("prefetched masks and backgrounds retain exact moving-frame pixels and media clocks") {

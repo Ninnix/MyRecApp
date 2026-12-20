@@ -228,6 +228,12 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
     private val overlayImages = OverlayImages()
     private var previewImages = false
     private var simplePreview = false
+    internal var retainPreviewFrames=false
+    private data class SourceFrame(val path: String,val us: Long,val width: Int,val height: Int)
+    private val recent=object : android.util.LruCache<SourceFrame,Bitmap>(12*1024*1024) {
+        override fun sizeOf(key: SourceFrame,value: Bitmap)=value.allocationByteCount
+        override fun entryRemoved(evicted: Boolean,key: SourceFrame,old: Bitmap,replacement: Bitmap?) { old.recycle() }
+    }
     private var preserveHdr = false
     private val readers = linkedMapOf<String, MediaMetadataRetriever>()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -252,6 +258,11 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
                 Canvas(it).drawBitmap(original, 0f, 0f, null)
             } else original.copy(Bitmap.Config.ARGB_8888, true)
         }
+        // Cache source pixels only. Placement, grading and overlays must
+        // always follow the current edit when returning to a cut.
+        val sample=if (retainPreviewFrames && simplePreview && !rawColor && !extended && max(width,height)<=768)
+            SourceFrame(path,(time*1e6).toLong(),width,height) else null
+        if (sample!=null) recent.get(sample)?.let { return it.copy(it.config!!,true) }
         val key = "$stream:$rawColor:$extended:$tenBit"
         val failure = "$path:$rawColor:$extended:$tenBit"
         if (failure !in failed)
@@ -261,7 +272,10 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
                         if (decoders.size >= 4) decoders.remove(decoders.keys.first())?.close()
                         VideoDecoder(path, rawColor, extended, tenBit, preview = previewImages)
                     }
-                decoder.frame(time, width, height, cancelled)?.let { return it }
+                decoder.frame(time, width, height, cancelled)?.let {
+                    if (sample!=null && !cancelled()) recent.put(sample,it.copy(it.config!!,false))
+                    return it
+                }
             } catch (e: Exception) {
                 android.util.Log.w("MyRec", "Video decoder failed", e)
                 decoders.remove(key)?.close()
@@ -889,6 +903,7 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
     override fun close() {
         depth.close()
         cadences.clear()
+        recent.evictAll()
         overlayImages.close()
         if (backgroundDelegate.isInitialized()) backgrounds.close()
         photos.values.forEach { it.recycle() }

@@ -155,6 +155,8 @@ class Capture(
     private var lenses = emptyList<CameraLens>()
     private var opening = false
     private var pendingSwitch: String? = null
+    private var outgoing: CameraDevice?=null
+    private val switchTimeout=Runnable { retrySwitch() }
     @Volatile private var closed = false
     private var videoSize = Size(1920, 1080)
     private var captureSize = videoSize
@@ -756,6 +758,7 @@ class Capture(
                         camera.close()
                         if (generation!=colorGeneration || device!=null && device!==camera) return
                         opening = false
+                        if (retrySwitch()) return
                         device = null
                         if (recording && !paused) {
                             ui.post {
@@ -769,6 +772,7 @@ class Capture(
                         camera.close()
                         if (generation!=colorGeneration || device!=null && device!==camera) return
                         opening = false
+                        if (retrySwitch()) return
                         device = null
                         ui.post {
                             if (recording && !paused) {
@@ -785,13 +789,13 @@ class Capture(
                     ui.post {
                         opening=false
                         if (!closed && generation!=colorGeneration) openDefault()
-                        else if (!closed) activity.message(e.message ?: "Cannot open camera")
+                        else if (!closed && !retrySwitch()) activity.message(e.message ?: "Cannot open camera")
                     }
                 }
             }
         } catch (e: Exception) {
             opening = false
-            activity.message(e.message ?: "Cannot open camera")
+            if (!retrySwitch()) activity.message(e.message ?: "Cannot open camera")
         }
     }
 
@@ -805,7 +809,17 @@ class Capture(
             session=null
             previewSurface?.release()
             if (composition==null) composition=newComposition()
-            composition!!.clearInputs()
+            val previous=outgoing
+            if (previous==null) composition!!.clearInputs()
+            else composition!!.replaceInput {
+                ui.post {
+                    if (outgoing===previous) {
+                        finishSwitch()
+                        if (!recording) prepareEncoders()
+                    }
+                }
+            }
+            if (previous!=null) ui.postDelayed(switchTimeout,2000)
             waitingForLens = false
             transform()
             val chars=manager.getCameraCharacteristics(cameraId)
@@ -1127,7 +1141,7 @@ class Capture(
 
     private fun transform() {
         composition?.let {
-            texture.preferVideoRate(captureFps)
+            texture.preferVideoRate(if (captureFps==60) 120 else captureFps)
             val buffer=previewBufferSize()
             texture.setTransform(Matrix())
             val rotation = activity.windowManager.defaultDisplay.rotation
@@ -1603,7 +1617,7 @@ class Capture(
         releaseMicrophoneRoute()
     }
 
-    internal val readyToRecord get() = device != null && session!=null || dualReady
+    internal val readyToRecord get() = device != null && session!=null && outgoing==null || dualReady
 
     @Volatile internal var finalizing = false
         private set
@@ -1626,8 +1640,10 @@ class Capture(
         if (prepared?.format==format || preparing==format) return
         discardEncoders()
         preparing=format
+        val renderer=composition
         ProjectStore.captureWork.execute {
             val result=runCatching { CaptureRecorder.Encoders(format) }
+            result.getOrNull()?.let { runCatching { renderer?.prime(it.surface) } }
             ui.post {
                 if (preparing!==format || closed || recording || !readyToRecord || recordingFormat()!=format) {
                     result.getOrNull()?.let { ProjectStore.captureWork.execute { it.close() } }
@@ -1781,6 +1797,7 @@ class Capture(
     }
 
     private fun cameraFormatFailure(message: String) {
+        if (retrySwitch()) return
         if (!hdr || recording) {
             activity.message(message)
             return
@@ -2022,8 +2039,8 @@ class Capture(
         softwareStabilization=null
         recording = false
         paused = false
-        // The GL path detaches just the encoder. Keep the sensor and its focus running.
-        recorder = null
+        // Let the microphone deliver its last in-flight block. The stopped
+        // clock clips it to the take even if the driver delivers it late.
         val detached=if (!direct) composition?.detachRecording() else null
         if (direct) runCatching { closeRecordingSurface() }.onFailure { android.util.Log.w("MyRec","Cannot close recording surface",it) }
         val file = recordingFile
@@ -2093,6 +2110,7 @@ class Capture(
                 android.util.Log.w("MyRec","Capture stopped before merging",e)
                 e
             } finally {
+                recorder=null
                 runCatching { r?.close() }.onFailure { android.util.Log.w("MyRec","Cannot release recorder",it) }
                 runCatching { masks?.finish(file) }.onFailure { error -> ui.post { activity.message("Recorded mask recovery: ${error.message}") } }
             }
@@ -2150,13 +2168,24 @@ class Capture(
             return
         }
         zoomAnimator?.cancel()
-        if (!recording) {
-            holdPreview()
-            waitingForLens = true
-            invalidateLivePreview()
-        }
         rememberLens()
         requestedZoom = preset
+        val overlap=outgoing==null && !opening && readyToRecord && composition!=null && recordingSurface==null &&
+            !hdr && !softwareHdr && captureSize.width<=1920 && captureFps<=30 &&
+            cameraPairs.advertised.any { cameraId in it && id in it && cameraId!=id }
+        if (!recording) {
+            if (!overlap) { holdPreview(); waitingForLens=true }
+            invalidateLivePreview()
+        }
+        if (overlap) {
+            // Keep the normal record request, focus, zoom and full stream size.
+            // Overlap the two devices only for the time it takes to switch.
+            colorGeneration++
+            outgoing=device
+            device=null; session=null; request=null; latestResult=null
+            open(id)
+            return
+        }
         releaseDevices()
         if (opening) {
             pendingSwitch = id
@@ -2852,13 +2881,13 @@ class Capture(
     // of spare capacity is required before growing the working bitmap again.
     private fun paceBackground(nanos:Long) {
         previewPressure=when {
-            nanos>30_000_000L -> max(0,previewPressure)+1
+            nanos>27_000_000L -> max(0,previewPressure)+1
             nanos<18_000_000L -> min(0,previewPressure)-1
-            else -> 0
+            else -> max(0,previewPressure-1)
         }
         if (previewPressure>=4 || previewPressure<=-90) {
             val step=if (previewPressure>0) -64 else 64
-            backgroundPreviewEdge=(backgroundPreviewEdge+step).coerceIn(384,512)
+            backgroundPreviewEdge=(backgroundPreviewEdge+step).coerceIn(320,512)
             previewPressure=0
         }
     }
@@ -2889,7 +2918,8 @@ class Capture(
         val frameWidth=if (backdrop) if (width>height) edge else edge*9/16 else 640
         val frameHeight=if (backdrop) if (width>height) edge*9/16 else edge else if (width>height) 360 else 1138
         val flip = front && dualLayout == 4 && mirrorPreview != mirrorRecording
-        if (pipeline) nextBackgroundRead=max(now,nextBackgroundRead+33)
+        val due=nextBackgroundRead
+        if (pipeline) nextBackgroundRead=max(now,due+33)
         val generation = effectGeneration
         val backgroundClock=renderClock
         val backgroundKey="$cameraId:$dualLayout:$displayRotation:$flip:$generation"
@@ -3002,20 +3032,37 @@ class Capture(
             var ownedBackground: Bitmap?=null
             try {
                 val read=System.nanoTime()
-                val frame=source!!.previewFrame(frameWidth,frameHeight)
+                val frame=source.backgroundFrame(frameWidth,frameHeight)
+                if (frame==null) {
+                    // The preview timer can beat the next sensor frame. Retry
+                    // the same slot instead of segmenting stale pixels.
+                    ui.post {
+                        segmenting=false
+                        if (!closed && !recording && generation==effectGeneration && source===composition && readyToRecord) {
+                            nextBackgroundRead=due
+                            ui.removeCallbacks(nextBackgroundFrame)
+                            if (now-due<33) ui.postDelayed(nextBackgroundFrame,4)
+                        }
+                    }
+                    return@execute
+                }
                 cameraReadTime?.invoke((System.nanoTime()-read)/1e6)
-                if (frame==null) { ui.post { segmenting=false };return@execute }
                 val input=if (flip) SourceMirror.flip(frame) else frame
                 owned=input
-                val mask=personGpu.mask(input) ?: Person.mask(input)
+                val effect=effects.single().sampled(renderClock)
+                val backdrop=java.util.concurrent.FutureTask {
+                    val backgroundAt=System.nanoTime()
+                    val image=backgroundSource.background(input,effect,max(0.0,backgroundClock-(effect.values["origin"]?.toDoubleOrNull() ?: 0.0)))
+                    backgroundPrepareTime?.invoke((System.nanoTime()-backgroundAt)/1e6)
+                    image
+                }
+                val mask=personGpu.mask(input,backdrop) ?: Person.mask(input)
                 segmentationTime?.invoke((System.nanoTime()-start)/1e6)
                 if (cpu!=0L) segmentationCpuTime?.invoke((Debug.threadCpuTimeNanos()-cpu)/1e6)
-                val effect=effects.single().sampled(renderClock)
-                val backgroundAt=System.nanoTime()
-                val background=backgroundSource.background(input,effect,max(0.0,backgroundClock-(effect.values["origin"]?.toDoubleOrNull() ?: 0.0)))
+                backdrop.run()
+                val background=backdrop.get()
                 ownedBackground=background
                 val preparation=System.nanoTime()-start
-                backgroundPrepareTime?.invoke((System.nanoTime()-backgroundAt)/1e6)
                 ui.post {
                     segmenting=false
                     if (generation!=effectGeneration || closed || recording) { input.recycle();background.recycle() }
@@ -3133,9 +3180,26 @@ class Capture(
         }
     }
 
-    // Closing a Camera2 device can block until the sensor pipeline drains.
-    // Open and release on the same queue so a rapid switch cannot overtake close.
+    private fun finishSwitch() {
+        val old=outgoing ?: return
+        outgoing=null
+        ui.removeCallbacks(switchTimeout)
+        cameraHandler.post { old.close() }
+    }
+
+    // Some advertised pairs need both devices open before either session
+    // starts. Fall back to the sequential path once on those drivers.
+    private fun retrySwitch(): Boolean {
+        if (outgoing==null) return false
+        colorGeneration++
+        releaseDevices()
+        open(cameraId)
+        return true
+    }
+
+    // Serialize device release and open so a rapid switch cannot overtake close.
     private fun releaseDevices() {
+        finishSwitch()
         ui.removeCallbacks(submitZoom)
         val oldSession=session
         val oldDevice=device

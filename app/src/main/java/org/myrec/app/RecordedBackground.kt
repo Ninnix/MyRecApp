@@ -71,9 +71,11 @@ class RecordedBackground(val path: File,private val fps: Int,private val publish
             if (BackgroundEffect.choice(fx,"view")=="Original" || fx.number("intensity",1f)<=0) return@submit null
             val started=preparationWork?.begin() ?: System.nanoTime()
             try {
-                val mask=accelerator?.mask(sample.bitmap) ?: Person.mask(sample.bitmap)
                 val origin=fx.values["origin"]?.toDoubleOrNull() ?: 0.0
-                Prepared(mask,backdrop.background(sample.bitmap,fx,maxOf(0.0,time-origin)))
+                val background=java.util.concurrent.FutureTask { backdrop.background(sample.bitmap,fx,maxOf(0.0,time-origin)) }
+                val mask=accelerator?.mask(sample.bitmap,background) ?: Person.mask(sample.bitmap)
+                background.run()
+                Prepared(mask,background.get())
             } finally {
                 stageTime?.invoke("prepare",(System.nanoTime()-started)/1e6)
                 preparationWork?.finish(started)

@@ -24,7 +24,8 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
     private var lastWidth = 0
     private var lastHeight = 0
     private var positioned = false
-    private var interrupted = false
+    private var interruptedAt = -1L
+    private var discardedThrough = -1L
     private var syncStep = 0L
     private var lastDecodedTime = -1L
     private var surfaceTime = 0L
@@ -158,6 +159,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
 
     private fun seek(target: Long) {
         extractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        discardedThrough=extractor.sampleTime-1001
         if (!positioned) return
         // Never return the image from the previous position when a decoder
         // reaches EOS without producing a picture after a seek.
@@ -198,20 +200,30 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
         }
         if (surfaceTime != 0L && target in lastTime - 100000..(lastTime + 1000)) return null
         val tolerance = if (surface == null) 2 else 100000
-        if (interrupted || !positioned && target > 750000 ||
-            lastTime >= 0 && (target > lastTime + 750000 || target < lastTime - tolerance)) seek(target)
-        interrupted = false
+        // Packet order need not match presentation order. Reuse an
+        // interrupted seek only if every discarded picture precedes the
+        // new target, including the decoder's one millisecond tolerance.
+        val resume=interruptedAt>=0 && previewMime!=null && sampleStepUs==0L && surface==null &&
+            !outputDone && abs(target-interruptedAt)<=750000 &&
+            max(discardedThrough,lastDecodedTime)<target-1000
+        if (!resume && (interruptedAt>=0 || !positioned && target>750000 ||
+            lastTime>=0 && (target>lastTime+750000 || target<lastTime-tolerance))) seek(target)
+        interruptedAt=-1L
         positioned = true
         val deadline = System.nanoTime() + 10_000_000_000L
+        var references=false
         while (!outputDone && !cancelled() && System.nanoTime() < deadline) {
             var fed = false
             if (!inputDone) {
-                val index = codec.dequeueInputBuffer(0)
+                // No output is expected while feeding decode-only references.
+                // Wait on the input side, where the decoder signals progress.
+                val index = codec.dequeueInputBuffer(if (references) 1000 else 0)
                 if (index >= 0) {
                     fed = true
                     val buffer = codec.getInputBuffer(index)!!
                     var size = if (syncStep < 0) -1 else extractor.readSampleData(buffer, 0)
                     while (previewMime != null && skipPicture(buffer, size, target) && !cancelled()) {
+                        discardedThrough=max(discardedThrough,extractor.sampleTime)
                         extractor.advance()
                         buffer.clear()
                         size = extractor.readSampleData(buffer, 0)
@@ -225,6 +237,8 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                         // never reads their (potentially 4K) output buffers.
                         val flags = if (preview && android.os.Build.VERSION.SDK_INT >= 34 && pts < target - 1000)
                             MediaCodec.BUFFER_FLAG_DECODE_ONLY else 0
+                        references=flags!=0 && sampleStepUs==0L
+                        if (references) discardedThrough=max(discardedThrough,pts)
                         codec.queueInputBuffer(index, 0, size, pts, flags)
                         if (syncStep == 0L) extractor.advance()
                         else {
@@ -234,7 +248,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                     }
                 }
             }
-            val index = codec.dequeueOutputBuffer(info, if (fed) 0 else 1000)
+            val index = codec.dequeueOutputBuffer(info, if (fed || references && !inputDone) 0 else 1000)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val f = codec.outputFormat
                 if (f.containsKey(MediaFormat.KEY_COLOR_TRANSFER))
@@ -312,7 +326,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
         }
         // The extractor may have advanced past a new request during a cancelled seek.
         if (cancelled()) {
-            interrupted = true
+            interruptedAt = target
             return null
         }
         return last?.let { it.copy(it.config!!, true) }

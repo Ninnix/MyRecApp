@@ -55,6 +55,8 @@ class CameraComposition(
     private var frameCopy: CameraFrameCopy? = null
     @Volatile private var closed = false
     private val inputs = mutableListOf<Input>()
+    private var incoming: Input?=null
+    private var onSwitch: (() -> Unit)?=null
     @Volatile var pairedFrames = 0L
         private set
     private val vertices =
@@ -325,6 +327,13 @@ class CameraComposition(
         return cameraProgram(vertex,fragment)
     }
 
+    // A single-lens handoff must not enter the paired-frame synchronizer.
+    // The old input remains the only source until the new sensor is live.
+    internal fun replaceInput(ready: () -> Unit) = call {
+        check(!planar && inputs.size==1 && incoming==null)
+        onSwitch=ready
+    }
+
     fun input(width: Int, height: Int, sensor: Int, front: Boolean, primaries: Int = 0,
         id: String="", realtime: Boolean=false,zoom: Double=1.0,maximumFps: Int=30): Surface =
         call {
@@ -353,12 +362,19 @@ class CameraComposition(
             val image = SurfaceTexture(names[0]).apply { setDefaultBufferSize(width, height) }
             val source =
                 Input(names[0], image, Surface(image), width, height, sensor, front, primaries,id,realtime,zoom,maximumFps)
-            inputs.add(source)
+            if (onSwitch!=null) incoming=source else inputs.add(source)
             image.setOnFrameAvailableListener(
                 {
-                    if (!closed && source in inputs)
+                    if (!closed && (source in inputs || source===incoming))
                         try {
+                            // A pending handoff still owns this texture until we latch again.
+                            if (source===incoming && source.frame.time!=Long.MIN_VALUE) takeOver(source)
                             image.updateTexImage()
+                            // The first two sensor frames can be two periods apart.
+                            if (source===incoming && source.receivedTimestamp==0L) {
+                                source.receivedTimestamp=image.timestamp
+                                return@setOnFrameAvailableListener
+                            }
                             val dataSpace=if (android.os.Build.VERSION.SDK_INT>=33) image.dataSpace else 0
                             receive(source,image.timestamp,dataSpace) { frame ->
                                 image.getTransformMatrix(frame.transform)
@@ -398,11 +414,34 @@ class CameraComposition(
         val m=frame.transform
         frame.reverseX=source.front && m[0]*m[5]-m[1]*m[4]>0
         if (frame.texture.name!=0) Matrix.setIdentityM(m,0)
+        if (source===incoming) {
+            // Lens pipelines can differ by one frame in latency. Give
+            // the outgoing sensor one more delivery to fill that interval.
+            if (encoderTimestamp!=Long.MIN_VALUE && encoder!=EGL14.EGL_NO_SURFACE &&
+                time-encoderTimestamp>1_500_000_000L/fps) return
+            takeOver(source)
+            return
+        }
         if (paired) {
             source.pending.addLast(frame)
             if (!pairFrames()) return
             pairedFrames++
         } else updateAssistance(source)
+        compose()
+        incoming?.let { if (it.frame.time!=Long.MIN_VALUE) takeOver(it) }
+    }
+
+    private fun takeOver(source: Input) {
+        release(inputs.set(0,source))
+        incoming=null
+        reserve=1.0; singleFraming=CameraFraming(); manualFraming=false
+        onSwitch?.invoke()
+        onSwitch=null
+        updateAssistance(source)
+        compose()
+    }
+
+    private fun compose() {
         if (!hdr) updateExposureMap()
         encodeFrame()
         render()
@@ -622,6 +661,13 @@ class CameraComposition(
 
     fun snapshot(index: Int,w: Int,h: Int)=readFrame(index,w,h)
     fun previewFrame(w: Int,h: Int)=readFrame(-1,w,h)
+    private var backgroundStamp=Long.MIN_VALUE
+    internal fun backgroundFrame(w: Int,h: Int)=call {
+        val stamp=inputs.maxOfOrNull { it.frame.time } ?: return@call null
+        if (stamp==backgroundStamp) return@call null
+        readFrame(-1,w,h)?.also { backgroundStamp=stamp }
+    }
+
     private fun readFrame(index: Int,w: Int,h: Int): Bitmap?=call {
         if (!hasFrame() || index>=inputs.size) return@call null
         if (frameSurface==EGL14.EGL_NO_SURFACE || frameWidth!=w || frameHeight!=h) {
@@ -731,7 +777,32 @@ class CameraComposition(
     }
 
     fun frameRate(maximum: Int) {
-        handler.post { inputs.singleOrNull()?.maximumFps=maximum }
+        handler.post {
+            inputs.singleOrNull()?.maximumFps=maximum
+            if (ticking && maximum!=60) {
+                vsync.removeFrameCallback(highRateTick)
+                ticking=false
+                if (waiting && !queued) present.run()
+            }
+        }
+    }
+
+    // Some encoders defer allocation until their first buffer. Submit only
+    // black during preparation, before any camera or microphone data is used.
+    internal fun prime(surface: Surface) = call {
+        if (closed || hdr || encoder!=EGL14.EGL_NO_SURFACE) return@call
+        val target=EGL14.eglCreateWindowSurface(display,config,surface,intArrayOf(EGL14.EGL_NONE),0)
+        if (target==EGL14.EGL_NO_SURFACE) return@call
+        try {
+            check(EGL14.eglMakeCurrent(display,target,target,context))
+            GLES20.glClearColor(0f,0f,0f,1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            EGLExt.eglPresentationTimeANDROID(display,target,System.nanoTime())
+            swap(target)
+        } finally {
+            EGL14.eglMakeCurrent(display,window,window,context)
+            EGL14.eglDestroySurface(display,target)
+        }
     }
 
     fun startRecording(recorder: CaptureRecorder, w: Int, h: Int, hint: Int) {
@@ -802,7 +873,22 @@ class CameraComposition(
     private var waiting=false
     private var newer=false
     private var nextPreview=0L
+    private var ticking=false
+    private var queued=false
+    private val highRateTick: android.view.Choreographer.FrameCallback=object : android.view.Choreographer.FrameCallback {
+        override fun doFrame(time: Long) {
+            ticking=!closed && !previewCovered && inputs.singleOrNull()?.maximumFps==60
+            if (ticking) vsync.postFrameCallback(this)
+            if (waiting && !queued && !closed) {
+                queued=true
+                val delay=(time+4_000_000L-System.nanoTime())/1_000_000L
+                handler.postDelayed(present,delay.coerceIn(0,4))
+            }
+        }
+    }
+
     private val present=Runnable {
+        queued=false
         waiting=false
         if (!closed && !previewCovered && hasFrame()) try {
             check(EGL14.eglMakeCurrent(display,window,window,context))
@@ -973,12 +1059,20 @@ class CameraComposition(
             EGLExt.eglPresentationTimeANDROID(display, target, timestamp)
         }
         val rate=inputs.singleOrNull()?.maximumFps
-        if (target===window && rate!=null && rate>=30) {
+        if (target===window && rate==60) {
+            // Stay subscribed while the 60 Hz stream is active. Registering
+            // after each draw can miss a vsync on 90 Hz panels.
+            waiting=true
+            if (!ticking) {
+                ticking=true
+                vsync.postFrameCallback(highRateTick)
+            }
+        } else if (target===window && rate==30) {
             waiting=true
             // A 30 Hz source often straddles the UI deadline on a 60 Hz
             // display. Keep the same phase across small delivery jitters.
             val delay=nextPreview-System.nanoTime()
-            if (rate==30 && delay in -7_000_000L..10_000_000L) {
+            if (delay in -7_000_000L..10_000_000L) {
                 nextPreview+=33_333_333L
                 handler.postDelayed(present,(delay/1_000_000L).coerceAtLeast(0))
             } else vsync.postFrameCallback(displayFrame)
@@ -994,22 +1088,33 @@ class CameraComposition(
 
     internal fun inputDataSpaces(): List<Int> = call { inputs.map { it.frame.dataSpace } }
 
+    private fun release(input: Input) {
+        input.image?.setOnFrameAvailableListener(null)
+        input.surface.release()
+        input.image?.release();input.pixels?.close()
+        input.exposureHistory?.close()
+        input.frames.forEach { it.texture.close() }
+        GLES20.glDeleteTextures(1, intArrayOf(input.texture), 0)
+    }
+
     fun clearInputs() = call {
         nextPreview=0L
+        backgroundStamp=Long.MIN_VALUE
+        newer=false
+        if (ticking) {
+            vsync.removeFrameCallback(highRateTick)
+            ticking=false
+        }
         if (waiting) {
             vsync.removeFrameCallback(displayFrame)
             handler.removeCallbacks(present)
+            queued=false
             waiting=false
         }
         frameCopy?.close();frameCopy=null
-        inputs.forEach {
-            it.image?.setOnFrameAvailableListener(null)
-            it.surface.release()
-            it.image?.release();it.pixels?.close()
-            it.exposureHistory?.close()
-            it.frames.forEach { frame -> frame.texture.close() }
-            GLES20.glDeleteTextures(1, intArrayOf(it.texture), 0)
-        }
+        incoming?.let(::release)
+        incoming=null; onSwitch=null
+        inputs.forEach(::release)
         inputs.clear(); reserve=1.0; singleFraming=CameraFraming(); manualFraming=false
     }
 

@@ -41,7 +41,7 @@ class PersonGpu(context: Context, private val mode:Int=0) : Closeable {
     }
     internal val processId get()=connection?.pid ?: 0
 
-    fun mask(bitmap: Bitmap): FloatArray? {
+    fun mask(bitmap: Bitmap, overlap: FutureTask<*>?=null): FloatArray? {
         if (unavailable || disabled) return null
         try {
             val state=connection ?: Connection().also {
@@ -93,6 +93,9 @@ class PersonGpu(context: Context, private val mode:Int=0) : Closeable {
             }
             Native.personInput(bitmap,pixels)
             val pending=request()
+            // The input is already copied. Use the waiting thread for the
+            // backdrop without queuing a second inference or another bitmap.
+            overlap?.run()
             val result=try { pending.get(500,TimeUnit.MILLISECONDS) }
                 catch (error: Exception) { pending.cancel(true);throw error }
             if (result.isEmpty()) { disabled=true;close();return null }

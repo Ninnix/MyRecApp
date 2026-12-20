@@ -15,6 +15,7 @@ import android.widget.*
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -1481,10 +1482,17 @@ class MainActivity : Activity() {
                 store.publishMedia(working,destination)
                 val imported=clips.map { clip -> clip.copy(path=File(destination,File(clip.path).name).absolutePath) }
                 // Build the first preview window while registration reads the original.
-                imported.firstOrNull { it.video && !it.photo }?.let { clip ->
-                    ui.post { if (!isDestroyed && !signal.isCanceled) mediaIndex.prepareImport(clip, signal) }
+                val first=imported.firstOrNull { it.video && !it.photo }
+                val lead=if (asProject && first!=null && shape!=null && maxOf(shape.first,shape.second)>=3840)
+                    CountDownLatch(1) else null
+                if (first!=null) ui.post {
+                    if (!isDestroyed && !signal.isCanceled) mediaIndex.prepareImport(first,signal,lead)
+                    else lead?.countDown()
                 }
                 if (!signal.isCanceled) for (clip in imported) store.registerMedia(projectId,clip.path)
+                // Give a cold 4K decoder a short head start before playback
+                // and the filmstrip compete for it. Never wait on the UI.
+                if (!signal.isCanceled) lead?.await(180,java.util.concurrent.TimeUnit.MILLISECONDS)
                 ui.post {
                     var saving=false
                     try {

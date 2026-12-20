@@ -69,7 +69,7 @@ class CaptureRecorder internal constructor(
     private val videoFile = CaptureSamples.video(file)
     private val audioFile = CaptureSamples.audio(file)
     internal val storedBytes get() = videoFile.length() + audioFile.length()
-    private val live=CaptureSamples.Live(file)
+    private val live=CaptureSamples.Live(file,cache)
     internal val remainingBytes get() = (storedBytes-live.bytes).coerceAtLeast(0)
     private var audio: CaptureAudio? = null
     private var worker: Thread? = null

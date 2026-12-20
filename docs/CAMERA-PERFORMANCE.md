@@ -1,10 +1,50 @@
 # Camera and playback checks on OnePlus 15
 
-Measured on 17 December 2026 using a OnePlus 15 (CPH2747, Android 17) with an
-isolated debug installation. The measurements below are short runs. Exposure,
-driver scheduling, refresh rate and temperature can change the results.
+These short runs used a OnePlus 15 (CPH2747, Android 17) and an isolated
+debug installation. Exposure, driver scheduling, refresh rate and temperature
+can change the results.
 
-## What to use while recording
+## Retest on 20 December 2026
+
+At 1080p30 SDR, ordinary switching now keeps the outgoing sensor live while
+the replacement starts. This needs an advertised camera pair and a driver
+that allows both sessions to overlap. Other combinations can still have a
+gap. The interval between saved frames measures continuity. The new view
+can take longer to appear after tapping the switch.
+
+| Two runs with four switches each | Longest preview interval | Longest saved interval |
+|---|---:|---:|
+| Ordinary front and rear | 44.5–55.1 ms | 38.7–38.9 ms |
+| Fast flip with both cameras already open | 56.0–78.1 ms | 37.3–66.5 ms |
+
+Neither ordinary run had a missing recording period. Fast flip had one
+missing period in the second run. It remains useful for changing views
+without waiting for a sensor to start.
+
+| Rear camera at 1080p SDR | Camera fps | Preview fps | MP4 fps | Editor fps |
+|---|---:|---:|---:|---:|
+| 24 | 24.00–24.01 | 23.96–23.98 | 24.01 | 24.13–24.20 |
+| 30 | 30.01 | 29.94–30.08 | 30.01 | 30.01–30.08 |
+| 60 | 60.01 | 59.83–60.07 | 60.01 | 59.92–60.15 |
+
+The two five-second 60 fps samples each had 300 preview updates. Individual
+preview intervals still reached 33.8 ms. The longest saved interval was
+16.8 ms. Frame counts can differ by one at the observation boundaries.
+
+The first take in each process began after the preview was ready. The first
+recorded frame arrived in 159–166 ms, including 25 ms polling. Across all
+six captures, saving took 117–146 ms and the stop handler took 0.8–1.5 ms.
+The largest difference between presented audio and video durations was
+0.1 ms. The rapid restart test decoded both ends of both recordings.
+
+With Auto Background, the portrait and landscape previews averaged
+30.0 fps before and during recording. The longest interval between preview
+updates was 67 ms. The longest interval in the four saved movies was
+33.8 ms. Hexagon ran inference while a CPU worker prepared the backdrop.
+The live preview can lower its working edge to 320 pixels. The recording
+keeps its existing mask resolution.
+
+## Earlier measurements from 17 December 2026
 
 For a front/rear cut without closing a camera, choose **Camera settings →
 Fast flip · Use both cameras** before recording. Use Swap to change the visible
@@ -24,10 +64,11 @@ or layout changes. The layout preview fell two frames short in one run.
 Preparing the pair initially left the last picture visible for 0.5–0.6 seconds.
 The longest UI interval during that setup fell from 150 ms to 17 ms.
 The [Camera2 concurrent camera sequence](https://developer.android.com/reference/android/hardware/camera2/CameraManager#getConcurrentCameraIds())
-requires closing configured cameras and opening both devices before configuring
-either session. MyRec keeps that operation outside an unpaused recording.
+for setting up a pair opens both devices before configuring either session.
+MyRec still asks for a pause to enter the full two-camera layout. An ordinary
+switch now tries the shorter overlap described above.
 
-## Frame rates and button latency
+### Frame rates and button latency
 
 Two consecutive runs with the selected preview timing gave the following
 ranges. All clips used the rear camera at 1080p SDR. The session stayed open

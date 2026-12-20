@@ -169,7 +169,32 @@ internal object CaptureSamples {
     // The sample journals double as a disk-backed queue. A permit is released
     // only after an entire sample is readable, so slow storage never holds
     // a codec buffer waiting for the other track or for MediaMuxer.
-    class Live(private val file: File) : Closeable {
+    class Live(private val file: File,private val cache: AudioCache) : Closeable {
+        private var packets=0
+        var delay: Int?=null
+            private set
+
+        // Measure the actual AAC priming on the mux thread while the take
+        // is running. Short takes and recovery can still use the sealed file.
+        fun audioPacket() {
+            if (++packets!=Mp4Audio.PREFIX/1024) return
+            delay=runCatching {
+                val probe=File.createTempFile("priming-", ".m4a")
+                try {
+                    Reader(audio(file)).use { input ->
+                        val output=MediaMuxer(probe.path,MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                        try {
+                            val track=output.addTrack(input.format)
+                            output.start()
+                            repeat(packets) { output.writeSampleData(track,checkNotNull(input.next()),input.info) }
+                            output.stop()
+                        } finally { output.release() }
+                    }
+                    Mp4Audio.delay(cache.head(probe.path,Mp4Audio.PREFIX))
+                } finally { probe.delete() }
+            }.getOrNull()
+        }
+
         val pictures=Semaphore(0)
         val sound=Semaphore(0)
         private val partial=File(file.path+".finalizing.mp4")
@@ -224,7 +249,7 @@ internal object CaptureSamples {
             }
             val duration=audio.videoDuration
             val skip=if (audio.lastAudio>=0) runCatching {
-                Mp4Audio.PREFIX+Mp4Audio.delay(cache.head(partial.path,12288))
+                Mp4Audio.PREFIX+(live?.delay ?: Mp4Audio.delay(cache.head(partial.path,12288)))
             }.getOrElse {
                 if (expectedDuration!=null) throw it
                 0
@@ -269,6 +294,7 @@ internal object CaptureSamples {
                         val input=checkNotNull(audio)
                         output.writeSampleData(audioTrack,samples,input.info)
                         lastAudio=input.info.presentationTimeUs
+                        live?.audioPacket()
                         live?.sound?.acquire()
                         samples=input.next()
                     } else {

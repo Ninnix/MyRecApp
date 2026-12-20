@@ -105,6 +105,7 @@ class CaptureAudio internal constructor(
             write(prefix,0,Mp4Audio.PREFIX)
             val pending=java.util.ArrayDeque<Block>()
             var pendingFrames=0
+            var endOfInput=false
             while (!abort) {
                 val block = queue.poll(10,TimeUnit.MILLISECONDS)
                 if (block!=null) { pending.addLast(block); pendingFrames+=block.pcm.size/2 }
@@ -113,9 +114,10 @@ class CaptureAudio internal constructor(
                     while (pendingFrames>24000) pendingFrames-=pending.removeFirst().pcm.size/2
                 } else while (pending.isNotEmpty()) {
                     val next=pending.removeFirst(); pendingFrames-=next.pcm.size/2
+                    if (clock.pastEnd(next.timestamp)) endOfInput=true
                     normalizer.process(next.pcm,next.timestamp,clock,if (finishAt>=0) finishAt else Long.MAX_VALUE,::write)
                 }
-                if (finishAt>=0 && (normalizer.nextFrame>=finishAt || System.nanoTime()>=finishDeadline)) {
+                if (finishAt>=0 && (endOfInput || normalizer.nextFrame>=finishAt || System.nanoTime()>=finishDeadline)) {
                     accepting=false
                     break
                 }

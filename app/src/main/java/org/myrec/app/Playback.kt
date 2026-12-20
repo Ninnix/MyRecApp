@@ -164,6 +164,7 @@ class Playback(
         val preparation = preparationEpoch
         val original = originalStabilization
         val live=playing && inspectionZoom<=1f
+        val dragging=scrubbing
         val ticket=generation
         val clip=if (live && previewProject==null && project===editor.project &&
             snapshot.transitions.none { position>=it.begin && position<=it.end } && snapshot.subtitleCues(position).isEmpty())
@@ -203,10 +204,12 @@ class Playback(
                     failedDirect=direct
                 }
                 closeDirect()
+                frames.retainPreviewFrames=!live
                 val bitmap = frames.render(snapshot, position, w, h,originalStabilization = original,preview=true)
                 val elapsed=(SystemClock.elapsedRealtimeNanos()-start)/1e6
                 ui.post {
-                    if (!closed && preparation==preparationEpoch && (!live || ticket==generation)) {
+                    if (!closed && preparation==preparationEpoch && (!live || ticket==generation) &&
+                        (!dragging || scrubbing && position==editor.cursor)) {
                         scrubImage = null
                         hideSurface()
                         onFrame(bitmap)
@@ -423,14 +426,19 @@ class Playback(
             scrubbing = true
             resumeAfterScrub = resume
         }
+        val previous=editor.cursor
         editor.cursor = t.coerceIn(0.0, editor.project.duration)
         val project = previewProject ?: editor.project
         val clip = project.clips.firstOrNull { it.video && it.contains(editor.cursor) }?.id
         ui.removeCallbacks(settle)
         if (quickPreview()) {
-            cancelPreparation()
-            pendingRender = null
-            ui.postDelayed(settle, 55)
+            // Keep decoding references during a fine adjustment. The
+            // preview above stays visible until the latest position is ready.
+            val fine=clip==scrubClip && abs(editor.cursor-previous)<=.08 && scrubCrop==null &&
+                max(project.width,project.height)>=3840
+            if (!fine || editor.cursor<previous) cancelPreparation()
+            pendingRender=null
+            if (fine) enqueue(project,editor.cursor) else ui.postDelayed(settle,55)
         } else {
             if (clip != scrubClip) cancelPreparation()
             enqueue(project, editor.cursor)
