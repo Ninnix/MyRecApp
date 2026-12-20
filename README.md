@@ -2,6 +2,12 @@
   <img src="docs/branding/myrec-icon.png" alt="MyRec hippopotamus" width="112">
 </p>
 
+<p align="center">
+  <a href="https://play.google.com/store/apps/details?id=org.myrec.app">
+    <img src="docs/google-play-badge.png" alt="Get it on Google Play" width="240">
+  </a>
+</p>
+
 # MyRec
 
 MyRec is a video recorder and editor for Android. Record a take, pause, change
@@ -125,10 +131,12 @@ the phone and audio. Existing projects and subtitles remain usable.
 
 ## Try it
 
-You need Android 9 or later and an ARM64 device. Download the APK from
-[release 0.1.13](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.13), install it, and
-allow camera and microphone access when you start recording. Open Projects to
-start a project, import video, or continue an existing recording.
+You need Android 9 or later and an ARM64 device. Install MyRec from
+[Google Play](https://play.google.com/store/apps/details?id=org.myrec.app)
+or download the APK from
+[release 0.1.13](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.13).
+Allow camera and microphone access when you start recording. Open Projects
+to start a project, import video, or continue an existing recording.
 
 The app is now named **MyRec**, with package `org.myrec.app`. It installs beside
 the earlier `org.yourec.app` build. Android keeps their private projects, settings,
