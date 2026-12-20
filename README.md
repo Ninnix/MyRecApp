@@ -183,7 +183,7 @@ The app has no advertising or analytics SDK. Recording, editing, audio
 processing, and transcription run locally. Model downloads contact GitHub,
 Hugging Face, and their delivery providers; they do not send recordings or
 transcripts. Import and sharing use Android's picker and the app you choose.
-Read the [privacy notes](PRIVACY.md).
+Read the [privacy policy](PRIVACY.md).
 
 ## Acknowledgements
 

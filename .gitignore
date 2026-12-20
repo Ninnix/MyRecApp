@@ -32,6 +32,7 @@ release.properties
 /PORTING.md
 
 /artifacts/
+/play-store/
 
 /scripts/research-*.py
 /scripts/research_metrics.py
