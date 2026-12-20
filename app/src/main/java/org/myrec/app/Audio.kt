@@ -96,12 +96,13 @@ class AudioCache(internal val root: File) {
     }
 
     private fun decode(path: String, target: File, limit: Long = Long.MAX_VALUE,
-                       cancelled: () -> Boolean = { false }, rawClock: Boolean = false, first: Long = 0) {
+                       cancelled: () -> Boolean = { false }, rawClock: Boolean = false, first: Long = 0,
+                       overview: PeakOverview? = null) {
         val file = File(path)
         RandomAccessFile(target,"rw").use { output ->
             output.setLength(0)
             Aiff.read(file)?.let {
-                it.decode(file,StereoPcm(output,first,limit,false),first,cancelled)
+                it.decode(file,StereoPcm(output,first,limit,false,overview),first,cancelled)
                 return
             }
             val end = if (rawClock) limit else min(limit,Mp4Audio.presentedDuration(file)?.let {
@@ -131,9 +132,11 @@ class AudioCache(internal val root: File) {
                     }
                 }.ifEmpty { all.take(1) }
             } finally { extractor.release() }
+            // Mixing stems needs the previous track, so keep the normal mixer for those files.
+            if (overview != null && audio.size != 1) throw IOException("A mixed waveform is required")
             for ((i,entry) in audio.withIndex()) {
                 val (track,info) = entry
-                val pcm = StereoPcm(output,first,end,i != 0)
+                val pcm = StereoPcm(output,first,end,i != 0,overview)
                 decodeTrack(path,track,pcm,first,info?.offset ?: 0.0,rawClock,cancelled)
             }
         }
@@ -179,10 +182,12 @@ class AudioCache(internal val root: File) {
             var mix = StereoMix(channels,format.integer(MediaFormat.KEY_CHANNEL_MASK))
             var started = false
             while (!outputDone) {
+                var fed = false
                 if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
                 if (!inputDone) {
-                    val index = codec.dequeueInputBuffer(10000)
+                    val index = codec.dequeueInputBuffer(0)
                     if (index >= 0) {
+                        fed = true
                         val buffer = codec.getInputBuffer(index)!!
                         val size = extractor.readSampleData(buffer, 0)
                         if (size < 0) {
@@ -200,7 +205,7 @@ class AudioCache(internal val root: File) {
                         }
                     }
                 }
-                when (val index = codec.dequeueOutputBuffer(info, 10000)) {
+                when (val index = codec.dequeueOutputBuffer(info, if (fed) 0 else 1000)) {
                     MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val f = codec.outputFormat
                         rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -246,6 +251,28 @@ class AudioCache(internal val root: File) {
             codec?.release()
             extractor.release()
         }
+    }
+
+    internal fun overview(path: String, duration: Double, cancelled: () -> Boolean,
+                          update: (FloatArray) -> Unit): FloatArray {
+        require(duration > 0 && duration <= 3600)
+        val key = SourceAudio.identity(File(path), cancelled)
+        val bins = ceil(duration * 100).toInt()
+        val saved = File(root, "$key-$bins-v1.peaks")
+        if (saved.length() == bins * 4L) {
+            val values = ByteBuffer.wrap(saved.readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+            return FloatArray(bins).also { values.get(it) }
+        }
+        val overview = PeakOverview(duration, update)
+        val temp = File(root, "peaks-${uid()}.partial")
+        try {
+            decode(path, temp, (duration * 48000).roundToLong(), cancelled, overview = overview)
+            val bytes = ByteBuffer.allocate(bins * 4).order(ByteOrder.LITTLE_ENDIAN)
+            bytes.asFloatBuffer().put(overview.peaks)
+            temp.writeBytes(bytes.array())
+            temp.renameTo(saved)
+            return overview.peaks
+        } finally { temp.delete() }
     }
 
     fun waveform(path: String, bins: Int = 1000): FloatArray {

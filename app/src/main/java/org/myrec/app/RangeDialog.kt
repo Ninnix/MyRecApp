@@ -1,6 +1,5 @@
 package org.myrec.app
 
-import android.app.AlertDialog
 import android.graphics.*
 import android.view.MotionEvent
 import android.view.View
@@ -9,16 +8,16 @@ import kotlin.math.*
 
 internal object RangeDialog {
     fun show(a: MainActivity, title: String, low: Double, high: Double, initial: Double, last: Double,
-             apply: (Double,Double) -> Unit): AlertDialog? {
+             apply: (Double,Double) -> Unit): EditorDialog? {
         val editor=a.editor
         val project=editor.project
         val step=1.0/project.fps
         if (high-low<step) { a.message("Choose at least one frame"); return null }
         val dp=a.resources.displayMetrics.density
-        val body=LinearLayout(a).apply { orientation=LinearLayout.VERTICAL; setPadding((16*dp).roundToInt(),0,(16*dp).roundToInt(),0) }
+        val body=LinearLayout(a).apply { orientation=LinearLayout.VERTICAL }
         val label=TextView(a)
-        val start=SeekBar(a)
-        val end=SeekBar(a)
+        val start=ReferenceSlider(a,dp)
+        val end=ReferenceSlider(a,dp)
         var from=initial.coerceIn(low,max(low,high-step))
         var to=last.coerceIn(min(from+step,high),high)
         fun tick(t: Double)=((t-low)/(high-low)*100000).roundToInt()
@@ -107,16 +106,11 @@ internal object RangeDialog {
         }
         strip.refresh()
         body.addView(TextView(a).apply { text="Drag the middle to move both edges. Tap Start or End to use the playhead." })
-        val dialog=AlertDialog.Builder(a).setTitle(title).setView(ScrollView(a).apply { addView(body) })
-            .setNegativeButton("Cancel",null).setPositiveButton("Apply",null).create()
-        dialog.show()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        return EditorDialog(a, title, "Apply", body) { dialog ->
             try {
                 check(editor.project===project) { "Project changed. Reopen the range." }
                 apply(from.coerceAtLeast(low),to.coerceAtMost(high))
-                dialog.dismiss()
-            } catch (e: Exception) { a.message(e.message ?: "Cannot edit this range") }
-        }
-        return dialog
+            } catch (e: Exception) { dialog.invalid(e.message ?: "Cannot edit this range") }
+        }.also { it.show() }
     }
 }

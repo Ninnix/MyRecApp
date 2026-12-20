@@ -11,6 +11,7 @@ import kotlin.math.*
 internal class StereoMix(private val channels: Int, mask: Int = 0) {
     private val left = FloatArray(channels)
     private val right = FloatArray(channels)
+    private var shorts = ShortArray(0)
 
     init {
         var layout = if (mask.countOneBits() == channels) mask else when (channels) {
@@ -47,6 +48,20 @@ internal class StereoMix(private val channels: Int, mask: Int = 0) {
     fun convert(input: ByteBuffer, bytes: Int, floating: Boolean): FloatArray {
         val frames = input.remaining() / (bytes * channels)
         val out = FloatArray(frames * 2)
+        if (!floating && bytes == 2 && channels <= 2) {
+            val count = frames * channels
+            if (shorts.size < count) shorts = ShortArray(count)
+            input.asShortBuffer().get(shorts, 0, count)
+            input.position(input.position() + count * 2)
+            if (channels == 2) {
+                for (i in out.indices) out[i] = shorts[i] / 32768f
+            } else for (i in 0 until frames) {
+                val value = shorts[i] / 32768f
+                out[i*2] = value
+                out[i*2+1] = value
+            }
+            return out
+        }
         for (i in 0 until frames) {
             var l = 0f
             var r = 0f
@@ -73,7 +88,8 @@ internal class StereoMix(private val channels: Int, mask: Int = 0) {
 // Decode one stem at a time. Accumulate in float without clipping until the
 // timeline mix, keeping working memory independent of movie length.
 internal class StereoPcm(private val file: RandomAccessFile, private val first: Long,
-                         private val end: Long, private val mix: Boolean) {
+                         private val end: Long, private val mix: Boolean,
+                         private val overview: PeakOverview? = null) {
     private val buffer = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
     private val previous = if (mix) ByteBuffer.allocate(buffer.capacity()).order(ByteOrder.LITTLE_ENDIAN) else null
     private var frame = first
@@ -115,6 +131,12 @@ internal class StereoPcm(private val file: RandomAccessFile, private val first: 
 
     fun append(samples: FloatArray) {
         if (samples.isEmpty()) return
+        if (overview != null) {
+            overview.add(samples, source, rate)
+            source += samples.size / 2
+            frame = source * 48000 / rate
+            return
+        }
         val next = source + samples.size/2
         while (!done) {
             val pos = frame*rate/48000.0
@@ -131,8 +153,34 @@ internal class StereoPcm(private val file: RandomAccessFile, private val first: 
     }
 
     fun finish() {
+        if (overview != null) return
         val last = min(end,(source*48000.0/rate).roundToLong())
         while (frame < last) put(l,r)
         flush()
+    }
+}
+
+// A source overview needs neither a 48 kHz resample nor a full PCM file.
+// The mixer still supplies processed waveforms and sub-10 ms detail.
+internal class PeakOverview(duration: Double, private val update: (FloatArray) -> Unit) {
+    val peaks = FloatArray(ceil(duration * 100).toInt())
+    private var next = 0L
+
+    fun add(samples: FloatArray, first: Long, rate: Int) {
+        var i = 0
+        while (i < samples.size) {
+            val bin = ((first + i / 2) * 100 / rate).toInt()
+            if (bin >= peaks.size) break
+            val end = min(samples.size.toLong(), (((bin + 1L) * rate + 99) / 100 - first) * 2).toInt()
+            if (bin < 0 || end <= i) { i += 2; continue }
+            var peak = peaks[bin]
+            while (i < end) peak = max(peak, abs(samples[i++]))
+            peaks[bin] = peak
+        }
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now >= next) {
+            update(peaks.copyOf())
+            next = now + 120
+        }
     }
 }

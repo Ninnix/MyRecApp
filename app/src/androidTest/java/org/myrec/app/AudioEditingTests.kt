@@ -18,6 +18,19 @@ object AudioEditingTests {
         test: (String, () -> Unit) -> Unit) {
         val root = File(a.cacheDir, "audio-editing-${uid()}").apply { mkdirs() }
         SoundtrackTests.run(instrumentation,root,test)
+        test("the source overview streams peaks and reloads them without a second decode") {
+            val file = File(root,"sample.aiff")
+            val cache = AudioCache(File(root,"overview"))
+            val duration = ProjectStore.inspect(file).sourceOut
+            var updates = 0
+            val peaks = cache.overview(file.path, duration, { false }) { updates++ }
+            check(updates > 0 && peaks.max() in .08f.. .1f)
+            check(cache.overview(file.path, duration, { false }) { error("Repeated decode") }.contentEquals(peaks))
+            check(cache.root.listFiles()!!.none { it.extension == "f32" })
+            val scan = PeakOverview(180.0) {}
+            scan.add(floatArrayOf(.2f, -.3f, .4f, -.5f), 120L * 44100 - 1, 44100)
+            check(scan.peaks[11999] == .3f && scan.peaks[12000] == .5f)
+        }
         test("processed waveform follows direct gain and fade edits at both detail levels") {
             val file=File(root,"sample.aiff")
             val clip=ProjectStore.inspect(file)

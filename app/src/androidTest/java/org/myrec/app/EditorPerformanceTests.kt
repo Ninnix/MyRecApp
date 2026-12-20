@@ -204,6 +204,42 @@ object EditorPerformanceTests {
             i.sendStatus(0,android.os.Bundle().apply { putString("stream","$message\n") })
             check(frames.size>=60 && (gap(frames) ?: Double.MAX_VALUE)<250) { message }
         }
+        test("drag reversals show the new clip synchronously and settle at full preview resolution") {
+            val photo = File(a.store.media, "scrub.png")
+            val green = Bitmap.createBitmap(160, 90, Bitmap.Config.ARGB_8888)
+            green.eraseColor(Color.GREEN)
+            photo.outputStream().use { green.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            green.recycle()
+            val clip = ProjectStore.inspect(source).apply { sourceOut = 2.0 }
+            val still = ProjectStore.inspect(photo).apply { start = clip.end }
+            main {
+                a.editor.load(Project(width=160, height=90, clips=mutableListOf(clip,still)))
+                a.editor.scale = 10.0
+                a.editorView.invalidate()
+            }
+            fun onPhoto(): Boolean {
+                val frame = a.editorView.bitmap ?: return false
+                return frame.getPixel(frame.width / 2, frame.height / 2) == Color.GREEN
+            }
+            until("Scrub preview did not warm up") {
+                a.playback.scrub(2.1)
+                val first = onPhoto()
+                a.playback.scrub(1.0)
+                first && !onPhoto()
+            }
+            main {
+                repeat(12) {
+                    a.playback.scrub(2.0)
+                    check(onPhoto())
+                    a.playback.scrub(1.35)
+                    check(!onPhoto())
+                }
+                a.playback.seek(2.25)
+            }
+            until("Released preview stayed at thumbnail resolution or showed a stale clip") {
+                a.editorView.bitmap?.width == 768 && onPhoto()
+            }
+        }
         test("a scrub burst keeps the newest cursor and renders the release position") {
             main {
                 a.editor.load(Project(name="Scrubbing",clips=mutableListOf(ProjectStore.inspect(source))))

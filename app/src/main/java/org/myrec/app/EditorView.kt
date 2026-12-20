@@ -35,7 +35,7 @@ class EditorView(
         set(value) {
             if (value==field) return
             field=value
-            preferVideoRate(if (value) editor.project.fps else 0)
+            updateFrameRate()
         }
     var fullscreen = false
     internal var remoteEditingConnected = false
@@ -107,6 +107,11 @@ class EditorView(
     private var downCursor = 0.0
     private var downSpan = 10.0
     private var scrubbing = false
+        set(value) {
+            if (value == field) return
+            field = value
+            updateFrameRate()
+        }
     private var downMoveOffset = 0.0
     private var chipScroll = 0f
     private var chipLimit = 0f
@@ -238,6 +243,10 @@ class EditorView(
     private fun scrubTime(x: Float): Double = if (editor.wholeProject)
         (x - timeline.left) / timeline.width() * downSpan
         else downCursor - (x - downX) / timeline.width() * downSpan
+
+    private fun updateFrameRate() {
+        preferVideoRate(if (scrubbing) 120 else if (playing) editor.project.fps else 0)
+    }
 
     private fun finishScrub(time: Double = editor.cursor) {
         if (!scrubbing) return
@@ -831,7 +840,7 @@ class EditorView(
             val interval = TimelineLayout.interval(editor.project, clip, !moving)
             if (interval.endInclusive - interval.start < .000001) continue
             if (interval.endInclusive < start || interval.start > start + span) continue
-            index.request(clip)
+            index.request(clip, start, span, playing)
             val left = xFor(interval.start)
             val right = xFor(interval.endInclusive)
             for (lane in slots[clip.id].orEmpty()) {
@@ -896,19 +905,18 @@ class EditorView(
                 } else {
                     val audioTop = top + 1
                     val mid = (audioTop + bottom) / 2
-                    val wave = index.waves[clip.path]
-                    val edited = wave==null || wave.isEmpty() || clip.rate!=1.0 || clip.pauses!=null || clip.fadeIn!=null || clip.fadeOut!=null || clip.censors.isNotEmpty() ||
+                    val wave = index.displayWave(clip.path)
+                    val edited = wave?.isEmpty()==true || clip.rate!=1.0 || clip.pauses!=null || clip.fadeIn!=null || clip.fadeOut!=null || clip.censors.isNotEmpty() ||
                         clip.effects.any { it.enabled && (it.kind in Effects.audio || it.kind in TimeEffects.kinds) }
                     p.color = cyan
                     p.strokeWidth = 0.8f
                     val gain = if (clip.gainDb<=-60f) 0f else 10f.pow(clip.gainDb / 20)
+                    val duration = indexedDuration(clip.path)
                     var x = max(left, segmentLeft)
                     while (x < min(right, segmentRight)) {
-                        val source =
-                            clip.sourceTime(start + (x - timeline.left) / timeline.width() * span)
                         val i =
                             if (wave != null && wave.isNotEmpty())
-                                (source / indexedDuration(clip.path) * wave.size)
+                                (clip.sourceTime(start + (x - timeline.left) / timeline.width() * span) / duration * wave.size)
                                     .toInt()
                                     .coerceIn(0, wave.size - 1)
                             else -1

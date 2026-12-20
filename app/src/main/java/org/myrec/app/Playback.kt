@@ -1,6 +1,10 @@
 package org.myrec.app
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.RectF
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.media.*
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +24,7 @@ class Playback(
     private val outputSurface: () -> Surface? = { null },
     private val onSurfaceFrame: (Surface, Long, SurfaceEdit) -> Unit = { _, _, _ -> },
     private val hideSurface: () -> Unit = {},
+    private val mediaIndex: MediaIndex? = null,
 ) {
     private val ui = Handler(Looper.getMainLooper())
     private val video = Executors.newSingleThreadExecutor()
@@ -30,6 +35,12 @@ class Playback(
     private var rendering = false
     private var pendingRender: Pair<Project, Double>? = null
     private var scrubbing = false
+    private var scrubImage: Bitmap? = null
+    private var copyAfterRender: ((Bitmap) -> Unit)? = null
+    private val scrubPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private var scrubClip: String? = null
+    private var scrubCrop: Effect? = null
+    private val settle = Runnable { if (scrubbing && !closed) refresh() }
     private var resumeAfterScrub: Double? = null
     private data class DirectKey(val surface: Surface, val path: String, val offset: Long, val width: Int, val height: Int)
     private var directDecoder: VideoDecoder? = null
@@ -126,7 +137,14 @@ class Playback(
         enqueue(project, editor.cursor)
     }
 
-    fun cancelPreparation() { preparationEpoch++ }
+    fun cancelPreparation() {
+        preparationEpoch++
+        copyAfterRender = null
+    }
+
+    internal fun copyFrame(image: Bitmap, copy: (Bitmap) -> Unit) {
+        if (scrubImage == null) copy(image) else copyAfterRender = copy
+    }
 
     private fun enqueue(project: Project, position: Double) {
         if (closed) return
@@ -189,8 +207,11 @@ class Playback(
                 val elapsed=(SystemClock.elapsedRealtimeNanos()-start)/1e6
                 ui.post {
                     if (!closed && preparation==preparationEpoch && (!live || ticket==generation)) {
+                        scrubImage = null
                         hideSurface()
                         onFrame(bitmap)
+                        copyAfterRender?.invoke(bitmap)
+                        copyAfterRender = null
                     } else bitmap.recycle()
                     if (live && playing && ticket==generation) {
                         val budget=1000.0/snapshot.fps.coerceIn(24,60)
@@ -324,6 +345,10 @@ class Playback(
     }
 
     fun pause() {
+        ui.removeCallbacks(settle)
+        scrubClip = null
+        scrubCrop = null
+        scrubImage = null
         scrubbing = false
         resumeAfterScrub = null
         playing = false
@@ -348,9 +373,46 @@ class Playback(
         pause()
         cancelPreparation()
         editor.cursor = t.coerceIn(0.0, editor.project.duration)
+        quickPreview()
         refresh()
         onTick()
         if (resume != null && editor.cursor < resume) play(resume)
+    }
+
+    private fun quickPreview(): Boolean {
+        val project = editor.project
+        if (closed || mediaIndex == null || previewProject != null || inspectionZoom > 1f) return false
+        val at = editor.cursor.coerceAtMost(max(0.0, Math.nextDown(project.duration)))
+        val clip = project.active(at).singleOrNull() ?: return false
+        if (clip.frozen != null || project.transitions.any { at in it.begin..it.end } ||
+            project.subtitleCues(at).isNotEmpty()) return false
+        val visual = clip.effects.filter { it.active(at - clip.start) && it.kind !in Effects.audio }
+        val crop = visual.singleOrNull()?.takeIf { it.kind == "Crop" && it.values["geometry"] == "source" }
+        if (visual.isNotEmpty() && crop == null) return false
+        val image = mediaIndex.scrubFrame(clip, at) ?: return false
+        if (image === scrubImage && clip.id == scrubClip && crop === scrubCrop && crop?.motion == null &&
+            crop?.parameters?.none { it.keyframes.isNotEmpty() } != false) return true
+        val edge = max(project.width, project.height)
+        val w = max(2, 256 * project.width / edge)
+        val h = max(2, 256 * project.height / edge)
+        val scale = min(w.toFloat() / image.width, h.toFloat() / image.height)
+        val x = (w - image.width * scale) / 2
+        val y = (h - image.height * scale) / 2
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(bitmap).apply {
+            drawColor(android.graphics.Color.BLACK)
+            if (crop == null) drawBitmap(image, null, RectF(x, y, w-x, h-y), scrubPaint)
+            else {
+                val transform = ArchiveGeometry.crop(crop.sampled(clip.sourceTime(at)), image.width.toDouble(),
+                    image.height.toDouble(), w.toDouble(), h.toDouble())
+                drawBitmap(image, Matrix().apply { setValues(transform.values()) }, scrubPaint)
+            }
+        }
+        scrubImage = image
+        scrubCrop = crop
+        hideSurface()
+        onFrame(bitmap)
+        return true
     }
 
     fun scrub(t: Double) {
@@ -362,7 +424,18 @@ class Playback(
             resumeAfterScrub = resume
         }
         editor.cursor = t.coerceIn(0.0, editor.project.duration)
-        enqueue(previewProject ?: editor.project, editor.cursor)
+        val project = previewProject ?: editor.project
+        val clip = project.clips.firstOrNull { it.video && it.contains(editor.cursor) }?.id
+        ui.removeCallbacks(settle)
+        if (quickPreview()) {
+            cancelPreparation()
+            pendingRender = null
+            ui.postDelayed(settle, 55)
+        } else {
+            if (clip != scrubClip) cancelPreparation()
+            enqueue(project, editor.cursor)
+        }
+        scrubClip = clip
         onTick()
     }
 

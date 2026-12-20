@@ -210,17 +210,16 @@ class TitleInspector(private val ui: InspectorUi, private val fx: Effect, privat
         }
         ui.add(parent,ui.action("Save as channel style","Bookmark",background=Color.TRANSPARENT) {
             val input=EditText(a).apply { hint="Style name";filters=arrayOf(InputFilter.LengthFilter(60)) }
-            android.app.AlertDialog.Builder(a).setTitle("Save card style").setView(input)
-                .setNegativeButton("Cancel",null).setPositiveButton("Save") { _,_ ->
-                    val name=input.text.toString().trim()
-                    if (name.isNotEmpty()) {
-                        val values=fx.values.filterKeys(TitleCard::appearance)
-                        val index=(0 until saved.length()).firstOrNull { saved.getJSONObject(it).getString("name")==name } ?: saved.length()
-                        saved.put(index,JSONObject().put("name",name).put("look",JSONObject(values)))
-                        prefs.edit().putString("title.cardStyles",saved.toString()).apply()
-                        rebuild()
-                    }
-                }.show()
+            EditorDialog(a, "Save card style", "Save", input, requireText = true) {
+                val name=input.text.toString().trim()
+                if (name.isNotEmpty()) {
+                    val values=fx.values.filterKeys(TitleCard::appearance)
+                    val index=(0 until saved.length()).firstOrNull { saved.getJSONObject(it).getString("name")==name } ?: saved.length()
+                    saved.put(index,JSONObject().put("name",name).put("look",JSONObject(values)))
+                    prefs.edit().putString("title.cardStyles",saved.toString()).apply()
+                    rebuild()
+                }
+            }.show()
         })
     }
     private fun timing(parent: LinearLayout) {
@@ -311,11 +310,9 @@ class TitleInspector(private val ui: InspectorUi, private val fx: Effect, privat
         }
         ui.add(parent, ui.action("Save as channel style", "Bookmark", background = Color.TRANSPARENT) {
             val input = EditText(a).apply { hint = "Style name"; filters = arrayOf(InputFilter.LengthFilter(60)) }
-            val dialog = android.app.AlertDialog.Builder(a).setTitle("Save channel style").setView(input)
-                .setNegativeButton("Cancel", null).setPositiveButton("Save", null).create()
-            dialog.setOnShowListener { dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            EditorDialog(a, "Save channel style", "Save", input, requireText = true) { dialog ->
                 val name = input.text.toString().trim()
-                if (name.isEmpty() || (0 until saved.length()).any { saved.getJSONObject(it).getString("name").equals(name, true) }) input.error = "Choose a unique style name"
+                if (name.isEmpty() || (0 until saved.length()).any { saved.getJSONObject(it).getString("name").equals(name, true) }) dialog.invalid("Choose a unique style name")
                 else {
                     val keys = TitleStyle.defaults.keys + listOf("gradientFirst", "gradientLast", "gradientAngle", "path", "fontName", "fontIndex")
                     val values = fx.values.filterKeys { it in keys }.toMutableMap()
@@ -325,9 +322,9 @@ class TitleInspector(private val ui: InspectorUi, private val fx: Effect, privat
                         values["path"] = target.path
                     }
                     saved.put(JSONObject().put("name", name).put("values", JSONObject(values)))
-                    prefs.edit().putString("title.styles", saved.toString()).apply(); dialog.dismiss(); rebuild()
+                    prefs.edit().putString("title.styles", saved.toString()).apply(); rebuild()
                 }
-            } }; dialog.show()
+            }.show()
         })
     }
     private fun fonts(parent: LinearLayout) {

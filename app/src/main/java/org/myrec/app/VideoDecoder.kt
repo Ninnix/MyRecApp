@@ -9,7 +9,8 @@ import kotlin.math.*
 
 class VideoDecoder(path: String, private val rawColor: Boolean = false, private val linear: Boolean = false,
     private val tenBit: Boolean = false, softwareOnly: Boolean = false, private val surface: Surface? = null,
-    surfaceAspect: Double = 0.0, private val depthId: Int? = null, depthIndex: Int = 0) : Closeable {
+    surfaceAspect: Double = 0.0, private val depthId: Int? = null, depthIndex: Int = 0,
+    private val preview: Boolean = false) : Closeable {
     private val mirrored = SourceMirror.enabled(path)
     private val extractor = MediaExtractor()
     private val codec: MediaCodec
@@ -19,7 +20,11 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
     private var outputDone = false
     private var lastTime = -1L
     private var lastRequest = -1L
+    private var lastWidth = 0
+    private var lastHeight = 0
     private var positioned = false
+    private var interrupted = false
+    private var syncStep = 0L
     private var lastDecodedTime = -1L
     private var surfaceTime = 0L
     private var last: Bitmap? = null
@@ -86,6 +91,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010,
             )
+        if (preview && !sourceHdr) format.setInteger(MediaFormat.KEY_OPERATING_RATE, 240)
         configuredFormat = format
         try {
             codec = VideoCodecs.decoder(format, softwareOnly)
@@ -98,6 +104,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                 codec.configure(format, surface, null, 0)
             } catch (e: IllegalArgumentException) {
                 if (surface != null) throw e
+                if (preview && !sourceHdr) format.setInteger(MediaFormat.KEY_OPERATING_RATE, -1)
                 format.setInteger(
                     MediaFormat.KEY_COLOR_FORMAT,
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible,
@@ -129,6 +136,20 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
         return bitmap?.let { it to lastTime / 1_000_000.0 }
     }
 
+    // Send only sync samples through one codec. Reopening or flushing it
+    // for every thumbnail makes a long movie take minutes to index.
+    internal fun keyframes(duration: Double, cancelled: () -> Boolean, emit: (Double, Bitmap) -> Unit) {
+        check(!positioned)
+        syncStep = max(250000L, (duration * 1e6 / 240).toLong())
+        var previous = -1L
+        while (!outputDone && !cancelled()) {
+            val image = frame(if (previous < 0) 0.0 else (previous + 2000) / 1e6, 160, 160, cancelled) ?: break
+            if (lastTime <= previous) { image.recycle(); break }
+            previous = lastTime
+            emit(lastTime / 1e6, image)
+        }
+    }
+
     private fun seek(target: Long) {
         extractor.seekTo(target, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
         if (!positioned) return
@@ -151,34 +172,49 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
     }
 
     fun frame(time: Double, width: Int, height: Int, cancelled: () -> Boolean = { false }): Bitmap? {
+        if (cancelled()) return null
         val target = (time.coerceAtLeast(0.0) * 1_000_000).toLong()
         // A 60 fps timeline can request the same 30 fps source frame twice.
         // We decoded the first frame at or after lastRequest. Every target
         // between that request and its timestamp selects the same picture.
-        if (last != null && lastRequest >= 0 && target in min(lastRequest, lastTime - 2)..(lastTime + 1000))
-            return last!!.copy(last!!.config!!, true)
+        if (last != null && lastRequest >= 0 && target in min(lastRequest, lastTime - 2)..(lastTime + 1000)) {
+            if (width == lastWidth && height == lastHeight) return last!!.copy(last!!.config!!, true)
+            seek(target)
+        }
         if (surfaceTime != 0L && target in lastTime - 100000..(lastTime + 1000)) return null
         val tolerance = if (surface == null) 2 else 100000
-        if (!positioned && target > 750000 ||
+        if (interrupted || !positioned && target > 750000 ||
             lastTime >= 0 && (target > lastTime + 750000 || target < lastTime - tolerance)) seek(target)
+        interrupted = false
         positioned = true
         val deadline = System.nanoTime() + 10_000_000_000L
         while (!outputDone && !cancelled() && System.nanoTime() < deadline) {
+            var fed = false
             if (!inputDone) {
                 val index = codec.dequeueInputBuffer(0)
                 if (index >= 0) {
+                    fed = true
                     val buffer = codec.getInputBuffer(index)!!
-                    val size = extractor.readSampleData(buffer, 0)
+                    val size = if (syncStep < 0) -1 else extractor.readSampleData(buffer, 0)
                     if (size < 0) {
                         codec.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputDone = true
                     } else {
-                        codec.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
-                        extractor.advance()
+                        val pts = extractor.sampleTime
+                        // Long GOPs still need reference pictures, but the preview
+                        // never reads their (potentially 4K) output buffers.
+                        val flags = if (preview && android.os.Build.VERSION.SDK_INT >= 34 && pts < target - 1000)
+                            MediaCodec.BUFFER_FLAG_DECODE_ONLY else 0
+                        codec.queueInputBuffer(index, 0, size, pts, flags)
+                        if (syncStep == 0L) extractor.advance()
+                        else {
+                            extractor.seekTo(pts + syncStep, MediaExtractor.SEEK_TO_NEXT_SYNC)
+                            if (extractor.sampleTime <= pts) syncStep = -1
+                        }
                     }
                 }
             }
-            val index = codec.dequeueOutputBuffer(info, 1000)
+            val index = codec.dequeueOutputBuffer(info, if (fed) 0 else 1000)
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 val f = codec.outputFormat
                 if (f.containsKey(MediaFormat.KEY_COLOR_TRANSFER))
@@ -243,6 +279,8 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                             last = if (mirrored) SourceMirror.flip(bitmap) else bitmap
                             lastTime = info.presentationTimeUs
                             lastRequest = target
+                            lastWidth = width
+                            lastHeight = height
                         } finally {
                             image.close()
                         }
@@ -251,6 +289,11 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                 codec.releaseOutputBuffer(index, false)
                 if (wanted) return last?.let { it.copy(it.config!!, true) }
             }
+        }
+        // The extractor may have advanced past a new request during a cancelled seek.
+        if (cancelled()) {
+            interrupted = true
+            return null
         }
         return last?.let { it.copy(it.config!!, true) }
     }

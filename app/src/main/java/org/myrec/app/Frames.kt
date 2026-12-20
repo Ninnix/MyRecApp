@@ -221,12 +221,13 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
     private var tenBit = false
     private var presentationFrame = 0L
     private var originalStabilization = false
-    private val decoders = linkedMapOf<String, VideoDecoder>()
+    private val decoders = LinkedHashMap<String, VideoDecoder>(4, .75f, true)
     private val failed = mutableSetOf<String>()
     private val photoPaths = mutableMapOf<String, Boolean>()
     private val photos = linkedMapOf<String, Bitmap>()
     private val overlayImages = OverlayImages()
     private var previewImages = false
+    private var simplePreview = false
     private var preserveHdr = false
     private val readers = linkedMapOf<String, MediaMetadataRetriever>()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
@@ -258,7 +259,7 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
                 val decoder =
                     decoders.getOrPut(key) {
                         if (decoders.size >= 4) decoders.remove(decoders.keys.first())?.close()
-                        VideoDecoder(path, rawColor, extended, tenBit)
+                        VideoDecoder(path, rawColor, extended, tenBit, preview = previewImages)
                     }
                 decoder.frame(time, width, height, cancelled)?.let { return it }
             } catch (e: Exception) {
@@ -304,6 +305,7 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
         // An ungraded cut can tone-map directly into the display bitmap in the decoder.
         val directPreview=preview && !keepLinear && active.size==1 && active.single().effects.none { it.enabled } &&
             project.transitions.none { t>=it.begin && t<=it.end } && project.subtitleCues(t).isEmpty()
+        simplePreview = directPreview
         val hasHdr = !directPreview && project.clips.any { it.video && WorkingColor.hdr(it.path) }
         extended = keepLinear || hasHdr || !directPreview && project.clips.any { it.video && it.effects.any { fx -> fx.enabled &&
             (ExistingEffects.modern(fx) && (fx.kind in ExistingEffects.noIntensity || fx.number("intensity",1f)>0 || fx.parameter("intensity")?.keyframes?.any { (it.value as? EffectValue.Number)?.value?.let { it>0 }==true }==true) || fx.kind == "Step Printing" || fx.kind == "Color LUTs" && fx.values["source"] in listOf("Apple Log", "Apple Log 2", "O-Log")) } }
@@ -438,7 +440,7 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
     private fun sequenceFrame(clip: Clip, effects: List<Effect>, source: Double, width: Int, height: Int, raw: Boolean): Bitmap? {
         val step = effects.firstOrNull { it.kind == "Step Printing" }
         if (step == null || clip.frozen != null || clip.photo) return frame(clip.path, source, width, height,
-            "${clip.path}:${clip.sourceIn}:${clip.start}", raw)
+            if (simplePreview) clip.path else "${clip.path}:${clip.sourceIn}:${clip.start}", raw)
         val original = clip.effects.first { it.id == step.id }
         val index = VideoFrameIndex.get(clip.path, onAnalysis)
         val times = index.block(source, original.phase?.origin ?: clip.sourceIn,

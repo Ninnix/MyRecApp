@@ -106,9 +106,9 @@ class MainActivity : Activity() {
     private var moviePermission: MovieRequest? = null
     internal var choices: PopupWindow? = null
         private set
-    internal var linkDialog: AlertDialog? = null
+    internal var linkDialog: EditorDialog? = null
         private set
-    internal var importDialog: AlertDialog? = null
+    internal var importDialog: EditorDialog? = null
         private set
     internal var lastMessage = ""
         private set
@@ -222,12 +222,13 @@ class MainActivity : Activity() {
                 },
                 onSurfaceFrame = direct::present,
                 hideSurface = direct::hide,
+                mediaIndex = mediaIndex,
             )
         panels = Panels(this)
         editorView.onScrub = playback::scrub
         editorView.onGainPreview = { playback.previewProject = it }
         editorView.onInspection = { if (!panels.isOpen) playback.inspect(it) }
-        editorView.onCopyFrame = ::copyFrame
+        editorView.onCopyFrame = { playback.copyFrame(it, ::copyFrame) }
         root.addView(editorView, FrameLayout.LayoutParams(-1, -1))
         editor.onChange = {
             saveProject()
@@ -364,16 +365,14 @@ class MainActivity : Activity() {
                         else {
                             val original = editor.project.duplicate()
                             val interval = plan.intersection!!
-                            linkDialog = AlertDialog.Builder(this).setTitle("Link shared interval?")
-                                .setMessage("Link the picture and sound between ${timeLabel(interval.start)} and ${timeLabel(interval.end)}? MyRec will split both clips at those points and leave the rest separate.")
-                                .setNegativeButton("Cancel", null)
-                                .setPositiveButton("Link intersection") { _, _ ->
-                                    try { editor.linkSelection(true, original) }
-                                    catch (e: Exception) { message(e.message ?: "Cannot link these parts") }
-                                }.create().also { dialog ->
-                                    dialog.setOnDismissListener { linkDialog = null }
-                                    dialog.show()
-                                }
+                            linkDialog = EditorDialog(this, "Link shared interval?", "Link intersection",
+                                message = "Link the picture and sound between ${timeLabel(interval.start)} and ${timeLabel(interval.end)}? MyRec will split both clips at those points and leave the rest separate.") {
+                                try { editor.linkSelection(true, original) }
+                                catch (e: Exception) { message(e.message ?: "Cannot link these parts") }
+                            }.also { dialog ->
+                                dialog.setOnDismissListener { linkDialog = null }
+                                dialog.show()
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -1420,9 +1419,9 @@ class MainActivity : Activity() {
             }
         }
         update()
-        importDialog = AlertDialog.Builder(this).setTitle("Import order").setView(scroll)
-            .setNegativeButton("Cancel", null).setPositiveButton(if (asProject) "Create project" else "Import") { _, _ -> start(ordered.toList()) }
-            .create().also { dialog -> dialog.setOnDismissListener { importDialog = null }; dialog.show() }
+        importDialog = EditorDialog(this, "Import order", if (asProject) "Create project" else "Import", scroll) {
+            start(ordered.toList())
+        }.also { dialog -> dialog.setOnDismissListener { importDialog = null }; dialog.show() }
     }
 
     private fun importBatch(uris: List<Uri>, target: MediaImport, asProject: Boolean = false) {

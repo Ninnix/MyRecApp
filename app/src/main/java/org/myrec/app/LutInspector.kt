@@ -1,6 +1,5 @@
 package org.myrec.app
 
-import android.app.AlertDialog
 import android.graphics.*
 import android.os.Handler
 import android.os.Looper
@@ -225,11 +224,9 @@ class LutInspector(private val ui: InspectorUi, private val fx: Effect, private 
     }
     private fun saveGrade() {
         val input = EditText(a).apply { setText(fx.values["name"] ?: CubeLut.title(fx.values["lut"] ?: "Natural")); setSelectAllOnFocus(true); filters = arrayOf(android.text.InputFilter.LengthFilter(60)) }
-        val dialog = AlertDialog.Builder(a).setTitle("Save grade").setView(input).setNegativeButton("Cancel", null).setPositiveButton("Save", null).create()
-        dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        EditorDialog(a, "Save grade", "Save", input, requireText = true) {
             val name = input.text.toString().trim()
-            if (name.isEmpty()) input.error = "Enter a grade name"
-            else {
+            if (name.isNotEmpty()) {
                 val values = fx.values.toMutableMap(); GradeModel.limits.keys.forEach { values[it] = value(it).toString() }
                 values["path"]?.let { path ->
                     val file = File(path); val library = File(a.toolLibraryDirectory, "luts").apply { mkdirs() }
@@ -237,9 +234,9 @@ class LutInspector(private val ui: InspectorUi, private val fx: Effect, private 
                     values["path"] = target.path
                 }
                 val entries = grades; entries.put(JSONObject().put("name", name).put("values", JSONObject(values)))
-                prefs.edit().putString("color.grades", entries.toString()).apply(); dialog.dismiss(); category = "Grades"; rebuild()
+                prefs.edit().putString("color.grades", entries.toString()).apply(); category = "Grades"; rebuild()
             }
-        } }; dialog.show()
+        }.show()
     }
     fun tick() {
         if (closed || a.playback.playing || abs(a.editor.cursor - thumbnailTime) < .05) return

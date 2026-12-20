@@ -14,12 +14,16 @@ import kotlin.math.min
 import kotlin.math.roundToLong
 
 class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit) {
+    private val scrub = ScrubFrames()
     private val worker = Executors.newFixedThreadPool(2)
     private val ui = Handler(Looper.getMainLooper())
     val thumbnails = mutableMapOf<String, List<Bitmap>>()
     val waves = mutableMapOf<String, FloatArray>()
+    private val loading = mutableMapOf<String, FloatArray>()
+    private val audio = Executors.newFixedThreadPool(2)
     val durations = mutableMapOf<String, Double>()
     private val requested = mutableSetOf<String>()
+    private val windows = mutableMapOf<String, Pair<Long, Int>>()
     private data class WaveTile(val id: String,val tile: Int,val detail: Boolean,val generation: Long)
     private val waveTiles=LinkedHashMap<WaveTile,FloatArray>(64,.75f,true)
     private val waveRequests=mutableSetOf<WaveTile>()
@@ -43,6 +47,8 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
     @Volatile private var editGeneration=1L
     @Volatile private var closed=false
 
+    fun displayWave(path: String) = waves[path] ?: loading[path]
+
     fun beginFilmstrip() { visibleFilm.clear() }
 
     fun endFilmstrip() {
@@ -54,6 +60,8 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
 
     fun editChanged(project: Project) {
         editGeneration++
+        scrub.reset()
+        windows.clear()
         waveTiles.clear()
         filmProject=null
         filmRequests.entries.removeAll { (key, work) ->
@@ -181,9 +189,50 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
         return null
     }
 
-    fun request(clip: Clip) {
+    internal fun scrubFrame(clip: Clip, at: Double): Bitmap? {
+        val time = clip.sourceTime(at)
+        if (!clip.photo) scrub.nearest(clip, time)?.let { return it }
+        val list = thumbnails[clip.path]?.takeIf { it.isNotEmpty() } ?: return null
+        val duration = durations[clip.path] ?: return null
+        if (clip.photo || duration <= 0) return list.first()
+        val index = (time * 12 / duration).roundToLong().coerceIn(0, list.lastIndex.toLong())
+        val sample = index * duration / 12
+        if (sample < clip.sourceIn || sample >= clip.sourceOut) return null
+        return list[index.toInt()]
+    }
+
+    private fun loadWave(path: String, duration: Double) {
+        if (closed) return
+        audio.execute {
+            val peaks = runCatching {
+                cache.overview(path, duration, { closed }) { partial ->
+                    ui.post { if (!closed) { loading[path] = partial; changed() } }
+                }
+            }.getOrElse {
+                if (!closed && duration in 0.001..60.0)
+                    runCatching { cache.waveform(path, ceil(duration * 100).toInt()) }.getOrDefault(FloatArray(0))
+                else FloatArray(0)
+            }
+            ui.post {
+                loading.remove(path)
+                if (!closed) { waves[path] = peaks; changed() }
+            }
+        }
+    }
+
+    fun request(clip: Clip, start: Double = clip.start, span: Double = clip.duration, playing: Boolean = false) {
+        if (closed) return
+        if (!playing && span <= 24 && clip.video && !clip.photo) {
+            val window = (start / 2).toLong() to ceil(span).toInt()
+            if (windows[clip.id] != window) {
+                val from = if (clip.duration <= 24) clip.sourceIn else clip.sourceTime(max(clip.start, start - 2))
+                val to = if (clip.duration <= 24) clip.sourceOut else clip.sourceTime(min(clip.end, start + span + 2))
+                if (scrub.warm(clip, from, min(to, from + 24))) windows[clip.id] = window
+            }
+        }
         if (!requested.add(clip.path)) return
         worker.execute {
+            if (closed) return@execute
             if (clip.photo) {
                 val image = try { PhotoSource.frame(clip.path, 192, 108) } catch (_: Exception) { null }
                 ui.post {
@@ -193,18 +242,28 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
                 return@execute
             }
             val reader = MediaMetadataRetriever()
-            var duration = clip.sourceOut
-            var hasAudio = clip.audio
+            var scheduled = false
             try {
                 reader.setDataSource(clip.path)
-                duration = Mp4Audio.presentedDuration(File(clip.path)) ?:
+                val duration = Mp4Audio.presentedDuration(File(clip.path)) ?:
                     (reader
                         .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                         ?.toDoubleOrNull() ?: 0.0) / 1000
-                hasAudio = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
-                val sourceDuration = duration
-                ui.post { durations[clip.path] = sourceDuration }
+                ui.post { durations[clip.path] = duration }
+                if (reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes") {
+                    loadWave(clip.path, duration)
+                    scheduled = true
+                }
                 if (clip.video) {
+                    if (duration > 6) {
+                        val indexed = runCatching {
+                            scrub.index(clip.path, duration, { closed }) { images ->
+                                thumbnails[clip.path] = images
+                                changed()
+                            }
+                        }.getOrDefault(false)
+                        if (indexed || closed) return@execute
+                    }
                     val hdr = WorkingColor.hdr(clip.path)
                     val decoder =
                         if (hdr || File(clip.path + ".primaries").isFile)
@@ -217,6 +276,7 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
                     val images = mutableListOf<Bitmap>()
                     try {
                         for (i in 0 until 12) {
+                            if (closed) break
                             val image =
                                 decoder?.frame(duration * i / 12, 144, 81)
                                     ?: SourceMirror.frame(
@@ -242,33 +302,31 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
                     }
                 }
             } catch (_: Exception) {
-                ui.post { changed() }
+                if (!scheduled && clip.audio && !clip.video && !closed) {
+                    val duration = runCatching { ProjectStore.inspect(File(clip.path)).sourceOut }.getOrNull()
+                    if (duration != null) {
+                        ui.post { durations[clip.path] = duration }
+                        loadWave(clip.path, duration)
+                        scheduled = true
+                    }
+                }
             } finally {
                 reader.release()
-            }
-            val waveform =
-                try {
-                    // Original-source 10 ms peaks also guide quiet-point selection after AV unlinking.
-                    if (hasAudio && duration <= 60 && clip.sourceIn == 0.0 && clip.sourceOut >= duration-.001)
-                        cache.waveform(clip.path, max(1, ceil(duration * 100).toInt())) else FloatArray(0)
-                } catch (_: Exception) {
-                    FloatArray(0)
-                }
-            ui.post {
-                waves[clip.path] = waveform
-                changed()
+                if (!scheduled) ui.post { waves[clip.path] = FloatArray(0); changed() }
             }
         }
     }
 
     fun close() {
         closed=true
+        scrub.close()
         filmRequests.values.forEach(FilmWork::cancel)
         filmRequests.clear()
         filmstrip.execute(::closeFilmRenderer)
         filmstrip.shutdown()
         filmFrames.values.forEach(Bitmap::recycle)
         filmFrames.clear()
+        audio.shutdownNow()
         detail.shutdownNow()
         worker.shutdown()
     }

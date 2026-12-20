@@ -106,10 +106,10 @@ object MediaEditingTest {
             val unit = bounds.width()/logical.width()
             return PointF(bounds.left+(x-logical.left)*unit,bounds.top+(y-logical.top)*unit)
         }
-        fun dialogSnapshot(dialog: android.app.AlertDialog,name: String) {
+        fun dialogSnapshot(dialog: EditorDialog,name: String) {
             val view=dialog.window!!.decorView
             check(view.isShown && view.width>0 && view.height>0)
-            check(dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).currentTextColor==Color.rgb(255,88,103)) { "Wrong dialog theme" }
+            check(dialog.confirm.currentTextColor==Color.rgb(255,88,103)) { "Wrong dialog theme" }
             val image=Bitmap.createBitmap(view.width,view.height,Bitmap.Config.ARGB_8888)
             view.draw(Canvas(image))
             File(folder,"$name-dialog.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG,100,it) }
@@ -123,6 +123,41 @@ object MediaEditingTest {
                     image.compress(Bitmap.CompressFormat.PNG, 100, it)
                 }
                 image.recycle()
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 29) test("project rename selects the name, rejects blanks and saves only on confirmation") {
+            val p = Project(name = "Morning light", clips = mutableListOf(ProjectStore.inspect(source)))
+            onMain { a.editor.load(p); a.panels.projects() }
+            fun open() {
+                Thread.sleep(450)
+                onMain { check(find(a.root, p.name)!!.performClick()) }
+                Thread.sleep(450)
+            }
+            fun dialog() = android.view.inspector.WindowInspector.getGlobalWindowViews().single {
+                find(it, "Rename project") != null
+            }
+            open()
+            onMain {
+                val root = dialog()
+                val name = find(root, p.name) as android.widget.EditText
+                check(name.hasFocus() && name.selectionStart == 0 && name.selectionEnd == p.name.length)
+                val save = find(root, "Save")!!
+                name.setText("   ")
+                check(!save.isEnabled)
+                name.setText("Discard")
+                check(save.isEnabled && find(root, "Cancel")!!.performClick())
+                check(a.editor.project.name == "Morning light")
+            }
+            open()
+            onMain {
+                val root = dialog()
+                (find(root, p.name) as android.widget.EditText).apply {
+                    setText("  Afternoon  ")
+                    onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_DONE)
+                }
+                check(a.editor.project.name == "Afternoon")
+                check(a.store.open(p.id).project.name == "Afternoon")
+                a.panels.close()
             }
         }
         for ((name, orientation) in listOf(
@@ -142,7 +177,7 @@ object MediaEditingTest {
             Thread.sleep(600)
             test("$name range editor moves the window, steps one frame and discards cancelled changes") {
                 var selection: ClosedFloatingPointRange<Double>?=null
-                lateinit var dialog: android.app.AlertDialog
+                lateinit var dialog: EditorDialog
                 fun open() {
                     onMain {
                         dialog=RangeDialog.show(a,"Range",0.0,5.0,1.0,3.0) { start,end ->
@@ -155,7 +190,7 @@ object MediaEditingTest {
                 onMain {
                     dialogSnapshot(dialog,"$name-range")
                     checkNotNull(find(dialog.window!!.decorView,"Start forward one frame")).performClick()
-                    dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+                    dialog.cancelButton.performClick()
                 }
                 instrumentation.waitForIdleSync()
                 check(selection==null)
@@ -170,7 +205,7 @@ object MediaEditingTest {
                         e.recycle()
                     }
                     checkNotNull(find(view,"Start forward one frame")).performClick()
-                    dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                    dialog.confirm.performClick()
                 }
                 val result=checkNotNull(selection)
                 check(result.start>1.5 && abs(result.endInclusive-result.start-2+1.0/a.editor.project.fps)<.00001)
@@ -338,11 +373,8 @@ object MediaEditingTest {
                     onMain {
                         val dialog = a.linkDialog ?: error("No link dialog")
                         if (label=="Cancel") dialogSnapshot(dialog,"$name-link")
-                        val button = if (label == "Cancel") android.app.AlertDialog.BUTTON_NEGATIVE
-                            else android.app.AlertDialog.BUTTON_POSITIVE
-                        check(dialog.getButton(button).performClick())
+                        check((if (label == "Cancel") dialog.cancelButton else dialog.confirm).performClick())
                     }
-                    // AlertDialog posts the click listener that commits the linked edit.
                     instrumentation.waitForIdleSync()
                 }
                 tap("link"); dialog("Cancel")
@@ -548,7 +580,7 @@ object MediaEditingTest {
                     dialogSnapshot(dialog,"order")
                     check(a.editor.project == before)
                     (find(dialog.window!!.decorView, "Move item 2 up") ?: error("No reorder control")).performClick()
-                    dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                    dialog.confirm.performClick()
                 }
                 val deadline = SystemClock.uptimeMillis() + 10000
                 while (a.editor.project.clips.size != 2 && SystemClock.uptimeMillis() < deadline) Thread.sleep(100)
@@ -584,7 +616,7 @@ object MediaEditingTest {
                 onMain {
                     val dialog=a.importDialog ?: error("Missing new project order review")
                     check(a.editor.project==edit)
-                    dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                    dialog.confirm.performClick()
                 }
                 val limit=SystemClock.uptimeMillis()+10000
                 while (a.editor.project.id==edit.id && SystemClock.uptimeMillis()<limit) Thread.sleep(100)
@@ -613,7 +645,7 @@ object MediaEditingTest {
             try {
                 onMain { a.importVideo() }
                 Thread.sleep(250)
-                onMain { checkNotNull(a.importDialog).getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick() }
+                onMain { checkNotNull(a.importDialog).confirm.performClick() }
                 val deadline=SystemClock.uptimeMillis()+10000
                 var finished=false
                 while (!finished && SystemClock.uptimeMillis()<deadline) {
@@ -704,12 +736,12 @@ object MediaEditingTest {
             onMain {
                 val dialog = a.voiceDraft!!.discardDialog ?: error("No discard confirmation")
                 dialogSnapshot(dialog,"discard")
-                dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE).performClick()
+                dialog.cancelButton.performClick()
             }
             onMain {
                 check(a.voiceDraft != null && file.exists() && a.editor.project == before)
                 (find(a.root, "Start over") ?: error("No Start over control")).performClick()
-                a.voiceDraft!!.discardDialog!!.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                a.voiceDraft!!.discardDialog!!.confirm.performClick()
             }
             onMain {
                 check(a.voiceDraft != null && PcmWave.duration(file) == null)
@@ -718,7 +750,7 @@ object MediaEditingTest {
             Thread.sleep(300)
             onMain {
                 (find(a.root, "Cancel") ?: error("No Cancel control")).performClick()
-                a.voiceDraft!!.discardDialog!!.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick()
+                a.voiceDraft!!.discardDialog!!.confirm.performClick()
             }
             onMain {}
             check(a.voiceDraft == null && !file.exists() && a.editor.project == before)

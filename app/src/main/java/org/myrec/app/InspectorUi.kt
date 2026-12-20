@@ -1,6 +1,5 @@
 package org.myrec.app
 
-import android.app.AlertDialog
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.text.InputType
@@ -111,12 +110,11 @@ class InspectorUi(val a: MainActivity, var scale: Float) {
     }
     fun number(title: String, low: Float, high: Float, initial: Float, changed: (Float) -> Unit) {
         val entry = EditText(a).apply { setText(initial.toString()); setSelectAllOnFocus(true); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED }
-        val dialog = AlertDialog.Builder(a).setTitle(title).setView(entry).setNegativeButton("Cancel", null).setPositiveButton("Done", null).create()
-        dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        EditorDialog(a, title, "Done", entry) { dialog ->
             val n = entry.text.toString().replace(',', '.').toFloatOrNull()
-            if (n == null || !n.isFinite() || n !in low..high) entry.error = "Enter a value from $low to $high"
-            else { changed(n); dialog.dismiss() }
-        } }; dialog.show()
+            if (n == null || !n.isFinite() || n !in low..high) dialog.invalid("Enter a value from $low to $high")
+            else changed(n)
+        }.show()
     }
     fun toggle(parent: LinearLayout, title: String, checked: Boolean, change: (Boolean) -> Unit) {
         val control = Switch(a).apply {
@@ -148,12 +146,11 @@ class InspectorUi(val a: MainActivity, var scale: Float) {
             channels[i] = (value * 255).roundToInt(); val color = Color.argb(channels[3], channels[0], channels[1], channels[2])
             sample.setBackgroundColor(color); hex.setText("#%08x".format(color))
         }
-        val dialog = AlertDialog.Builder(a).setTitle(title).setView(body).setNegativeButton("Cancel", null).setPositiveButton("Done", null).create()
-        dialog.setOnShowListener { dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+        EditorDialog(a, title, "Done", body, input = hex) { dialog ->
             val color = runCatching { Color.parseColor(hex.text.toString()) }.getOrNull()
-            if (color == null) hex.error = "Use #RRGGBB or #AARRGGBB"
-            else { change(if (allowAlpha) color else color or Color.BLACK); dialog.dismiss() }
-        } }; dialog.show()
+            if (color == null) dialog.invalid("Use #RRGGBB or #AARRGGBB")
+            else change(if (allowAlpha) color else color or Color.BLACK)
+        }.show()
     }
 
 }

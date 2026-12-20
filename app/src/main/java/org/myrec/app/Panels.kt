@@ -411,21 +411,18 @@ class Panels(private val a: MainActivity) {
                     setText(value(bar.progress / 1000f).toString())
                     setSelectAllOnFocus(true)
                 }
-            android.app.AlertDialog.Builder(a)
-                .setTitle(name.ifEmpty { "Value" })
-                .setView(input)
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Done") { _, _ ->
-                    input.text.toString().toFloatOrNull()?.coerceIn(lo, hi)?.let { number ->
-                        bar.progress = (position(number) * 1000).roundToInt()
-                        v.text = format(number)
-                        changed(number)
-                    }
+            EditorDialog(a, name.ifEmpty { "Value" }, "Done", input) { dialog ->
+                val number = input.text.toString().replace(',', '.').toFloatOrNull()?.takeIf { it.isFinite() }?.coerceIn(lo, hi)
+                if (number == null) dialog.invalid("Enter a number")
+                else {
+                    bar.progress = (position(number) * 1000).roundToInt()
+                    v.text = format(number)
+                    changed(number)
                 }
-                .show()
+            }.show()
         }
         if (help != null) l.setOnLongClickListener {
-            android.app.AlertDialog.Builder(a).setTitle(name).setMessage(help).setPositiveButton("Got it", null).show()
+            EditorDialog(a, name, "Got it", message = help, cancelLabel = null).show()
             true
         }
         bar.setOnSeekBarChangeListener(
@@ -520,7 +517,7 @@ class Panels(private val a: MainActivity) {
             changed(checked)
         }
         if (explanation!=null) card.setOnLongClickListener {
-            android.app.AlertDialog.Builder(a).setTitle(title).setMessage(explanation).setPositiveButton("Got it",null).show()
+            EditorDialog(a, title, "Got it", message = explanation, cancelLabel = null).show()
             true
         }
         return card
@@ -1174,11 +1171,7 @@ class Panels(private val a: MainActivity) {
 
     private fun privacy() {
         val message = a.assets.open("privacy.txt").bufferedReader().use { it.readText() }
-        android.app.AlertDialog.Builder(a)
-            .setTitle("Privacy policy")
-            .setMessage(message)
-            .setPositiveButton("Done", null)
-            .show()
+        EditorDialog(a, "Privacy policy", "Done", message = message, cancelLabel = null).show()
     }
 
     fun originals(project: Project) {
@@ -1424,28 +1417,23 @@ class Panels(private val a: MainActivity) {
                     ellipsize = android.text.TextUtils.TruncateAt.END
                 }
             fun rename() {
-                val input =
-                    EditText(a).apply {
-                        setSingleLine()
-                        setText(project.name)
-                        setSelectAllOnFocus(true)
-                    }
-                android.app.AlertDialog.Builder(a)
-                    .setTitle("Rename project")
-                    .setView(input)
-                    .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Save") { _, _ ->
-                        val value = input.text.toString().trim()
-                        if (value.isNotEmpty()) {
-                            try {
-                                if (!a.saveProject()) return@setPositiveButton
-                                a.store.rename(project, value)
-                                if (editor.project.id == project.id) editor.project.name = value
-                                projects()
-                            } catch (e: Exception) { a.message(e.message ?: "Cannot rename project") }
+                val input = EditText(a).apply {
+                    hint = "Project name"
+                    setSingleLine()
+                    setText(project.name)
+                    setSelectAllOnFocus(true)
+                }
+                EditorDialog(a, "Rename project", "Save", input, requireText = true) { dialog ->
+                    val value = input.text.toString().trim()
+                    try {
+                        if (!a.saveProject()) dialog.invalid("Cannot save the current project")
+                        else {
+                            a.store.rename(project, value)
+                            if (editor.project.id == project.id) editor.project.name = value
+                            projects()
                         }
-                    }
-                    .show()
+                    } catch (e: Exception) { dialog.invalid(e.message ?: "Cannot rename project") }
+                }.show()
             }
             if (!deleted) name.setOnClickListener { rename() }
             details.addView(name, LinearLayout.LayoutParams(0, px(42f), 1f))
@@ -2823,25 +2811,16 @@ class Panels(private val a: MainActivity) {
                         setText(timeLabel(base + if (start) fx.from else fx.to))
                         setSelectAllOnFocus(true)
                     }
-                android.app.AlertDialog.Builder(a)
-                    .setTitle(if (start) "Start" else "End")
-                    .setView(input)
-                    .setNegativeButton("Cancel", null)
-                    .setPositiveButton("Done") { _, _ ->
-                        val parts =
-                            input.text.toString().trim().split(':').mapNotNull {
-                                it.toDoubleOrNull()
-                            }
-                        if (parts.isNotEmpty()) {
-                            val time =
-                                (parts.fold(0.0) { sum, value -> sum * 60 + value } - base)
-                                    .coerceIn(0.0, length)
-                            if (start) fx.from = min(time, fx.to - .05)
-                            else fx.to = max(time, fx.from + .05)
-                            refresh()
-                        }
+                EditorDialog(a, if (start) "Start" else "End", "Done", input) { dialog ->
+                    val parts = input.text.toString().trim().split(':').map { it.toDoubleOrNull() }
+                    if (parts.any { it == null || !it.isFinite() }) dialog.invalid("Enter a time")
+                    else {
+                        val time = (parts.fold(0.0) { sum, value -> sum * 60 + value!! } - base).coerceIn(0.0, length)
+                        if (start) fx.from = min(time, fx.to - .05)
+                        else fx.to = max(time, fx.from + .05)
+                        refresh()
                     }
-                    .show()
+                }.show()
             }
             add(parent, bar, 25f)
         }
@@ -3193,9 +3172,8 @@ class Panels(private val a: MainActivity) {
                 contentDescription = "About RGB Offset"
                 setPadding(px(7f), px(7f), px(7f), px(7f))
                 setOnClickListener {
-                    android.app.AlertDialog.Builder(a).setTitle("RGB Offset")
-                        .setMessage("Drag each cross to shift its color layer. The center is the original registration. The outer ring moves a channel by 12% of the picture’s shorter side. Double-tap a pad to center that channel.\n\nFilm technique\nColor dye-transfer printing aligned three separate matrices to register the color image.")
-                        .setPositiveButton("Done", null).show()
+                    EditorDialog(a, "RGB Offset", "Done", cancelLabel = null,
+                        message = "Drag each cross to shift its color layer. The center is the original registration. The outer ring moves a channel by 12% of the picture’s shorter side. Double-tap a pad to center that channel.\n\nFilm technique\nColor dye-transfer printing aligned three separate matrices to register the color image.").show()
                 }
             }, LinearLayout.LayoutParams(px(28f), px(28f)))
             add(parent, line, 28f)
@@ -3285,15 +3263,10 @@ class Panels(private val a: MainActivity) {
                 Glyph(a, "Help", MUTED).apply {
                     contentDescription = "About ${fx.kind}"
                     setOnClickListener {
-                        android.app.AlertDialog.Builder(a)
-                            .setTitle(fx.kind)
-                            .setMessage(
-                                if (fx.kind == "Widescreen 1953")
-                                    "Cinema framing with horizontal flares from bright highlights."
-                                else "Mirrors repeated angular sections around the chosen center."
-                            )
-                            .setPositiveButton("OK", null)
-                            .show()
+                        EditorDialog(a, fx.kind, "OK", cancelLabel = null, message =
+                            if (fx.kind == "Widescreen 1953")
+                                "Cinema framing with horizontal flares from bright highlights."
+                            else "Mirrors repeated angular sections around the chosen center.").show()
                     }
                 }
             actions.addView(help, 1, LinearLayout.LayoutParams(px(25f), px(32f)))
@@ -3747,20 +3720,18 @@ class Panels(private val a: MainActivity) {
                 controls(listOf("intensity"))
                 hint(parent, "Hold a label for help")
                 button(parent, "Reset correction") {
-                    android.app.AlertDialog.Builder(a).setTitle("Reset this correction?")
-                        .setMessage(if (fx.motion != null) "Returns the selected animation endpoint to neutral."
-                            else "Returns all controls to neutral and removes their keyframes. Other effects are kept.")
-                        .setNegativeButton("Cancel", null)
-                        .setPositiveButton("Reset all adjustments") { _, _ ->
-                            val work = videoDraft
-                            if (work != null) work.reset(fx, editor.cursor)
-                            else {
-                                fx.values.clear(); fx.parameters.clear()
-                                fx.parameters.addAll(EffectContracts.parameters(fx.kind))
-                            }
-                            videoParameters(parent, fx, chain)
-                            renderDraft()
-                        }.show()
+                    EditorDialog(a, "Reset this correction?", "Reset all adjustments",
+                        message = if (fx.motion != null) "Returns the selected animation endpoint to neutral."
+                            else "Returns all controls to neutral and removes their keyframes. Other effects are kept.") {
+                        val work = videoDraft
+                        if (work != null) work.reset(fx, editor.cursor)
+                        else {
+                            fx.values.clear(); fx.parameters.clear()
+                            fx.parameters.addAll(EffectContracts.parameters(fx.kind))
+                        }
+                        videoParameters(parent, fx, chain)
+                        renderDraft()
+                    }.show()
                 }
             }
 
@@ -3860,15 +3831,14 @@ class Panels(private val a: MainActivity) {
                 button(parent,"Save palette",orange) {
                     val colors=sample() ?: return@button
                     val name=EditText(a).apply { hint="Palette name"; setSingleLine() }
-                    android.app.AlertDialog.Builder(a).setTitle("Save palette").setView(name)
-                        .setNegativeButton("Cancel",null).setPositiveButton("Save") { _,_ ->
-                            val key=name.text.toString().trim().take(64)
-                            if (key.isEmpty() || presets.contains("palette:$key")) a.message("Choose a new palette name")
-                            else {
-                                presets.edit().putString("palette:$key",colors).apply()
-                                saved(key,colors)
-                            }
-                        }.show()
+                    EditorDialog(a, "Save palette", "Save", name, requireText = true) { dialog ->
+                        val key=name.text.toString().trim().take(64)
+                        if (key.isEmpty() || presets.contains("palette:$key")) dialog.invalid("Choose a new palette name")
+                        else {
+                            presets.edit().putString("palette:$key",colors).apply()
+                            saved(key,colors)
+                        }
+                    }.show()
                 }
                 val lock=button(parent,if ("lockedColors" in fx.values) "Unlock palette" else "Lock palette",orange) {}
                 lock.setOnClickListener {
@@ -4847,10 +4817,11 @@ class Panels(private val a: MainActivity) {
                     setOnClickListener {
                         editor.cursor=phrase.time;renderDraft()
                         val input=EditText(a).apply { setText(phrase.text);setTextColor(Color.WHITE) }
-                        android.app.AlertDialog.Builder(a).setTitle("Correct subtitle").setView(input)
-                            .setNegativeButton("Cancel",null)
-                            .setNeutralButton("Remove") { _,_ -> work.remove(phrase.id);reviewSubtitles(work) }
-                            .setPositiveButton("Save") { _,_ -> work.correct(phrase.id,input.text.toString());reviewSubtitles(work) }.show()
+                        EditorDialog(a, "Correct subtitle", "Save", input,
+                            remove = { work.remove(phrase.id); reviewSubtitles(work) }) {
+                            work.correct(phrase.id, input.text.toString())
+                            reviewSubtitles(work)
+                        }.show()
                     }
                 }
             }
@@ -5001,8 +4972,10 @@ class Panels(private val a: MainActivity) {
             row.addView(label,LinearLayout.LayoutParams(0,px(48f),1f))
             val rename=text("Rename",9f,RED).apply { setOnClickListener {
                 val input=EditText(a).apply { setText(mark.mark.label);setTextColor(Color.WHITE) }
-                android.app.AlertDialog.Builder(a).setTitle("Bookmark label").setView(input).setNegativeButton("Cancel",null)
-                    .setPositiveButton("Save") { _,_ -> editor.renameBookmark(mark.id,input.text.toString());bookmarks() }.show()
+                EditorDialog(a, "Bookmark label", "Save", input) {
+                    editor.renameBookmark(mark.id, input.text.toString())
+                    bookmarks()
+                }.show()
             } }
             row.addView(rename,LinearLayout.LayoutParams(px(45f),px(44f)))
             row.addView(text("Delete",9f,RED).apply { setOnClickListener { editor.removeBookmark(mark.id);bookmarks() } },LinearLayout.LayoutParams(px(40f),px(44f)))

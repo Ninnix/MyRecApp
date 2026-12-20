@@ -360,18 +360,11 @@ internal class Teleprompter(
             sample.background = readerBackground(shade(), u.px(10f).toFloat())
         }
         val backgroundRow = u.disclosure("Background", false) {
-            PopupMenu(activity, shadeValue, Gravity.END).apply {
-                for ((index, label) in shades.withIndex()) menu.add(0, index, index, label).isChecked = index == shade()
-                menu.setGroupCheckable(0, true, true)
-                menu.getItem(shade()).isChecked = true
-                setOnMenuItemClickListener { item ->
-                    prefs.edit().putInt("promptShade", item.itemId).apply()
-                    shadeValue.text = shades[item.itemId]
-                    refresh()
-                    sampleStyle()
-                    true
-                }
-                show()
+            activity.choose("Background", shades, shade(), shadeValue) { index ->
+                prefs.edit().putInt("promptShade", index).apply()
+                shadeValue.text = shades[index]
+                refresh()
+                sampleStyle()
             }
         }
         backgroundRow.addView(shadeValue, 1, LayoutParams(-2, -1).apply { rightMargin = u.px(8f) })

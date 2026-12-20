@@ -20,6 +20,7 @@ class FrontLightColorPicker(a: MainActivity, initial: Int, scale: Float,
     private val tabs=u.column()
     private val content=u.column()
     private val swatch=View(a)
+    private val hexLabel=u.text("Hex color",11f)
     private val hex=EditText(a)
     private var color=initial or Color.BLACK
     private var tab="Grid"
@@ -44,7 +45,7 @@ class FrontLightColorPicker(a: MainActivity, initial: Int, scale: Float,
         swatch.background=u.shape(color,10f,Color.GRAY)
         swatch.contentDescription="Selected ${title.lowercase()}"
         values.addView(swatch,LinearLayout.LayoutParams(u.px(42f),u.px(42f)).apply { rightMargin=u.px(12f) })
-        values.addView(u.text("Hex color",11f),LinearLayout.LayoutParams(0,u.px(44f),1f))
+        values.addView(hexLabel,LinearLayout.LayoutParams(0,u.px(44f),1f))
         hex.apply {
             setTextColor(Color.WHITE); setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,u.px(12f).toFloat())
             background=u.shape(Color.rgb(44,44,46),8f); setPadding(u.px(10f),0,u.px(10f),0)
@@ -86,8 +87,10 @@ class FrontLightColorPicker(a: MainActivity, initial: Int, scale: Float,
     private fun applyHex() {
         val text=hex.text.toString().trim().removePrefix("#")
         val value=if (text.length==6 && text.all { it.digitToIntOrNull(16)!=null }) text.toIntOrNull(16) else null
-        if (value==null) hex.error="Use #RRGGBB"
-        else { hex.error=null; select(value or Color.BLACK) }
+        if (value==null) {
+            hexLabel.text="Use #RRGGBB"
+            hexLabel.setTextColor(Panels.RED)
+        } else select(value or Color.BLACK)
     }
 
     private fun select(value: Int) { color=value or Color.BLACK; update(); change(color) }
@@ -96,6 +99,8 @@ class FrontLightColorPicker(a: MainActivity, initial: Int, scale: Float,
         updating=true
         swatch.background=u.shape(color,10f,Color.GRAY)
         swatch.contentDescription="Selected front light color #%06X".format(color and 0xffffff)
+        hexLabel.text="Hex color"
+        hexLabel.setTextColor(Color.WHITE)
         hex.setText("#%06X".format(color and 0xffffff))
         for ((value,cell) in cells) {
             cell.isSelected=value==color

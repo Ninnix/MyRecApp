@@ -1,6 +1,5 @@
 package org.myrec.app
 
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.graphics.Color
@@ -16,7 +15,7 @@ internal class RemoteEditor(private val activity: MainActivity) {
     private var panelRevision = 0
     private var refresh: (() -> Unit)? = null
     private var error: String? = null
-    private var approval: AlertDialog? = null
+    private var approval: EditorDialog? = null
     private var pending: CompletableFuture<Boolean>? = null
     private var generation = 0
     private var starting = false
@@ -155,18 +154,18 @@ internal class RemoteEditor(private val activity: MainActivity) {
     private fun pair(attempt: Int, address: String, request: CompletableFuture<Boolean>) {
         if (generation != attempt || server == null || request.isDone) { request.complete(false); return }
         pending = request
-        approval = AlertDialog.Builder(activity).setTitle("Allow remote editing?")
-            .setMessage("$address wants to inspect and edit “${activity.editor.project.name}” and copies made during this session.")
-            .setPositiveButton("Allow") { _, _ ->
-                if (request.complete(true)) {
-                    peer = address
-                    closePanel()
-                    activity.editorView.remoteEditingConnected = true
-                }
+        approval = EditorDialog(activity, "Allow remote editing?", "Allow",
+            message = "$address wants to inspect and edit “${activity.editor.project.name}” and copies made during this session.",
+            cancelLabel = "Decline") {
+            if (request.complete(true)) {
+                peer = address
+                closePanel()
+                activity.editorView.remoteEditingConnected = true
             }
-            .setNegativeButton("Decline") { _, _ -> request.complete(false) }
-            .setOnCancelListener { request.complete(false) }
-            .show()
+        }.also { dialog ->
+            dialog.setOnCancelListener { request.complete(false) }
+            dialog.show()
+        }
     }
 
     fun stop(closePanel: Boolean = true) {

@@ -1,7 +1,6 @@
 package org.myrec.app
 
 import android.annotation.SuppressLint
-import android.app.AlertDialog
 import android.content.Context
 import android.media.*
 import android.os.Handler
@@ -25,7 +24,7 @@ class VoiceDraft(private val activity: MainActivity,
     private var recorder: AudioRecord? = null
     private var player: MediaPlayer? = null
     private var thread: Thread? = null
-    internal var discardDialog: AlertDialog? = null
+    internal var discardDialog: EditorDialog? = null
         private set
     @Volatile private var running = false
     @Volatile private var frames = 0L
@@ -112,16 +111,14 @@ class VoiceDraft(private val activity: MainActivity,
         pause()
         changed()
         if (!hasAudio) { if (leave) activity.panels.close(); return }
-        discardDialog = AlertDialog.Builder(activity).setTitle("Discard this recording?")
-            .setMessage("This discards all the takes in this voice recording.")
-            .setNegativeButton("Keep take", null)
-            .setPositiveButton("Discard") { _, _ ->
-                frames = 0; header(); changed()
-                if (leave) activity.panels.close()
-            }.create().also { dialog ->
-                dialog.setOnDismissListener { discardDialog = null }
-                dialog.show()
-            }
+        discardDialog = EditorDialog(activity, "Discard this recording?", "Discard",
+            message = "This discards all the takes in this voice recording.", cancelLabel = "Keep take") {
+            frames = 0; header(); changed()
+            if (leave) activity.panels.close()
+        }.also { dialog ->
+            dialog.setOnDismissListener { discardDialog = null }
+            dialog.show()
+        }
     }
 
     private fun start() {
