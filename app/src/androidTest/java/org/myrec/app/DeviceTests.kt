@@ -166,6 +166,7 @@ class DeviceTests : Instrumentation() {
                 suite == "capture-endurance" ||
                 suite == "capture-focus" ||
                 suite == "showcase" ||
+                suite == "camera-recovery" ||
                 suite == "camera-preview" ||
                 suite == "playback" ||
                 suite == "capture-controls" ||
@@ -2576,6 +2577,7 @@ class DeviceTests : Instrumentation() {
             else if (suite == "live-rotation") RecordingRotationTest.run(this, a, ::onMain, ::test)
             else if (suite == "playback")
                 PlaybackTest.run(this, a, currentProject, ::onMain, ::test)
+            else if (suite == "camera-recovery") CameraPreviewTest.recovery(a, ::onMain, ::test)
             else if (suite == "camera-preview") CameraPreviewTest.run(this, a, ::onMain, ::test)
             else ReferenceTests.run(this, a, ::onMain, ::test)
             finish(Activity.RESULT_OK, Bundle().apply { putString("stream", report.toString()) })

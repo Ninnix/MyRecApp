@@ -28,10 +28,12 @@ object HdrRecorder {
     fun planarSupported(chars: CameraCharacteristics,width: Int,height: Int): Boolean = android.os.Build.VERSION.SDK_INT>=33 &&
         chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(android.graphics.ImageFormat.YCBCR_P010)?.any { it.width==width && it.height==height }==true
 
-    fun supported(manager: CameraManager, id: String): Boolean {
-        if (Build.VERSION.SDK_INT < 33 || id.isEmpty()) return false
+    fun supported(manager: CameraManager, id: String): Boolean =
+        try { supported(manager.getCameraCharacteristics(id)) } catch (_: Exception) { false }
+
+    fun supported(chars: CameraCharacteristics?): Boolean {
+        if (Build.VERSION.SDK_INT < 33 || chars == null) return false
         return try {
-            val chars = manager.getCameraCharacteristics(id)
             if (
                 chars
                     .get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)

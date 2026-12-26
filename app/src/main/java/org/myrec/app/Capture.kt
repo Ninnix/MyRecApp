@@ -40,7 +40,11 @@ class Capture(
     internal val holdingPreview get() = heldPreview != null
     private val overlay = CaptureOverlay()
     private val manager = activity.getSystemService(CameraManager::class.java)
-    private val cameraPairs by lazy { CameraPairs(manager) }
+    @Volatile private var inventory = CameraInventory(manager)
+    private val cameraInfo get() = inventory.info
+    private val cameraPairs get() = inventory.pairs
+    private val lenses get() = inventory.lenses
+    internal var openDevice: (String, CameraDevice.StateCallback, Handler) -> Unit = manager::openCamera
     internal var previewTimeObserver: ((Long)->Unit)? = null
     @Volatile internal var sensorTimeObserver: ((String, Long) -> Unit)? = null
     internal fun setStabilization(enabled: Boolean) {
@@ -114,9 +118,9 @@ class Capture(
     private fun colorCameras(): List<String> =
         if (dualLayout==4) listOf(cameraId).filter(String::isNotEmpty) else selectedPair().orEmpty()
     private fun softwareHdrAvailable(ids: List<String>) = ids.isNotEmpty() &&
-        ids.all { SoftwareHdr.exposureSteps(manager.getCameraCharacteristics(it))<0 }
+        ids.all { SoftwareHdr.exposureSteps(cameraInfo.getValue(it))<0 }
     private fun softwareHdrStrength(ids: List<String>): Map<String,Float> =
-        if (softwareHdr) ids.associateWith { SoftwareHdr.strength(manager.getCameraCharacteristics(it)) } else emptyMap()
+        if (softwareHdr) ids.associateWith { SoftwareHdr.strength(cameraInfo.getValue(it)) } else emptyMap()
     private val hdrColor = HdrColor(activity)
     private fun protectExposure(id: String,chars: CameraCharacteristics): Int {
         if (softwareHdr) return SoftwareHdr.exposureSteps(chars)
@@ -127,7 +131,7 @@ class Capture(
     private fun applyCameraColor(renderer: CameraComposition,index: Int,id: String) {
         val profile=hdrColor.profile(id)
         val gain=if (hdrColor.matchesSdrResponse(id) && profile==1) {
-            val chars=manager.getCameraCharacteristics(id)
+            val chars=cameraInfo.getValue(id)
             val ev=chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toDouble() ?: 0.0
             2.0.pow(-ev*protectExposure(id,chars)).toFloat()
         } else 0f
@@ -152,7 +156,7 @@ class Capture(
     private var pendingStart = false
     private var previewSurface: Surface? = null
     private var cameraId = ""
-    private var lenses = emptyList<CameraLens>()
+    private var lastCamera = ""
     private var opening = false
     private var pendingSwitch: String? = null
     private var outgoing: CameraDevice?=null
@@ -444,6 +448,7 @@ class Capture(
     internal fun relayoutTeleprompter() = teleprompter.relayoutSettings()
 
     fun resumeCamera() {
+        if (closed) refreshCameras()
         closed = false
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
         updateLight()
@@ -470,15 +475,61 @@ class Capture(
                 PackageManager.PERMISSION_GRANTED
         )
             return
-        if (lenses.isEmpty()) lenses = CameraLenses.available(manager)
-        val ids = manager.cameraIdList
-        if (cameraId.isEmpty())
-            cameraId =
-                ids.firstOrNull {
-                    manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
-                        CameraCharacteristics.LENS_FACING_BACK
-                } ?: ids.firstOrNull() ?: return
-        open(cameraId)
+        val id = cameraId.ifEmpty { lastCamera }
+        if (id.isNotEmpty() && id !in cameraInfo) {
+            recoverCamera(id, 0)
+            return
+        }
+        val back = inventory.facing.entries.firstOrNull { it.value == CameraCharacteristics.LENS_FACING_BACK }
+        val next = id.ifEmpty { back?.key ?: cameraInfo.keys.firstOrNull() }
+        if (next != null) open(next) else recoverCamera("", 0)
+    }
+
+    private fun refreshCameras() {
+        if (opening || outgoing != null || dualCamera != null) return
+        val next = CameraInventory(manager)
+        if (device != null && (cameraId !in next.info || next.info.keys == cameraInfo.keys)) return
+        inventory = next
+        if (cameraId !in cameraInfo) cameraId = ""
+    }
+
+    private fun recoverCamera(id: String, attempt: Int) {
+        if (closed || !texture.isAvailable || dualLayout != 4) return
+        opening = false
+        pendingSwitch?.let {
+            pendingSwitch = null
+            open(it)
+            return
+        }
+        if (retrySwitch()) return
+        val generation = ++colorGeneration
+        releaseDevices()
+        startRequested = false
+        if (recording && !paused) {
+            pause()
+            activity.message("Camera disconnected. Recording paused.")
+        }
+        if (attempt >= 3) {
+            waitingForLens = false
+            releaseHeldPreview()
+            activity.message(if (recording) "Camera unavailable. Choose a camera or resume to retry."
+                else "Camera unavailable. Tap Record to retry or choose another camera.")
+            return
+        }
+        // A camera service restart can temporarily remove even a built-in lens.
+        // Give it time to return before falling back to another preview.
+        val side = if (front) CameraCharacteristics.LENS_FACING_FRONT else CameraCharacteristics.LENS_FACING_BACK
+        ui.postDelayed({
+            if (closed || generation != colorGeneration || !texture.isAvailable || dualLayout != 4) return@postDelayed
+            refreshCameras()
+            val next = if (attempt == 0) id.takeIf { inventory.facing[it] == side }
+                else CameraLenses.replacement(inventory.facing, id, side, lastCamera, recording, failed = attempt == 2)
+            if (next == null) recoverCamera(id, attempt + 1)
+            else {
+                if (next != id && id.isNotEmpty()) activity.message("Camera unavailable. Switching to ${cameraName(next)}.")
+                open(next, attempt + 1)
+            }
+        }, if (attempt == 1) 750L else 250L)
     }
 
     private fun lensState(chars: CameraCharacteristics) {
@@ -527,8 +578,8 @@ class Capture(
         return base
     }
 
-    internal val canFollowFace get() = activeCameraIds().any { CameraFaces.mode(manager.getCameraCharacteristics(it))!=CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF }
-    internal val horizonUsesRear get() = activeCameraIds().any { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK }
+    internal val canFollowFace get() = activeCameraIds().any { CameraFaces.mode(cameraInfo.getValue(it))!=CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF }
+    internal val horizonUsesRear get() = activeCameraIds().any { cameraInfo.getValue(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK }
     private fun activeCameraIds()=if (dualLayout!=4) selectedPair().orEmpty() else listOf(cameraId).filter { it.isNotEmpty() }
 
     private fun updateAssistance() {
@@ -559,7 +610,7 @@ class Capture(
                             val lens=cameraId
                             fun settle(attempt: Int) {
                                 if (closed || cameraId!=lens || faceFollowEnabled || manualCameraPan || assistZoomAnimator!=null) return
-                                val actual=latestResult?.let { CameraFaces.zoom(manager.getCameraCharacteristics(lens),it) }
+                                val actual=latestResult?.let { CameraFaces.zoom(cameraInfo.getValue(lens),it) }
                                 if (attempt<15 && actual!=null && abs(actual-zoom)>.005*zoom) { ui.postDelayed({ settle(attempt+1) },33); return }
                                 assistInputZoom=null; updateRequest()
                             }
@@ -585,7 +636,7 @@ class Capture(
         val pairs=cameraPairs.candidates
         val desired=dualIds ?: prefs.getString("dualPair",null)?.split('|')
         return desired?.takeIf { ids -> ids.size==2 && pairs.any { it.toSet()==ids.toSet() } }?.also { dualIds=it }
-            ?: pairs.firstOrNull()?.sortedBy { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT }?.also { dualIds=it }
+            ?: pairs.firstOrNull()?.sortedBy { cameraInfo.getValue(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT }?.also { dualIds=it }
     }
     private fun rememberLayout() {
         val g=composition?.layoutState() ?: geometry.copy()
@@ -695,23 +746,23 @@ class Capture(
         overlay.invalidate()
     }
 
-    private fun open(id: String) {
+    private fun open(id: String, attempt: Int = 0) {
         if (closed || opening) return
+        val chars = cameraInfo[id] ?: return recoverCamera(id, attempt)
         if (!texture.isAvailable) {
             cameraId = id
             return
         }
-        if (recording && hdr && !HdrRecorder.supported(manager, id)) {
+        if (recording && hdr && !HdrRecorder.supported(chars)) {
             ui.post { activity.message("This camera cannot record HDR") }
             return
         }
         opening = true
         cameraId = id
         try {
-            val chars = manager.getCameraCharacteristics(id)
             if (softwareHdr && SoftwareHdr.exposureSteps(chars)==0) softwareHdr=false
             lensState(chars)
-            if (hdr && !HdrRecorder.supported(manager, id)) {
+            if (hdr && !HdrRecorder.supported(chars)) {
                 colorGeneration++
                 composition?.close()
                 composition=null
@@ -739,15 +790,16 @@ class Capture(
                     ?: sizes.first()
             if (!recording && captureFps==60 && supportedRate(chars,60)==null)
                 prefs.edit().putInt("fps",30).apply()
-            val generation=colorGeneration
+            val generation=++colorGeneration
             val callback=object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
+                        if (generation != colorGeneration) { camera.close(); return }
                         opening = false
-                        if (closed || generation!=colorGeneration || !texture.isAvailable || dualLayout!=4 || pendingSwitch != null) {
+                        if (closed || !texture.isAvailable || dualLayout!=4 || pendingSwitch != null) {
                             camera.close()
                             val next=pendingSwitch
                             pendingSwitch=null
-                            if (!closed) ui.post { if (next!=null && dualLayout==4) open(next) else openDefault() }
+                            if (!closed && next!=null && dualLayout==4) open(next)
                             return
                         }
                         device = camera
@@ -757,39 +809,25 @@ class Capture(
                     override fun onDisconnected(camera: CameraDevice) {
                         camera.close()
                         if (generation!=colorGeneration || device!=null && device!==camera) return
-                        opening = false
-                        if (retrySwitch()) return
-                        device = null
-                        if (recording && !paused) {
-                            ui.post {
-                                pause()
-                                activity.message("Camera disconnected. Recording paused.")
-                            }
-                        }
+                        recoverCamera(id, attempt)
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         camera.close()
                         if (generation!=colorGeneration || device!=null && device!==camera) return
-                        opening = false
-                        if (retrySwitch()) return
-                        device = null
-                        ui.post {
-                            if (recording && !paused) {
-                                pause()
-                                activity.message("Camera unavailable. Recording paused.")
-                            } else activity.message("Camera unavailable ($error)")
-                        }
+                        android.util.Log.w("MyRec", "Camera $id failed ($error)")
+                        recoverCamera(id, if (error == ERROR_CAMERA_DISABLED) 3 else attempt)
                     }
                 }
             cameraHandler.post {
                 try {
-                    manager.openCamera(id, callback, ui)
+                    if (generation == colorGeneration && !closed) openDevice(id, callback, ui)
                 } catch (e: Exception) {
                     ui.post {
-                        opening=false
-                        if (!closed && generation!=colorGeneration) openDefault()
-                        else if (!closed && !retrySwitch()) activity.message(e.message ?: "Cannot open camera")
+                        if (generation == colorGeneration && !closed) {
+                            android.util.Log.w("MyRec", "Cannot open camera $id", e)
+                            recoverCamera(id, if (e is SecurityException) 3 else attempt)
+                        }
                     }
                 }
             }
@@ -822,7 +860,7 @@ class Capture(
             if (previous!=null) ui.postDelayed(switchTimeout,2000)
             waitingForLens = false
             transform()
-            val chars=manager.getCameraCharacteristics(cameraId)
+            val chars=cameraInfo.getValue(cameraId)
             composition!!.softwareHdr=softwareHdrStrength(listOf(cameraId))
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
             composition!!.midtones=if (galaxyA54 && !front && !hdr) .1f else 0f
@@ -837,7 +875,6 @@ class Capture(
             if (hdr) applyCameraColor(composition!!,0,cameraId)
             updateAssistance()
             recordingSurface?.let {
-                val chars = manager.getCameraCharacteristics(cameraId)
                 surfaces.add(
                     it.input(
                         captureSize.width,
@@ -865,6 +902,7 @@ class Capture(
                             return
                         }
                         session = s
+                        lastCamera = cameraId
                         recovery = CameraFocus.Recovery()
                         focusTrigger =
                             if (!manualFocus && (focusLocked || CameraFocus.singleShot(focusMode))) CaptureRequest.CONTROL_AF_TRIGGER_START
@@ -926,7 +964,7 @@ class Capture(
                             if (hdr)
                                 HdrRecorder.colorSpace(
                                     this,
-                                    manager.getCameraCharacteristics(cameraId),composition!!.inputFormat,
+                                    chars,composition!!.inputFormat,
                                 )
                         }
                 configureSession(camera,builder) { camera.createCaptureSession(config) }
@@ -966,7 +1004,7 @@ class Capture(
 
     internal fun setFrameRate(fps: Int) {
         if (recording || dualLayout!=4 || cameraId.isEmpty() || fps !in listOf(24,30,60)) return
-        val chars=manager.getCameraCharacteristics(cameraId)
+        val chars=cameraInfo.getValue(cameraId)
         val rate=supportedRate(chars,fps)
         if (rate==null) {
             activity.message("This camera cannot record $fps fps at this resolution")
@@ -998,7 +1036,7 @@ class Capture(
         val r = request ?: return
         try {
             r.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-            val characteristics=manager.getCameraCharacteristics(cameraId)
+            val characteristics=cameraInfo[cameraId] ?: return
             cameraFrameRate(characteristics)?.let { r.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
             val inputZoom=assistInputZoom ?: zoom
             val previous = previewFocus
@@ -1024,9 +1062,7 @@ class Capture(
                 if (
                     torch &&
                         !front &&
-                        manager
-                            .getCameraCharacteristics(cameraId)
-                            .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                        characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
                 )
                     CaptureRequest.FLASH_MODE_TORCH
                 else CaptureRequest.FLASH_MODE_OFF,
@@ -1036,9 +1072,7 @@ class Capture(
                 r.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,protectExposure(cameraId,characteristics))
             if (Build.VERSION.SDK_INT >= 30) r.set(CaptureRequest.CONTROL_ZOOM_RATIO, inputZoom)
             else
-                manager
-                    .getCameraCharacteristics(cameraId)
-                    .get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
                     ?.let { a ->
                         val w = (a.width() / inputZoom).toInt()
                         val h = (a.height() / inputZoom).toInt()
@@ -1161,12 +1195,7 @@ class Capture(
         val h = texture.height.toFloat()
         if (w == 0f || h == 0f) return
         val rotation = activity.windowManager.defaultDisplay.rotation
-        val chars =
-            try {
-                manager.getCameraCharacteristics(cameraId)
-            } catch (_: Exception) {
-                return
-            }
+        val chars = cameraInfo[cameraId] ?: return
         val sensor = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         recordingSurface?.rotate(
             CameraOrientation.correction(recordingOrientation, cameraOrientation()),
@@ -1687,6 +1716,7 @@ class Capture(
             return
         }
         if (!readyToRecord) {
+            openDefault()
             activity.message("Waiting for camera")
             return
         }
@@ -1784,14 +1814,14 @@ class Capture(
     }
 
     private fun nativeHdrReason(ids: List<String>): String? {
-        if (ids.isEmpty() || ids.any { !HdrRecorder.supported(manager,it) })
+        if (ids.isEmpty() || ids.any { !HdrRecorder.supported(cameraInfo[it]) })
             return "HDR recording is unavailable for this camera setup"
         HdrGraphics.support.reason?.let { return it }
         val fps=if (dualLayout==4) prefs.getInt("fps",30) else 30
         if (HlgEncoder.name(videoSize.width,videoSize.height,fps)==null)
             return "No ten-bit HEVC encoder supports this size and frame rate"
         if (HdrGraphics.support.planar && dualLayout==4 &&
-            !HdrRecorder.planarSupported(manager.getCameraCharacteristics(cameraId),captureSize.width,captureSize.height))
+            !HdrRecorder.planarSupported(cameraInfo.getValue(cameraId),captureSize.width,captureSize.height))
             return "This camera does not expose ten-bit P010 at the selected size"
         return null
     }
@@ -1960,7 +1990,7 @@ class Capture(
 
     private fun cameraOrientation(): Int {
         val sensor =
-            manager.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SENSOR_ORIENTATION)
+            cameraInfo[cameraId]?.get(CameraCharacteristics.SENSOR_ORIENTATION)
                 ?: 90
         return CameraOrientation.recording(
             sensor,
@@ -1989,6 +2019,7 @@ class Capture(
                     return
                 }
                 if (!readyToRecord) {
+                    openDefault()
                     activity.message("Waiting for camera. Recording remains paused.")
                     return
                 }
@@ -2146,7 +2177,11 @@ class Capture(
     }
 
     internal fun switchCamera(id: String, preset: Float? = null) {
-        if (recording && hdr && !HdrRecorder.supported(manager,id)) {
+        if (id !in cameraInfo) {
+            activity.message("This camera is unavailable")
+            return
+        }
+        if (recording && hdr && !HdrRecorder.supported(cameraInfo[id])) {
             activity.message("This camera cannot record HDR"); return
         }
         if (recording && softwareHdr && !softwareHdrAvailable(listOf(id))) {
@@ -2160,7 +2195,7 @@ class Capture(
             }
             val controlsChanged=torch || focusLocked || zoom!=1f
             cameraId = id
-            lensState(manager.getCameraCharacteristics(id))
+            lensState(cameraInfo.getValue(id))
             dualSwapped = id==pair[1]
             composition?.layout(dualLayout,dualSwapped)
             if (controlsChanged) updateRequest() else updateAssistance()
@@ -2226,10 +2261,10 @@ class Capture(
         }
         if (softwareHdr && !softwareHdrAvailable(pair)) softwareHdr=false
         if (cameraId !in pair) cameraId = pair[0]
-        lensState(manager.getCameraCharacteristics(cameraId))
+        val chars = cameraInfo.getValue(cameraId)
+        lensState(chars)
         val sizes =
-            manager
-                .getCameraCharacteristics(cameraId)
+            chars
                 .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?.getOutputSizes(MediaRecorder::class.java)
                 ?.toList()
@@ -2250,6 +2285,7 @@ class Capture(
                 cameraHandler,
                 composition!!,
                 pair,
+                pair.map { cameraInfo.getValue(it) },
                 cameraPairs.advertised.none { it.toSet()==pair.toSet() },
                 sensorTimeObserver,
                 hdr,
@@ -2317,7 +2353,7 @@ class Capture(
     }
 
     private fun cameraName(id: String)=lenses.firstOrNull { it.id==id && it.zoom==1f }?.name
-        ?: (if (manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT) "Front camera " else "Rear camera ")+id
+        ?: (if (cameraInfo.getValue(id).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT) "Front camera " else "Rear camera ")+id
 
     internal fun selectDualCamera(slot: Int,id: String) {
         if (recording && !paused) return
@@ -2326,7 +2362,7 @@ class Capture(
         val candidates=cameraPairs.candidates.filter { id in it }
         val next=candidates.firstOrNull { other in it && other!=id } ?: candidates.firstOrNull { it.toSet()==current.toSet() } ?: candidates.firstOrNull() ?: return
         if (recording && !cameraPairs.confirmed(next)) { activity.message("Try this camera pair before starting a take"); return }
-        if (hdr && next.any { !HdrRecorder.supported(manager,it) }) { activity.message("This camera combination does not support HDR"); return }
+        if (hdr && next.any { !HdrRecorder.supported(cameraInfo[it]) }) { activity.message("This camera combination does not support HDR"); return }
         if (recording && softwareHdr && !softwareHdrAvailable(next)) {
             activity.message("This camera pair cannot protect highlights in Software HDR"); return
         }
@@ -2380,14 +2416,19 @@ class Capture(
     }
 
     private fun cameras() {
-        lenses = CameraLenses.available(manager)
+        refreshCameras()
+        val choices = lenses
+        if (choices.isEmpty()) {
+            activity.message("Camera unavailable. Tap Record to retry.")
+            return
+        }
         activity.choose(
             "Camera",
-            lenses.map { it.name },
-            CameraLenses.selected(lenses, cameraId, zoom),
+            choices.map { it.name },
+            CameraLenses.selected(choices, cameraId, zoom),
         ) { i ->
-            val lens = lenses[i]
-            if (lens.id == cameraId) setZoom(lens.zoom, true)
+            val lens = choices[i]
+            if (lens.id == cameraId && readyToRecord) setZoom(lens.zoom, true)
             else switchCamera(lens.id, lens.zoom.takeIf { it != 1f })
         }
     }
@@ -2615,7 +2656,7 @@ class Capture(
                 (this as Switch).thumbTintList = android.content.res.ColorStateList.valueOf(cyan)
             }
             if (dualLayout==4 && pair!=null && pair.map {
-                    manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)
+                    cameraInfo.getValue(it).get(CameraCharacteristics.LENS_FACING)
                 }.toSet()==setOf(CameraCharacteristics.LENS_FACING_FRONT,CameraCharacteristics.LENS_FACING_BACK)) {
                 u.add(camerasColumn,u.disclosure("Fast flip · Use both cameras",false) {
                     setDualLayout(SOLO_LAYOUT)
@@ -2658,7 +2699,7 @@ class Capture(
                 }, LinearLayout.LayoutParams(0, u.px(34f), 1f))
             }
             u.add(assistsColumn, colors)
-            if (!softwareHdr && dualLayout==4 && cameraId.isNotEmpty() && highlightStep(manager.getCameraCharacteristics(cameraId))<0) {
+            if (!softwareHdr && dualLayout==4 && cameraId.isNotEmpty() && highlightStep(cameraInfo.getValue(cameraId))<0) {
                 val key=if (hdr) "protectHdrHighlights.$cameraId" else "protectHighlights"
                 u.toggle(assistsColumn,if (hdr) "Protect HDR highlights" else "Protect highlights in SDR",prefs.getBoolean(key,hdr && hdrColor.protectsHighlights(cameraId))) { enabled ->
                     prefs.edit().putBoolean(key,enabled).apply()
@@ -2733,7 +2774,7 @@ class Capture(
                 1 ->
                     if (recording) activity.message("Stop recording to change frame rate")
                     else if (dualLayout==4 && cameraId.isNotEmpty()) {
-                        val chars=manager.getCameraCharacteristics(cameraId)
+                        val chars=cameraInfo.getValue(cameraId)
                         val rates=listOf(24,30,60).filter { supportedRate(chars,it)!=null }
                         if (rates.isNotEmpty())
                             activity.choose("Frame rate",rates.map { "$it fps" }) { setFrameRate(rates[it]) }
@@ -2858,7 +2899,7 @@ class Capture(
         val measurement=if (previous==null) trackedBounds+1f else Native.trackSubject(previous,current,trackedBounds)
         if (measurement!=null && measurement[4]>.6f) {
             trackedBounds=measurement.copyOfRange(0,4)
-            val actual=latestResult?.let { CameraFaces.zoom(manager.getCameraCharacteristics(cameraId),it) } ?: zoom.toDouble()
+            val actual=latestResult?.let { result -> cameraInfo[cameraId]?.let { CameraFaces.zoom(it,result) } } ?: zoom.toDouble()
             val time=System.nanoTime()/1e9
             val box=trackedBounds.copyOf()
             ui.post {
@@ -3214,6 +3255,8 @@ class Capture(
     }
 
     private fun closeCamera(keepPreview: Boolean=false) {
+        opening=false
+        pendingSwitch=null
         startRequested=false
         discardEncoders()
         previewFocus = null
@@ -4107,13 +4150,10 @@ class Capture(
                             val facing =
                                 if (front) CameraCharacteristics.LENS_FACING_BACK
                                 else CameraCharacteristics.LENS_FACING_FRONT
-                            manager.cameraIdList
-                                .firstOrNull {
-                                    manager
-                                        .getCameraCharacteristics(it)
-                                        .get(CameraCharacteristics.LENS_FACING) == facing
-                                }
-                                ?.let { switchCamera(it) }
+                            if (facing !in inventory.facing.values) refreshCameras()
+                            val target = inventory.facing.entries.firstOrNull { it.value == facing }
+                            if (target != null) switchCamera(target.key)
+                            else activity.message("This camera is unavailable")
                         }
                         "zoom" -> zoomMenu = !zoomMenu
                         "zoomTime" -> {

@@ -8,8 +8,98 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.view.TextureView
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 object CameraPreviewTest {
+    fun recovery(a: MainActivity, main: (() -> Unit) -> Unit, test: (String, () -> Unit) -> Unit) {
+        val cameras = CameraInventory(a.getSystemService(CameraManager::class.java))
+        val front = cameras.facing.entries.first { it.value == CameraCharacteristics.LENS_FACING_FRONT }.key
+        val rear = cameras.facing.entries.first { it.value == CameraCharacteristics.LENS_FACING_BACK }.key
+        lateinit var capture: Capture
+        val sensor = AtomicReference<String>()
+        val frames = AtomicInteger()
+        main {
+            a.showCapture()
+            capture = (0 until a.root.childCount).map { a.root.getChildAt(it) }.filterIsInstance<Capture>().single()
+            capture.sensorTimeObserver = { id, _ -> sensor.set(id) }
+            capture.previewTimeObserver = { frames.incrementAndGet() }
+        }
+        fun preview(id: String) {
+            val deadline = android.os.SystemClock.uptimeMillis() + 8000
+            var start: Int? = null
+            while (android.os.SystemClock.uptimeMillis() < deadline) {
+                var ready = false
+                main { ready = capture.readyToRecord && sensor.get() == id && !capture.holdingPreview }
+                if (ready) {
+                    if (start == null) start = frames.get()
+                    if (frames.get() >= start + 3) return
+                }
+                Thread.sleep(30)
+            }
+            error("No live preview from $id, last sensor ${sensor.get()}")
+        }
+        val open = capture.openDevice
+        try {
+            preview(rear)
+            test("front preview recovers after Camera2 reports an unknown device") {
+                val attempts = AtomicInteger()
+                main {
+                    capture.openDevice = { id, callback, handler ->
+                        if (id == front && attempts.incrementAndGet() <= 2)
+                            throw IllegalArgumentException("Unable to retrieve camera characteristics for unknown device $id")
+                        open(id, callback, handler)
+                    }
+                    capture.switchCamera(front)
+                }
+                preview(front)
+                check(attempts.get() == 3)
+            }
+            test("a persistently unavailable front camera returns to a working preview") {
+                val failures = AtomicInteger()
+                main { capture.switchCamera(rear) }
+                preview(rear)
+                main {
+                    sensor.set(null)
+                    capture.openDevice = { id, callback, handler ->
+                        if (id == front) {
+                            failures.incrementAndGet()
+                            throw IllegalArgumentException("Unknown camera $id")
+                        }
+                        open(id, callback, handler)
+                    }
+                    capture.switchCamera(front)
+                }
+                preview(CameraLenses.replacement(cameras.facing, front, CameraCharacteristics.LENS_FACING_FRONT,
+                    rear, false, true)!!)
+                check(failures.get() in 3..4)
+            }
+            test("leaving capture cancels a pending camera retry") {
+                val attempts = AtomicInteger()
+                main {
+                    capture.suspendCamera()
+                    capture.openDevice = { id, _, _ ->
+                        attempts.incrementAndGet()
+                        throw IllegalArgumentException("Unknown camera $id")
+                    }
+                    capture.resumeCamera()
+                }
+                val deadline = android.os.SystemClock.uptimeMillis() + 3000
+                while (attempts.get() == 0 && android.os.SystemClock.uptimeMillis() < deadline) Thread.sleep(10)
+                main { capture.suspendCamera() }
+                Thread.sleep(500)
+                check(attempts.get() == 1)
+            }
+        } finally {
+            main {
+                capture.openDevice = open
+                capture.sensorTimeObserver = null
+                capture.previewTimeObserver = null
+                capture.suspendCamera()
+            }
+        }
+    }
+
     fun run(
         instrumentation: Instrumentation,
         a: MainActivity,

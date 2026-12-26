@@ -16,6 +16,7 @@ class DualCamera(
     private val handler: Handler,
     private val renderer: CameraComposition,
     private val ids: List<String>,
+    private val characteristics: List<CameraCharacteristics>,
     private val probe: Boolean,
     private val sensorTimeObserver: ((String,Long)->Unit)?,
     private val hdr: Boolean = false,
@@ -86,7 +87,6 @@ class DualCamera(
 
     private fun configure() {
         try {
-            val characteristics = ids.map { manager.getCameraCharacteristics(it) }
             val supported =
                 characteristics.map {
                     it.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.let { map ->
@@ -218,7 +218,7 @@ class DualCamera(
 
     fun focus(index: Int, point: CameraPoint): String? {
         if (closed || sessions[index]==null) return "Waiting for camera"
-        val chars=manager.getCameraCharacteristics(ids[index])
+        val chars=characteristics[index]
         val modes=chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
         if (!CameraFocus.canLock(CameraFocus.mode(modes))) return "This camera has fixed focus"
         if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0)==0)
@@ -244,7 +244,7 @@ class DualCamera(
         try {
             requests.forEachIndexed { index, r ->
                 if (r == null || sessions[index] == null) return@forEachIndexed
-                val chars = manager.getCameraCharacteristics(ids[index])
+                val chars = characteristics[index]
                 val modes =
                     chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf(0)
                 val lock =
@@ -322,21 +322,23 @@ class DualCamera(
     }
 
     companion object {
-        fun pairs(manager: CameraManager): List<List<String>> {
+        fun pairs(manager: CameraManager, info: Map<String,CameraCharacteristics> = CameraInventory.read(manager)): List<List<String>> {
             if (Build.VERSION.SDK_INT<30) return emptyList()
             val result=mutableListOf<List<String>>()
-            for (set in manager.concurrentCameraIds) {
-                val ids=set.sorted()
+            val sets=try { manager.concurrentCameraIds } catch (_: Exception) { return emptyList() }
+            for (set in sets) {
+                val ids=set.filter { it in info }.sorted()
                 for (i in ids.indices) for (j in i+1 until ids.size) result.add(listOf(ids[i],ids[j]))
             }
             return result.distinct().sortedBy { pair ->
-                val facings=pair.map { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) }
+                val facings=pair.map { info.getValue(it).get(CameraCharacteristics.LENS_FACING) }
                 if (CameraCharacteristics.LENS_FACING_FRONT in facings && CameraCharacteristics.LENS_FACING_BACK in facings) 0 else 1
             }
         }
         fun pair(manager: CameraManager): List<String>? {
-            val pair=pairs(manager).firstOrNull() ?: return null
-            return pair.sortedBy { if (manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT) 1 else 0 }
+            val info=CameraInventory.read(manager)
+            val pair=pairs(manager,info).firstOrNull() ?: return null
+            return pair.sortedBy { info.getValue(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT }
         }
     }
 }

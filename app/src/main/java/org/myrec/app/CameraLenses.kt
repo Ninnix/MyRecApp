@@ -8,22 +8,48 @@ import kotlin.math.abs
 
 data class CameraLens(val id: String, val name: String, val zoom: Float = 1f)
 
-object CameraLenses {
-    fun available(manager: CameraManager): List<CameraLens> {
-        val cameras =
-            manager.cameraIdList.mapNotNull { id ->
-                runCatching {
-                        val c = manager.getCameraCharacteristics(id)
-                        if (
-                            c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                                ?.getOutputSizes(MediaRecorder::class.java)
-                                .isNullOrEmpty()
-                        )
-                            null
-                        else id to c
-                    }
-                    .getOrNull()
+// A camera can disappear between enumeration and the characteristics query.
+// Keep one snapshot for the picker, session and repeating requests.
+internal class CameraInventory(private val manager: CameraManager) {
+    val info = read(manager)
+    val facing = info.mapValues { it.value.get(CameraCharacteristics.LENS_FACING) }
+    val lenses by lazy { CameraLenses.available(manager, info) }
+    val pairs by lazy { CameraPairs(manager, info) }
+
+    companion object {
+        fun read(manager: CameraManager): Map<String, CameraCharacteristics> {
+            val ids = try { manager.cameraIdList } catch (e: Exception) {
+                android.util.Log.w("MyRec", "Cannot list cameras", e)
+                return emptyMap()
             }
+            return buildMap {
+                for (id in ids) try {
+                    put(id, manager.getCameraCharacteristics(id))
+                } catch (e: Exception) {
+                    android.util.Log.w("MyRec", "Skipping unavailable camera $id", e)
+                }
+            }
+        }
+    }
+}
+
+object CameraLenses {
+    internal fun replacement(facing: Map<String, Int?>, id: String, side: Int,
+                             previous: String, recording: Boolean, failed: Boolean): String? {
+        if (!failed && facing[id] == side) return id
+        if (recording) return null
+        val others = facing.keys.filter { it != id }
+        return others.firstOrNull { facing[it] == side } ?: previous.takeIf { it in others }
+            ?: others.firstOrNull()
+    }
+
+    fun available(manager: CameraManager, info: Map<String, CameraCharacteristics> = CameraInventory.read(manager)): List<CameraLens> {
+        val cameras = info.filterValues { c ->
+            runCatching {
+                !c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    ?.getOutputSizes(MediaRecorder::class.java).isNullOrEmpty()
+            }.getOrDefault(false)
+        }.toList()
         fun focal(c: CameraCharacteristics): Float {
             val mm =
                 c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.minOrNull() ?: 0f
@@ -73,7 +99,7 @@ object CameraLenses {
                     result.add(CameraLens(main.id, "$side ultrawide", range.lower))
                 val physical =
                     c.physicalCameraIds.mapNotNull { id ->
-                        runCatching { focal(manager.getCameraCharacteristics(id)) / base }
+                        runCatching { focal(info[id] ?: manager.getCameraCharacteristics(id)) / base }
                             .getOrNull()
                     }
                 val tele = physical.filter { it > 1.4f && it <= range.upper + .1f }.minOrNull()

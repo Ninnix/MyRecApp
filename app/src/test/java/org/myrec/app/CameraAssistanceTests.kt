@@ -5,6 +5,19 @@ import kotlin.math.*
 object CameraAssistanceTests {
     fun run(test: (String,()->Unit)->Unit) {
         fun near(a: Double,b: Double,tolerance: Double=1e-7) { check(abs(a-b)<tolerance) { "$a != $b" } }
+        test("camera recovery prefers the original lens and never substitutes one during a take") {
+            val cameras = mapOf("rear" to 1, "selfie" to 0, "wide" to 0)
+            fun choose(ids: Map<String, Int>, recording: Boolean = false, failed: Boolean = false) =
+                CameraLenses.replacement(ids, "selfie", 0, "rear", recording, failed)
+            check(choose(cameras) == "selfie")
+            check(choose(cameras, recording = true) == "selfie")
+            check(choose(cameras - "selfie") == "wide")
+            check(choose(cameras, failed = true) == "wide")
+            check(choose(cameras - "wide", failed = true) == "rear")
+            check(choose(emptyMap()) == null)
+            check(choose(cameras - "selfie", recording = true) == null)
+            check(choose(cameras, recording = true, failed = true) == null)
+        }
         test("dual layout uses bounded reference dividers and canvas-aware inset shapes") {
             val l=CameraLayout()
             for ((w,h) in listOf(1920.0 to 1080.0,1080.0 to 1920.0)) {

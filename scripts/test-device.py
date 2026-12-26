@@ -50,6 +50,7 @@ suite.add_argument('--hdr-color',action='store_true')
 suite.add_argument('--live-rotation',action='store_true')
 suite.add_argument('--playback',action='store_true')
 suite.add_argument('--camera-preview',action='store_true')
+suite.add_argument('--camera-recovery',action='store_true')
 suite.add_argument('--references',action='store_true')
 suite.add_argument('--new-ui',action='store_true')
 suite.add_argument('--composition',action='store_true')
@@ -141,6 +142,7 @@ if args.live_rotation:command+=['-e','suite','live-rotation']
 if args.playback:command+=['-e','suite','playback']
 if args.current_project:command+=['-e','currentProject','true']
 if args.camera_preview:command+=['-e','suite','camera-preview']
+if args.camera_recovery:command+=['-e','suite','camera-recovery']
 if args.references:command+=['-e','suite','references']
 if args.new_ui:command+=['-e','suite','new-ui']
 if args.composition:command+=['-e','suite','composition']
@@ -162,7 +164,7 @@ process=subprocess.Popen(command,text=True,stdout=subprocess.PIPE,stderr=subproc
 try:
  output,_=process.communicate(timeout=6)
 except subprocess.TimeoutExpired:
- if args.remaining_parity or args.hdr_color_parity or args.text or args.existing_effects or args.effect_audit or args.background_effects or args.camera_assistance or args.microphone or args.responsive_layout or args.stabilization or args.media_editing or args.tool_workspaces or args.live_rotation or timing or args.capture_endurance or args.originals or args.covers or args.movie_exports or args.capture_focus or args.capture_compatibility or args.showcase or args.camera_preview or args.capture_controls or args.hdr_full or args.scene or args.restoration or args.time_effects or args.hdr_pipeline or args.audio_editing or args.preview or args.effect_contracts or args.storage_ui or args.references or args.exports or args.studio:
+ if args.remaining_parity or args.hdr_color_parity or args.text or args.existing_effects or args.effect_audit or args.background_effects or args.camera_assistance or args.microphone or args.responsive_layout or args.stabilization or args.media_editing or args.tool_workspaces or args.live_rotation or timing or args.capture_endurance or args.originals or args.covers or args.movie_exports or args.capture_focus or args.capture_compatibility or args.showcase or args.camera_preview or args.camera_recovery or args.capture_controls or args.hdr_full or args.scene or args.restoration or args.time_effects or args.hdr_pipeline or args.audio_editing or args.preview or args.effect_contracts or args.storage_ui or args.references or args.exports or args.studio:
   def shell(*words):return subprocess.run([adb,'shell',*words],text=True,stdout=subprocess.PIPE,check=True).stdout
   awake='mWakefulness=Awake' in shell('dumpsys','power')
   unlocked='showing=false' in shell('dumpsys','window','policy')
@@ -196,6 +198,7 @@ if args.background_hexagon:name='background-hexagon-test.txt'
 if args.audio_performance:name='audio-performance-test.txt'
 if args.background_performance:name='background-performance-test.txt'
 if args.camera_assistance:name='camera-assistance-test.txt'
+if args.camera_recovery:name='camera-recovery-test.txt'
 if args.microphone:name='microphone-test.txt'
 if args.responsive_layout:name='responsive-layout-test.txt'
 if args.hdr_graphics:name='hdr-graphics-test.txt'
@@ -207,6 +210,6 @@ if timing or args.hdr_playback:
  subprocess.run([adb,'pull','/sdcard/Android/data/org.myrec.app/files/'+report,str(root/'artifacts'/report)],check=True)
 elif args.parity:
  subprocess.run([adb,'pull','/sdcard/Android/data/org.myrec.app/files/parity-screens/.',str(root/'artifacts/parity/android')],check=True)
-elif not args.audio_performance and not args.background_hexagon and not args.background_performance and not args.recorded_backgrounds and not args.remaining_parity and not args.hdr_color_parity and not args.text and not args.existing_effects and not args.effect_audit and not args.background_effects and not args.camera_assistance and not args.microphone and not args.hdr_graphics and not args.responsive_layout and not args.stabilization and not args.capture_endurance and not args.originals and not args.covers and not args.movie_exports and not args.capture_focus and not args.showcase and not args.capture_compatibility and not args.hdr_full and not args.scene and not args.restoration and not args.time_effects and not args.hdr_pipeline and not args.audio_editing and not args.preview and not args.effect_contracts and not args.storage_ui and not args.archives and not args.storage and not args.media_editing and not args.tool_workspaces and not args.capture_controls and not args.live_rotation and not args.playback and not args.camera_preview and not args.references and not args.hdr_scene and not args.hdr_color and not args.new_ui and not args.composition and not args.camera_gaps and not args.gaps and not args.speech and not args.speech_hexagon and not args.editor_performance and not args.exports and not args.studio and not args.orientation and not args.timeline:
+elif not args.audio_performance and not args.background_hexagon and not args.background_performance and not args.recorded_backgrounds and not args.remaining_parity and not args.hdr_color_parity and not args.text and not args.existing_effects and not args.effect_audit and not args.background_effects and not args.camera_assistance and not args.microphone and not args.hdr_graphics and not args.responsive_layout and not args.stabilization and not args.capture_endurance and not args.originals and not args.covers and not args.movie_exports and not args.capture_focus and not args.showcase and not args.capture_compatibility and not args.hdr_full and not args.scene and not args.restoration and not args.time_effects and not args.hdr_pipeline and not args.audio_editing and not args.preview and not args.effect_contracts and not args.storage_ui and not args.archives and not args.storage and not args.media_editing and not args.tool_workspaces and not args.capture_controls and not args.live_rotation and not args.playback and not args.camera_preview and not args.camera_recovery and not args.references and not args.hdr_scene and not args.hdr_color and not args.new_ui and not args.composition and not args.camera_gaps and not args.gaps and not args.speech and not args.speech_hexagon and not args.editor_performance and not args.exports and not args.studio and not args.orientation and not args.timeline:
  subprocess.run([adb,'pull','/sdcard/Android/data/org.myrec.app/files/test-screens/.',str(root/'artifacts/screens')],check=True)
  subprocess.run([adb,'pull','/sdcard/Android/data/org.myrec.app/files/test-export.mp4',str(root/'artifacts/test-export.mp4')],check=True)
