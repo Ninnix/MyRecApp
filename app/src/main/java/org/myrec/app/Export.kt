@@ -182,6 +182,15 @@ class Export(private val cache: AudioCache) {
         }
     }
 
+    private fun MediaCodecInfo.VideoCapabilities.canEncode(width: Int, height: Int, fps: Int): Boolean {
+        // Some encoders report block alignment for the coded frame but accept
+        // an even-sized surface. Probe the padded size and configure the exact crop.
+        fun align(n: Int, block: Int) = (n + block - 1) / block * block
+        return areSizeAndRateSupported(width, height, fps.toDouble()) ||
+            (width % 2 == 0 && height % 2 == 0 &&
+                areSizeAndRateSupported(align(width, widthAlignment), align(height, heightAlignment), fps.toDouble()))
+    }
+
     private fun videoInput(format: MediaFormat, hdr: Boolean, width: Int, height: Int, fps: Int): Triple<MediaCodec, Surface, EncoderSurface> {
         val mime = format.getString(MediaFormat.KEY_MIME)!!
         val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { codec ->
@@ -189,7 +198,7 @@ class Export(private val cache: AudioCache) {
                 val caps = codec.getCapabilitiesForType(mime)
                 caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) &&
                     (!hdr || caps.profileLevels.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }) &&
-                    caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
+                    caps.videoCapabilities?.canEncode(width, height, fps) == true
             } catch (_: Exception) { false }
         }
         var failure: Exception? = null

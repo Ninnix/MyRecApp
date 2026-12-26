@@ -64,6 +64,14 @@ object MovieExportTests {
                 } finally { first.recycle() }
             }
         }
+        test("portrait HD export preserves a width between encoder block boundaries") {
+            val portrait = project.copy(id = uid(), width = 464, height = 832)
+            val (width, height) = ExportResolution.HD.size(portrait.width, portrait.height)
+            check(width == 714 && height == 1280)
+            exports.movie(a.store, portrait, width, height, ExportColor.SDR) { file, report ->
+                Export(a.audioCache).run(portrait, file, width, height, ExportColor.SDR, report)
+            }
+        }
         test("a reopened export resumes verified HEVC sections at the selected frame rate") {
             val edited = Project(name = "Resumable export", width = 320, height = 180,
                 clips = MutableList(9) { index -> Clip(path = source.path, sourceOut = .4, start = index * .4) },
