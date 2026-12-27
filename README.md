@@ -115,13 +115,15 @@ reference; see the editing guide for current limits.
 Read the [recording guide](docs/RECORDING.md) and
 [editing guide](docs/EDITING.md) for the controls and their limits.
 
-Release 0.1.13 reduces recording start and save times. When switching cameras
-in SDR at up to 1080p30, supported phones keep recording from the current
-camera while the other one starts. The editor loads waveforms and timeline
-previews sooner. Renaming projects and correcting subtitles now use the same
-dialog design. See the
-[OnePlus 15 measurements](docs/CAMERA-PERFORMANCE.md) for recording and
-preview timing.
+Release 0.1.14 keeps MP3 previews in sync with the timeline, prevents black
+frames at tightly spaced cuts, and keeps titles in place when you edit them
+over a longer music track. MyRec also retries the camera when Android
+temporarily loses a lens and improves export on phones with strict encoder
+alignment requirements.
+
+When switching cameras in SDR at up to 1080p30, supported phones keep recording
+from the current camera while the other one starts. See the
+[OnePlus 15 measurements](docs/CAMERA-PERFORMANCE.md) for recording and preview timing.
 
 The offline caption download is 636 MB, including the
 tokenizer, while retaining Qwen3-ASR-0.6B. Its C11 GGUF backend keeps the decoder
@@ -134,7 +136,7 @@ the phone and audio. Existing projects and subtitles remain usable.
 You need Android 9 or later and an ARM64 device. Install MyRec from
 [Google Play](https://play.google.com/store/apps/details?id=org.myrec.app)
 or download the APK from
-[release 0.1.13](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.13).
+[release 0.1.14](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.14).
 Allow camera and microphone access when you start recording. Open Projects
 to start a project, import video, or continue an existing recording.
 
