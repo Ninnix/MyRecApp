@@ -2,6 +2,7 @@ package org.myrec.app
 
 import android.app.Instrumentation
 import java.io.File
+import java.io.RandomAccessFile
 import kotlin.math.*
 
 object SoundtrackTests {
@@ -10,6 +11,23 @@ object SoundtrackTests {
             i.context.assets.open(name).use { input -> file.outputStream().use { input.copyTo(it) } }
         }
         val cache = AudioCache(File(root,"stems"))
+        test("VBR MP3 auditions match the same samples in a full decode") {
+            val path = asset("window.mp3").path
+            RandomAccessFile(cache.get(path), "r").use { full ->
+                val expected = ByteArray(19200 * 8)
+                val actual = ByteArray(expected.size)
+                for (first in listOf(82080L, 114240L)) {
+                    full.seek(first * 8)
+                    full.readFully(expected)
+                    check(expected.any { it != 0.toByte() })
+                    cache.window(path, first, first + 19200) { false }.use { window ->
+                        check(window.length() == expected.size.toLong())
+                        window.readFully(actual)
+                    }
+                    check(actual.contentEquals(expected)) { "MP3 window shifted at sample $first" }
+                }
+            }
+        }
         test("AIFF metadata and big-endian stereo decode at 48 kHz") {
             val file = asset("sample.aiff")
             val clip = ProjectStore.inspect(file)

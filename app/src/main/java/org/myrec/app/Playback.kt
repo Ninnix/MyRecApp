@@ -385,7 +385,7 @@ class Playback(
     private fun quickPreview(): Boolean {
         val project = editor.project
         if (closed || mediaIndex == null || previewProject != null || inspectionZoom > 1f) return false
-        val at = editor.cursor.coerceAtMost(max(0.0, Math.nextDown(project.duration)))
+        val at = project.pictureTime(editor.cursor)
         val clip = project.active(at).singleOrNull() ?: return false
         if (clip.frozen != null || project.transitions.any { at in it.begin..it.end } ||
             project.subtitleCues(at).isNotEmpty()) return false

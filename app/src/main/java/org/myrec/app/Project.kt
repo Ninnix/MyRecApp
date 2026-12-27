@@ -273,6 +273,11 @@ data class Project(
 
     fun active(t: Double) = clips.filter { it.video && it.contains(t) }.sortedBy { it.track }
 
+    // Older edits can put adjacent edges a few ulps apart. Sample just inside
+    // the frame so the incoming picture and its effects agree at the cut.
+    internal fun pictureTime(at: Double) =
+        (at + 1e-9).coerceIn(0.0, max(0.0, Math.nextDown(duration)))
+
     fun transitionSource(id: String?, time: Double): Clip? {
         val reference = clips.firstOrNull { it.id == id } ?: return null
         val family = clips.filter { it.video && it.group == reference.group }
@@ -769,6 +774,12 @@ class Editor(var project: Project = Project()) {
         }
     }
 
+    // Title times belong to the pictures carrying the title. A longer music
+    // track or unrelated layer under the cursor must not shift their origin.
+    internal fun titleTargets(replaceId: String?) = targets().filter { clip ->
+        clip.video && (replaceId == null || clip.effects.any { it.id == replaceId })
+    }
+
     fun applyEffect(effect: Effect, replaceId: String? = null) {
         val scope=range
         if (scope!=null && effect.kind in setOf("Color LUTs","Crop","Mirror","Stabilize")) {
@@ -783,9 +794,10 @@ class Editor(var project: Project = Project()) {
                 splitAt(r.start)
             }
             val title = effect.kind == "Text" && effect.values["design"] == "1"
-            val base = targets().minOfOrNull { it.start } ?: 0.0
+            val items = if (title) titleTargets(replaceId) else targets()
+            val base = items.minOfOrNull { it.start } ?: 0.0
             val origin = r?.start ?: if (selected.isEmpty() && replaceId == null) cursor else base
-            for (c in targets().sortedByDescending { it.start }) {
+            for (c in items.sortedByDescending { it.start }) {
                 if (replaceId != null && c.effects.none { it.id == replaceId }) continue
                 if (StabilizationSettings.modern(effect) && (!c.video || c.photo)) continue
                 val previous = c.effects.firstOrNull { it.id == replaceId }
@@ -1201,7 +1213,7 @@ class Editor(var project: Project = Project()) {
                 if (r != null) {
                     val a = max(r.start, c.start)
                     val b = min(r.endInclusive, c.end)
-                    if (b <= a) return@mapNotNull null
+                    if (TimelineMove.time(b) <= TimelineMove.time(a)) return@mapNotNull null
                     c.sliceAudio(a - clip.start, b - clip.start, clip.duration)
                     if (clip.frozen != null) c.frozen = clip.frozen!!.copy(duration = b - a,
                         offset = clip.frozen!!.offset + a - clip.start)
@@ -1298,7 +1310,7 @@ class Editor(var project: Project = Project()) {
             result.clipboard = source.clipboard
             result.clipboardTransitions = source.clipboardTransitions
             result.clipboardBookmarks = source.clipboardBookmarks
-            result.cursor = result.project.duration
+            result.cursor = TimelineMove.time(result.project.duration)
             result.paste(PasteTarget(result.cursor, PasteKind.PROJECT, "End"))
         }
         return result.project

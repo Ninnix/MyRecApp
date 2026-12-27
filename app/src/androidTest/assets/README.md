@@ -2,6 +2,10 @@
 
 These files are instrumentation inputs, not production media assets.
 
+* `window.mp3` is silence followed by seeded noise at 44.1 kHz. The bitrate
+  change exposes approximate MP3 seeks when comparing an excerpt to a full decode.
+  Regenerate with `ffmpeg -f lavfi -i "anoisesrc=r=44100:d=3:seed=125:a=0.25" -af "volume='if(lt(t,1.3),0,1)':eval=frame" -c:a libmp3lame -q:a 6 -map_metadata -1 window.mp3`.
+
 * `hdr-colors.mp4`, `hdr-colors.yuv`, `hdr-colors.json`: synthetic BT.2020 HLG patches generated
   by `scripts/hdr-fixture.py`, with known nonlinear RGB values for colour checks.
 * `disparity.mp4` contains 15 synthetic 160×90 H.264 frames of FFmpeg testsrc2 and a

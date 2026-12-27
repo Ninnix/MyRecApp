@@ -162,7 +162,9 @@ class AudioCache(internal val root: File) {
             val shifted = offset>0 && extractor.sampleTime>=((offset-.05)*1e6).toLong() && extractor.sampleTime>0
             val delay = if (shifted) 0.0 else offset
             val seek = (first/48000.0 - delay - .25).coerceAtLeast(0.0)
-            if (seek > 0) {
+            // MP3 seeks can land at an estimated byte offset with the requested
+            // timestamp. Count decoded samples instead. StereoPcm skips the prefix.
+            if (seek > 0 && format.getString(MediaFormat.KEY_MIME) != MediaFormat.MIMETYPE_AUDIO_MPEG) {
                 extractor.seekTo((seek*1_000_000).toLong(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 if (extractor.sampleTime > 0) format.setInteger(MediaFormat.KEY_ENCODER_DELAY,0)
             }

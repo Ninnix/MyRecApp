@@ -8,6 +8,24 @@ object TimelineRulesTests {
         fun sequence() = Editor(Project(clips = (0..3).map {
             Clip(path = "$it.mp4", sourceOut = 2.0, start = it * 2.0)
         }.toMutableList()))
+        test("assembling short passages keeps cuts on the edit clock") {
+            val editor = Editor(Project(clips = mutableListOf(Clip(path = "take", sourceOut = 4.0))))
+            val cut = editor.assemble(List(100) { 2.0..2.06 })
+            check(cut.clips.size == 100)
+            for ((i, clip) in cut.clips.withIndex()) check(clip.start == i * 6 / 100.0)
+            check(Editor(cut).assemble(listOf(.6..1.2)).clips.size == 10)
+        }
+        test("a saved cut with a rounding gap shows the incoming picture and crop") {
+            val left = Clip(path = "left", sourceOut = 79.4)
+            val right = Clip(path = "right", start = Math.nextUp(left.end), sourceOut = 1.0,
+                effects = mutableListOf(Effect(kind = "Crop")))
+            val project = Project(clips = mutableListOf(left, right))
+            val t = project.pictureTime(2382 / 30.0)
+            check(project.active(t).single() === right && right.effects.single().active(t - right.start))
+            check(project.active(project.pictureTime(project.duration)).single() === right)
+            right.start += 1.0 / 240000
+            check(project.active(project.pictureTime(left.end)).isEmpty())
+        }
         test("independent picture and sound pastes overlay without inserting time") {
             for (video in listOf(true, false)) {
                 val e = sequence()

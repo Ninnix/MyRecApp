@@ -1157,10 +1157,10 @@ class Panels(private val a: MainActivity) {
         editor.range?.let {
             return it.start.coerceAtMost(duration)..it.endInclusive.coerceAtMost(duration)
         }
-        val targets = editor.targets()
+        val fx = draft
+        val targets = if (fx?.kind == "Text") editor.titleTargets(draftReplace) else editor.targets()
         val first = (targets.minOfOrNull { it.start } ?: 0.0).coerceAtMost(duration)
         val last = (targets.maxOfOrNull { it.end } ?: duration).coerceAtMost(duration)
-        val fx = draft
         if (fx != null && fx.kind in listOf("Text", "Image")) {
             val base = if (draftReplace == null && editor.selected.isEmpty()) draftOrigin else first
             val from = (base + fx.from).coerceIn(first, last)
@@ -2181,7 +2181,7 @@ class Panels(private val a: MainActivity) {
                     else -> effects.forEach { temporary.applyEffect(it, draftReplace) }
                 }
                 if (title in listOf("Text", "Color LUTs")) {
-                    val targets = editor.targets()
+                    val targets = if (title == "Text") editor.titleTargets(draftReplace) else editor.targets()
                     val first = editor.range?.start ?: if (title == "Text" && draftReplace == null && editor.selected.isEmpty()) draftOrigin else targets.minOfOrNull { it.start } ?: 0.0
                     val last = editor.range?.endInclusive ?: targets.maxOfOrNull { it.end } ?: editor.project.duration
                     val from = first + if (title == "Text") draft?.from ?: 0.0 else 0.0
@@ -2355,7 +2355,7 @@ class Panels(private val a: MainActivity) {
             when (kind) {
             "Text" -> {
                 TitleStyle.initialize(fx, existing == null)
-                val targets = editor.targets().filter { it.video }
+                val targets = editor.titleTargets(replace)
                 val base = editor.range?.start ?: if (replace == null && editor.selected.isEmpty()) origin else targets.minOfOrNull { it.start } ?: 0.0
                 val end = editor.range?.endInclusive ?: targets.maxOfOrNull { it.end } ?: editor.project.duration
                 val inspectorUi = InspectorUi(a, factor)

@@ -21,6 +21,21 @@ object TitleModelTests {
             fx.values["entrance"] = "Wipe"; fx.values["inDirection"] = "Left"
             check(TitleMotion.pose(fx, 0.0, .3).left == 1f)
         }
+        test("reopening a short title over continuous music keeps the picture's clock") {
+            val music = Clip(path = "song.mp3", video = false, sourceOut = 88.973)
+            val picture = Clip(path = "take.mp4", start = 87.44, sourceOut = 1.533)
+            val editor = Editor(Project(clips = mutableListOf(music, picture)))
+            editor.cursor = 88.2
+            editor.selected.add(picture.id)
+            editor.applyEffect(Effect(kind = "Text", to = 1.5, values = mutableMapOf("design" to "1", "text" to "Title")))
+            editor.clearSelection()
+            val edit = picture.effects.single().copyEffect()
+            edit.values["x"] = ".4"
+            editor.applyEffect(edit, edit.id)
+            val saved = picture.effects.single()
+            check(saved.from == 0.0 && saved.to == 1.5 && saved.values["x"] == ".4")
+            check(music.effects.isEmpty())
+        }
         test("one title spans selected cuts and its source clock survives splitting and undo") {
             val a = Clip(path = "a.mp4", sourceOut = 2.0, audio = false)
             val b = Clip(path = "b.mp4", sourceOut = 2.0, start = 2.0, audio = false)
