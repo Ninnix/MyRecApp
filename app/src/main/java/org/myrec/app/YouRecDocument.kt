@@ -597,7 +597,7 @@ object YouRecDocument {
                     val boundary=(total*240000).roundToLong();val length=boundary-ticks;ticks=boundary
                     if (length<=0) continue
                     val muted=under.any { it.active(clip.timelineOffset(mid)) && (it.parameter("mute")?.at(mid) as? EffectValue.Toggle)?.value==true }
-                    put(JSONObject().put("duration",JSONObject().put("ticks",length)).put("sourceStart",start).put("sourceEnd",end).put("silent",!clip.audio || muted))
+                    put(JSONObject().put("duration",JSONObject().put("ticks",length)).put("sourceStart",start).put("sourceEnd",end).put("silent",muted))
                 }
             }
         }
@@ -605,6 +605,7 @@ object YouRecDocument {
     fun snapshot(project: Project,sources: Map<String,String>,captureCount: Int,shape: (String)->Pair<Int,Int> = ProjectStore::shape): JSONObject {
         require(project.duration<=604800 && project.width%2==0 && project.height%2==0 && project.fps in listOf(24,25,30,50,60)) { "YouRec requires an even canvas, a supported frame rate and a timeline under seven days" }
         val picture=JSONArray();val sound=JSONArray();val links=linkedMapOf<String,MutableList<String>>()
+        val linkedVideo=project.clips.filter { it.video && !it.audio && it.link!=null }.groupBy { it.link }
         var subtitles: JSONObject?=null
         for (clip in project.clips) {
             if (clip.effects.any { it.subtitle!=null } && !clip.audio) unsupported("video-owned legacy captions")
@@ -625,9 +626,19 @@ object YouRecDocument {
                         ?: unsupported("unlinked held-frame audio")
                     item.put("followsVideo",uuid(owner.id))
                 }
-                else if (clip.speedEditId != null) {
-                    require(clip.rate in editSpeed) { "YouRec cannot preserve this audio speed setting" }
-                    item.put("speed",JSONObject().put("id",uuid(clip.speedEditId!!)).put("rate",clip.rate))
+                else {
+                    // A link may also join independent tracks. Only let the picture
+                    // drive Speed when the original pair still shares its clock.
+                    val owner=linkedVideo[clip.link]?.singleOrNull {
+                        it.group==clip.group && it.occurrence==clip.occurrence && it.path==clip.path &&
+                            TimelineMove.time(it.start)==TimelineMove.time(clip.start) &&
+                            it.frozen==null && it.playbackSpans==clip.playbackSpans && it.speedId==clip.speedId
+                    }
+                    if (owner!=null) item.put("followsVideo",uuid(owner.id))
+                    else clip.speedEditId?.let {
+                        require(clip.rate in editSpeed) { "YouRec cannot preserve this audio speed setting" }
+                        item.put("speed",JSONObject().put("id",uuid(it)).put("rate",clip.rate))
+                    }
                 }
                 clip.fadeIn?.let { item.put("fadeIn",JSONObject().put("seconds",it.seconds).put("elapsed",it.elapsed)) }
                 clip.fadeOut?.let { item.put("fadeOut",JSONObject().put("seconds",it.seconds).put("elapsed",it.elapsed)) }
@@ -770,8 +781,9 @@ object YouRecDocument {
         val state=snapshot.getJSONObject("state");val timeline=state.getJSONObject("timeline")
         val subtitles=timeline.optJSONObject("subtitles")
         val sources=objects(header.getJSONArray("sources")).associateBy { it.getString("id") }
+        val video=objects(array(timeline,"video"))
+        val pictures=video.map { it.getJSONObject("content") }.associateBy { it.getString("id") }
         val size=state.optJSONArray("outputSize")?.let { it.getInt(0) to it.getInt(1) } ?: run {
-            val video=objects(array(timeline,"video"))
             val reference=state.optString("canvasReference")
             val item=video.firstOrNull { it.getJSONObject("content").getString("sourceID")==reference }
                 ?: video.minByOrNull { seconds(it.getJSONObject("start")) }
@@ -787,7 +799,7 @@ object YouRecDocument {
             val body=if (video) item.getJSONObject("content") else item
             val source=sources.getValue(body.getString("sourceID"));val filename=source.getString("filename")
             var cursor=seconds(item.getJSONObject("start"));val owner=body.getString("id")
-            val picture=if (video) body else objects(array(timeline,"video")).firstOrNull { it.getJSONObject("content").getString("id")==item.optString("followsVideo") }?.getJSONObject("content")
+            val picture=if (video) body else pictures[item.optString("followsVideo")]
             val speed = body.optJSONObject("speed") ?: picture?.optJSONObject("speed")
             speed?.let { require(it.getDouble("rate") in editSpeed) { "Invalid YouRec speed setting" } }
             for ((index,run) in objects(item.getJSONObject("mapping").getJSONArray("runs")).withIndex()) {
@@ -805,7 +817,8 @@ object YouRecDocument {
                 val continueAudio=hold && freeze?.let { fx -> objects(array(fx,"parameters")).firstOrNull { it.getString("id")=="audio" }?.let { value(it.getJSONObject("value"))!=EffectValue.Choice("Cut") } }==true
                 val c=Clip(id=if (index==0) owner else uuid("$owner:$index"),path=paths.getValue(filename),sourceIn=from,sourceOut=if (hold) max(from+.000001,min(source.getDouble("duration"),picture?.optDouble("end",from+1.0/result.fps) ?: from+1.0/result.fps)) else to,
                     start=cursor,track=if (video) item.optInt("layer",0) else 0,rate=rate,
-                    video=video,audio=!video,linked=membership.containsKey(owner),group=owner,
+                    video=video,audio=!video,linked=membership.containsKey(owner),group=picture?.getString("id") ?: owner,
+                    originalName=sourceName(source),
                     occurrence=item.getString("occurrenceID"),link=membership[owner],photo=source.optBoolean("isStillPhoto",false),
                     gainDb=if (item.optBoolean("muted",false) || !video && run.optBoolean("silent",false) && !continueAudio) -60f else item.optDouble("volumeDB",0.0).toFloat(),frozen=if (hold) FrozenFrame(from,duration,offset) else null,
                     speedId=speed?.getString("id")?.let(::uuid)?.takeUnless { hold })
@@ -888,7 +901,7 @@ object YouRecDocument {
                 result.clips.add(c);cursor+=duration
             }
         }
-        objects(array(timeline,"video")).forEach { add(it,true) };objects(array(timeline,"audio")).forEach { add(it,false) }
+        video.forEach { add(it,true) };objects(array(timeline,"audio")).forEach { add(it,false) }
         placements(timeline,result)
         for (o in objects(array(timeline,"bookmarks"))) {
             val anchor=o.getJSONObject("anchor");val id=o.getString("id");val label=o.getString("label")
@@ -899,8 +912,9 @@ object YouRecDocument {
                     for (clip in result.clips.filter { it.occurrence==body.getString("occurrence") }) clip.bookmarks.add(mark)
                 }
         }
+        val byPath = sources.values.associateBy { paths.getValue(it.getString("filename")) }
         for (clip in result.clips) {
-            val source=sources.values.first { paths.getValue(it.getString("filename"))==clip.path }
+            val source=byPath.getValue(clip.path)
             for (event in objects(array(source,"events")).filter { it.getString("kind")=="bookmark" }) {
                 val at=event.getDouble("time")
                 if (clip.bookmarks.none { !it.local && abs(it.time-at)<.000001 }) clip.bookmarks.add(SourceBookmark(event.getString("id"),at,event.optString("detail")))
@@ -962,10 +976,13 @@ object YouRecDocument {
         return t
     }
     fun capture(clip: Clip,source: String,canvas: Pair<Int,Int> = 1920 to 1080,shape: (String)->Pair<Int,Int> = ProjectStore::shape)=content(clip,source,canvas,shape)
+    private fun sourceName(source: JSONObject) = (source.opt("originalName") as? String)
+        ?.takeIf { it.isNotBlank() && it.length <= 255 && it.none { c -> c.isISOControl() || c == '/' || c == '\\' } }
+
     fun originals(header: JSONObject,paths: Map<String,String>): List<Clip> = objects(header.getJSONArray("sources")).map {
         val duration=it.getDouble("duration");require(duration.isFinite() && duration in .000001..604800.0)
         Clip(id=uuid(it.getString("id")+":original"),path=paths.getValue(it.getString("filename")),sourceOut=duration,
-            video=!it.optBoolean("audioOnly",false),audio=!it.optBoolean("isStillPhoto",false),photo=it.optBoolean("isStillPhoto",false),
+            video=!it.optBoolean("audioOnly",false),audio=!it.optBoolean("isStillPhoto",false),photo=it.optBoolean("isStillPhoto",false),originalName=sourceName(it),
             bookmarks=objects(array(it,"events")).filter { e -> e.getString("kind")=="bookmark" }.map { e -> SourceBookmark(e.getString("id"),e.getDouble("time"),e.optString("detail")) }.toMutableList()).also { original ->
             // The timeline owns its edited copy. Source settings apply only
             // when reviewing or reinserting the original take.

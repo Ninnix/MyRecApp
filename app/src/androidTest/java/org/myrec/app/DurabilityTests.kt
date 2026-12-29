@@ -249,6 +249,23 @@ object DurabilityTests {
             check(store.current().id != e.project.id)
             check(runCatching { store.open(e.project.id) }.isFailure)
         }
+        test("trash review uses deletion dates and skips projects restored after confirmation opened") {
+            val now = System.currentTimeMillis()
+            val projects = List(3) { Project() }
+            for (p in projects) { store.save(p, false); store.delete(p) }
+            val marker = File(root,"deleted/${projects.first().id}.tombstone")
+            check(marker.setLastModified(now - 32L * 86400000))
+            val trash = store.catalog(true)
+            check(store.expired(trash, now).map { it.project.id } == listOf(projects.first().id))
+            check(store.expired(trash.map { it.copy(deletedAt = 0) }, now).isEmpty())
+            store.restore(projects.first())
+            store.delete(projects.first())
+            store.restore(projects.last())
+            store.eraseDeleted(trash)
+            check(store.catalog(true).single().project.id == projects.first().id)
+            check(store.open(projects.last().id).project.id == projects.last().id)
+            check(runCatching { store.open(projects[1].id) }.isFailure)
+        }
         test("interrupted playable takes recover once into their original project") {
             val e = Editor(Project(name = "Recovery target"))
             store.save(e)
@@ -310,6 +327,23 @@ object DurabilityTests {
                 check(opened.session().originals.any { it.id == receipt.id })
                 check(recovery.recoverCaptures() == 0)
             }
+        }
+        test("a recovered start recording still meets the first picture") {
+            val first = source("opening.mp4").apply { start = duration + 2.0 }
+            val e = Editor(Project(clips = mutableListOf(first)))
+            store.save(e)
+            val file = File(store.media, "before-opening.mp4")
+            val receipt = store.beginCapture(e.project, file, emptyList(), 0.0, atSite = true)
+            File(first.path).copyTo(file)
+            store.finishCapture(receipt, ProjectStore.inspect(file).copy(id = receipt.id))
+            val recovery = ProjectStore(root)
+            check(recovery.recoverCaptures() == 1)
+            val opened = recovery.editor(e.project)
+            val clip = opened.project.clips.single { it.id == receipt.id }
+            check(kotlin.math.abs(clip.start - 2.0) < .00001)
+            check(opened.project.clips.first() == first)
+            opened.undo(); check(opened.project == e.project)
+            check(recovery.recoverCaptures() == 0)
         }
         test("relink verifies unchanged bytes and rewrites recordings originals undo and redo") {
             val clip = source("relink.mp4")

@@ -15,6 +15,8 @@ import kotlin.math.min
 import kotlin.math.roundToLong
 
 class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit) {
+    internal fun headroomCheck() = HeadroomCheck(cache)
+
     private val scrub = ScrubFrames()
     private val worker = Executors.newFixedThreadPool(2)
     private val ui = Handler(Looper.getMainLooper())

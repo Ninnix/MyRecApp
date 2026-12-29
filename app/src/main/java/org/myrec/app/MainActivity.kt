@@ -54,6 +54,7 @@ class MainActivity : Activity() {
         private set
 
     private lateinit var mediaIndex: MediaIndex
+    private var displayedProject: String? = null
     private val worker = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
     internal val remoteEditor by lazy { RemoteEditor(this) }
@@ -75,10 +76,12 @@ class MainActivity : Activity() {
     }
     private data class MediaImport(
         val project: String, val at: Double, val layer: Boolean, val audio: Boolean,
-        val base: Project? = null,
+        val base: Project? = null, val site: VideoInsertionSite? = null,
     )
     private var pendingImport: MediaImport? = null
+    private var startupResult: (() -> Unit)? = null
     private var recordingAt: MediaImport? = null
+    private var voicePosition: Double? = null
     internal var voiceDraft: VoiceDraft? = null
         private set
     private var pendingSave: File? = null
@@ -107,6 +110,12 @@ class MainActivity : Activity() {
     private var moviePermission: MovieRequest? = null
     internal var choices: PopupWindow? = null
         private set
+
+    internal fun showChoices(popup: PopupWindow) {
+        choices?.dismiss()
+        choices = popup
+        popup.setOnDismissListener { if (choices === popup) choices = null }
+    }
     internal var linkDialog: EditorDialog? = null
         private set
     internal var importDialog: EditorDialog? = null
@@ -125,6 +134,12 @@ class MainActivity : Activity() {
             )
         }
         importAsProject=state?.getBoolean("importAsProject")==true
+        state?.getString("importProject")?.let { project ->
+            val at = state.getDouble("importAt")
+            val site = if (state.getBoolean("importAtSite"))
+                VideoInsertionSite(at, state.getDouble("importNext", -1.0).takeIf { it >= 0.0 }) else null
+            pendingImport = MediaImport(project, at, state.getBoolean("importLayer"), state.getBoolean("importAudio"), site = site)
+        }
         pendingTimeline=state?.getString("timelineMediaDocument")?.let(Uri::parse)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = Color.TRANSPARENT
@@ -202,7 +217,7 @@ class MainActivity : Activity() {
                 audioCache,
                 {
                     editorView.bitmap = it
-                    panels.setFrame(it)
+                    panels.frameChanged()
                 },
                 {
                     editorView.playing = playback.playing
@@ -227,18 +242,16 @@ class MainActivity : Activity() {
             )
         panels = Panels(this)
         editorView.onScrub = playback::scrub
+        editorView.onReviewSpeed = playback::setReviewSpeed
+        editorView.onInsert = ::addMedia
         editorView.onGainPreview = { playback.previewProject = it }
         editorView.onInspection = { if (!panels.isOpen) playback.inspect(it) }
         editorView.onCopyFrame = { playback.copyFrame(it, ::copyFrame) }
         root.addView(editorView, FrameLayout.LayoutParams(-1, -1))
+        displayedProject = editor.project.id
         editor.onChange = {
             saveProject()
-            remoteEditor.projectChanged(editor.project)
-            mediaIndex.editChanged(editor.project)
-            playback.cancelPreparation()
-            editorView.resetScroll()
-            editorView.invalidate()
-            playback.refresh()
+            refreshEditor()
         }
         playback.refresh()
         updateBars()
@@ -247,6 +260,7 @@ class MainActivity : Activity() {
             panels.projects()
         }
         indexOriginals(editor.project.id)
+        startupResult?.let { startupResult = null; it() }
         if (intent.action == Intent.ACTION_SEND) {
             val uri =
                 if (Build.VERSION.SDK_INT >= 33)
@@ -254,6 +268,18 @@ class MainActivity : Activity() {
                 else @Suppress("DEPRECATION") intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
             if (uri != null) importBatch(listOf(uri),MediaImport(editor.project.id,editor.cursor,false,false))
         }
+    }
+
+    private fun refreshEditor() {
+        if (displayedProject != editor.project.id) {
+            editorView.bitmap = null
+            displayedProject = editor.project.id
+        }
+        remoteEditor.projectChanged(editor.project)
+        mediaIndex.editChanged(editor.project)
+        playback.cancelPreparation()
+        editorView.resetScroll()
+        playback.refresh()
     }
 
     private fun action(id: String) {
@@ -292,30 +318,14 @@ class MainActivity : Activity() {
                 }
             "projects" -> projects()
             "bookmarks" -> panels.bookmarks()
-            "addVideo" -> importVideo()
-            "addMedia" -> {
-                playback.pause()
-                choose("Add media", listOf("Insert video", "Add video layer", "Add audio")) {
-                    when (it) {
-                        0 -> importVideo()
-                        1 -> importVideo(layer = true)
-                        2 -> panels.addAudio()
-                    }
-                }
-            }
+            "addVideo", "addMedia" -> addMedia()
             "play" -> playback.toggle()
             "audition" -> playback.audition()
-            "previous" -> {
+            "previous", "next", "previousEffect", "nextEffect" -> {
                 playback.pause()
                 editorView.previousPosition = editor.cursor
-                editor.jump(false)
-                playback.refresh()
-            }
-            "next" -> {
-                playback.pause()
-                editorView.previousPosition = editor.cursor
-                editor.jump(true)
-                playback.refresh()
+                editor.jump(id.startsWith("next"), id.endsWith("Effect"))
+                playback.seek(editor.cursor)
             }
             "backPoint", "previousMark" -> {
                 val t = (if (id == "previousMark")
@@ -424,14 +434,6 @@ class MainActivity : Activity() {
                     editorView.resetScroll()
                     editorView.invalidate()
                 }
-            "playbackSpeed" ->
-                choose("Playback speed", listOf("0.5×", "1×", "1.5×", "2×", "2.5×", "3×")) {
-                    val playing = playback.playing
-                    playback.pause()
-                    editor.playbackRate = listOf(0.5f, 1f, 1.5f, 2f, 2.5f, 3f)[it]
-                    if (playing) playback.play()
-                    editorView.invalidate()
-                }
             "fullscreen" -> {
                 editorView.fullscreen = !editorView.fullscreen
                 editorView.invalidate()
@@ -520,13 +522,13 @@ class MainActivity : Activity() {
                 Capture(
                     this,
                     store,
-                    { clip, insertion, fps ->
-                        if (insertion == null) {
+                    { clip, receipt, fps ->
+                        if (receipt?.insertion == null) {
                             if (editor.project.clips.isEmpty()) setProjectFormat(clip,fps)
                             editor.appendRecording(clip)
                         } else {
                             recordingAt = null
-                            editor.insertBatch(listOf(clip), insertion)
+                            receipt.insert(editor, clip)
                             ui.post { capture?.suspendCamera(); showEditor() }
                         }
                     },
@@ -557,8 +559,11 @@ class MainActivity : Activity() {
         val granted = grants.isNotEmpty() && grants.all { it == PackageManager.PERMISSION_GRANTED }
         if (code == 10 && granted) showCapture()
         else if (code == 10) { recordingAt = null; message("Camera and microphone permissions are needed to record") }
-        if (code == 11 && granted) voiceover()
-        else if (code == 11) message("Microphone permission is needed for voiceover")
+        if (code == 11) {
+            val at = voicePosition ?: editor.cursor
+            voicePosition = null
+            if (granted) voiceover(at) else message("Microphone permission is needed for voiceover")
+        }
         if (code == 12) {
             val request = moviePermission; moviePermission = null
             if (granted && request != null) export(request.width, request.height, request.color, request.fps)
@@ -568,20 +573,22 @@ class MainActivity : Activity() {
 
     internal fun recordingInsertion(): Double? = recordingAt?.takeIf { it.project == editor.project.id }?.at
 
-    fun recordHere() {
+    internal fun recordingAtSite() = recordingInsertion() != null && recordingAt?.site != null
+
+    fun recordHere(site: VideoInsertionSite? = null) {
         if (editor.move != null) return
-        recordingAt = MediaImport(editor.project.id, editor.cursor, false, false, editor.project.duplicate())
+        recordingAt = MediaImport(editor.project.id, site?.start ?: editor.cursor, false, false, site = site)
         showCapture()
     }
 
-    fun voiceover() {
+    fun voiceover(position: Double = editor.cursor) {
         playback.pause(); panels.close()
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            voicePosition = position
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 11); return
         }
         if (voiceDraft != null) return
         val expected = editor.project.duplicate()
-        val position = editor.cursor
         voiceDraft = VoiceDraft(this, { file ->
             check(editor.project == expected) { "The project changed. Close this draft and choose Voiceover here again." }
             val target = File(store.media, "voice-${uid()}.wav")
@@ -698,7 +705,6 @@ class MainActivity : Activity() {
         disabled: Set<Int> = emptySet(),
         selected: (Int) -> Unit,
     ) {
-        choices?.dismiss()
         val landscape = root.width > root.height
         val scale =
             minOf(
@@ -737,8 +743,7 @@ class MainActivity : Activity() {
                 setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
                 isOutsideTouchable = true
             }
-        choices = popup
-        popup.setOnDismissListener { if (choices === popup) choices = null }
+        showChoices(popup)
         for ((i, item) in items.withIndex()) {
             val label =
                 TextView(this).apply {
@@ -799,7 +804,6 @@ class MainActivity : Activity() {
         val x =
             when (title) {
                 "Timeline scale" -> root.width - width - px(if (landscape) 46f else 3f)
-                "Playback speed",
                 "Microphone" -> px(if (landscape) 46f else 8f)
                 "Camera" ->
                     capture?.controlBounds("camera")?.left?.toInt()
@@ -812,7 +816,6 @@ class MainActivity : Activity() {
         val y =
             when (title) {
                 "Timeline scale" -> px(if (landscape) 20f else 280f)
-                "Playback speed" -> px(if (landscape) 25f else 230f)
                 "Microphone" -> px(if (landscape) 33f else 62f)
                 "Camera" ->
                     (capture?.controlBounds("camera")?.bottom?.toInt()
@@ -930,9 +933,31 @@ class MainActivity : Activity() {
         }
     }
 
-    fun importVideo(layer: Boolean = false, asProject: Boolean = false) {
+    fun addMedia(site: VideoInsertionSite? = null) {
+        playback.pause()
+        panels.addVideo(site) {
+            if (site == null) action("paste")
+            else {
+                editor.paste(site = site)
+                playback.seek(editor.cursor)
+            }
+        }
+    }
+
+    fun importVideo(layer: Boolean = false, asProject: Boolean = false, photos: Boolean = false,
+                    site: VideoInsertionSite? = null) {
         importAsProject = asProject
-        pendingImport = MediaImport(editor.project.id, editor.cursor, layer, false, editor.project.duplicate())
+        pendingImport = MediaImport(editor.project.id, site?.start ?: editor.cursor, layer, false, editor.project.duplicate(), site)
+        if (photos && Build.VERSION.SDK_INT >= 33) {
+            val picker = Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
+                if (Build.VERSION.SDK_INT >= 35) putExtra(MediaStore.EXTRA_PICK_IMAGES_IN_ORDER, true)
+            }
+            try {
+                startActivityForResult(picker, 49)
+                return
+            } catch (_: ActivityNotFoundException) { /* Fall back to the document picker. */ }
+        }
         startActivityForResult(
             Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 type = "*/*"
@@ -940,7 +965,7 @@ class MainActivity : Activity() {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             },
-            20,
+            if (photos) 49 else 20,
         )
     }
 
@@ -955,21 +980,24 @@ class MainActivity : Activity() {
         )
     }
 
-    fun importProject() {
+    fun importProject(timeline: Boolean = false) {
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             type = "*/*"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("video/*","application/zip","application/x-zip-compressed","application/json","application/octet-stream"))
+            putExtra(Intent.EXTRA_MIME_TYPES, if (timeline)
+                arrayOf("application/json","application/octet-stream","text/plain")
+            else arrayOf("application/zip","application/x-zip-compressed","application/octet-stream"))
             addCategory(Intent.CATEGORY_OPENABLE)
         }, 23)
     }
 
-    private fun documentName(uri: Uri): String {
-        if (uri.scheme=="file") return uri.lastPathSegment ?: "Imported file"
+    private fun documentName(uri: Uri, fallback: String = "Imported file",
+                             signal: android.os.CancellationSignal? = null): String {
+        if (uri.scheme=="file") return uri.lastPathSegment ?: fallback
         return try {
-            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null, signal)?.use {
                 if (it.moveToFirst()) it.getString(0) else null
             }
-        } catch (_: Exception) { null } ?: "Imported file"
+        } catch (_: Exception) { null } ?: fallback
     }
 
     fun saveDocument(file: File, type: String, name: String = file.name) {
@@ -1045,15 +1073,19 @@ class MainActivity : Activity() {
         worker.execute {
             val file = File(cacheDir, "MyRec-${uid()}.zip")
             try {
-                val progress: (Float)->Unit={ value -> ui.post { panels.updateProgress(value) } }
+                val progress: (Float)->Unit={ value -> ui.post { if (!cancelled.get() && !isDestroyed) panels.updateProgress(value) } }
                 if (yourec) YouRecArchive.export(store,project,file,{ cancelled.get() },progress)
                 else ProjectArchive.export(store,project,file,{ cancelled.get() },progress)
                 ui.post {
+                    if (cancelled.get() || isDestroyed || isFinishing) { file.delete(); return@post }
                     panels.close()
                     saveDocument(file, "application/zip", "${project.name.take(80)}.zip")
                 }
             } catch (e: Exception) {
-                ui.post { panels.close(); message(e.message ?: "Cannot archive project") }
+                ui.post {
+                    if (cancelled.get() || isDestroyed || isFinishing) return@post
+                    panels.close(); message(e.message ?: "Cannot archive project")
+                }
             }
         }
     }
@@ -1061,6 +1093,14 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(state: Bundle) {
         pendingTimeline?.let { state.putString("timelineMediaDocument",it.toString()) }
         state.putBoolean("importAsProject",importAsProject)
+        pendingImport?.let { target ->
+            state.putString("importProject", target.project)
+            state.putDouble("importAt", target.at)
+            state.putBoolean("importLayer", target.layer)
+            state.putBoolean("importAudio", target.audio)
+            state.putBoolean("importAtSite", target.site != null)
+            target.site?.next?.let { state.putDouble("importNext", it) }
+        }
         super.onSaveInstanceState(state)
     }
 
@@ -1083,18 +1123,22 @@ class MainActivity : Activity() {
                         }
                     }
                 }
-                val progress: (Float)->Unit={ value -> ui.post { panels.updateProgress(value) } }
+                val progress: (Float)->Unit={ value -> ui.post { if (!cancelled.get() && !isDestroyed) panels.updateProgress(value) } }
                 val media=mediaTree?.let { TimelineMedia(contentResolver,it) { cancelled.get() } }
                 val result=if (timeline) TimelineImport.restore(store,archive,{ cancelled.get() },progress) { media?.resolve(it) }
                     else ProjectArchive.restore(store,archive,{ cancelled.get() },progress)
                 ui.post {
+                    if (cancelled.get() || isDestroyed || isFinishing) return@post
                     panels.close()
                     openProject(result.project)
                     if (result.missing.isNotEmpty()) message(if (timeline) "Timeline imported with missing media. Import again with its media folder."
                         else "Project restored with missing media. All editing history was kept.")
                 }
             } catch (e: Exception) {
-                ui.post { panels.close(); message(e.message ?: "Cannot restore project") }
+                ui.post {
+                    if (cancelled.get() || isDestroyed || isFinishing) return@post
+                    panels.close(); message(e.message ?: "Cannot restore project")
+                }
             } finally { archive.delete() }
         }
     }
@@ -1230,6 +1274,14 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (!startupComplete) {
+            startupResult = { handleResult(requestCode, resultCode, data) }
+            return
+        }
+        handleResult(requestCode, resultCode, data)
+    }
+
+    private fun handleResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode==48) {
             val document=pendingTimeline;pendingTimeline=null
             if (resultCode==RESULT_OK && document!=null) data?.data?.let { tree ->
@@ -1338,31 +1390,19 @@ class MainActivity : Activity() {
                     contentResolver.openOutputStream(uri, "wt")!!.use { output ->
                         file.inputStream().use { it.copyTo(output) }
                     }
-                    message("Saved ${file.name}")
+                    val name = documentName(uri, "")
+                    message(if (name.isBlank()) "File saved" else "Saved $name")
                 } catch (e: Exception) { message(e.message ?: "Cannot save file") }
             }
             return
         }
         if (resultCode != RESULT_OK || data == null) {
-            if (requestCode == 20) importAsProject = false
-            if (requestCode == 20 || requestCode == 22) pendingImport = null
+            if (requestCode == 20 || requestCode == 49) importAsProject = false
+            if (requestCode == 20 || requestCode == 49 || requestCode == 22) pendingImport = null
             return
         }
-        if (requestCode == 23) data.data?.let { uri ->
-            val type = contentResolver.getType(uri)
-            if (documentName(uri).endsWith(".otio",true)) choose("Timeline media",listOf("Choose media folder","Use app originals")) { option ->
-                if (option==1) restoreProject(uri,true) else {
-                    pendingTimeline=uri
-                    try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    },48) } catch (_: android.content.ActivityNotFoundException) { pendingTimeline=null;message("No folder picker is available") }
-                }
-            }
-            else if (type in listOf("application/zip", "application/x-zip-compressed") ||
-                documentName(uri).endsWith(".zip", true)) restoreProject(uri)
-            else reviewImport(listOf(uri), null, true)
-        }
-        if (requestCode == 20) {
+        if (requestCode == 23) data.data?.let(::readProjectType)
+        if (requestCode == 20 || requestCode == 49) {
             val asProject = importAsProject
             importAsProject = false
             val target = pendingImport
@@ -1370,7 +1410,7 @@ class MainActivity : Activity() {
             val picked = data.clipData
             val uris = if (picked == null) listOfNotNull(data.data)
                 else (0 until picked.itemCount).map { picked.getItemAt(it).uri }
-            reviewImport(uris, target, asProject)
+            reviewImport(uris, target, asProject, byName = requestCode == 20)
         }
         if (requestCode == 22) {
             val target = pendingImport
@@ -1380,52 +1420,114 @@ class MainActivity : Activity() {
         if (requestCode == 21) data.data?.let(::importImageUri)
     }
 
-    private fun reviewImport(uris: List<Uri>, target: MediaImport?, asProject: Boolean) {
-        if (uris.isEmpty()) return
-        fun start(ordered: List<Uri>) {
-            val destination = target ?: MediaImport(editor.project.id, editor.cursor, false, false, editor.project.duplicate())
-            importBatch(ordered, destination, asProject)
-        }
-        if (uris.size == 1) { start(uris); return }
-        val ordered = uris.toMutableList()
-        val names=uris.associateWith(::documentName)
-        val dp=resources.displayMetrics.density
-        fun px(n: Int)=(dp*n).toInt()
-        val scroll = ScrollView(this).apply { setPadding(px(16),px(8),px(16),0) }
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll.addView(list)
-        fun update() {
-            list.removeAllViews()
-            for ((index, uri) in ordered.withIndex()) {
-                val row = LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL }
-                row.addView(TextView(this).apply {
-                    text = "${index + 1}. ${names.getValue(uri)}"
-                    setPadding(px(8), px(8), px(8), px(8))
-                    setTextColor(Color.WHITE)
-                    maxLines=2
-                    ellipsize=android.text.TextUtils.TruncateAt.END
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                for (direction in listOf(-1, 1)) row.addView(Button(this,null,0,R.style.DialogAction).apply {
-                    textSize=22f
-                    setPadding(0,0,0,0)
-                    text = if (direction < 0) "↑" else "↓"
-                    contentDescription = "Move item ${index + 1} ${if (direction < 0) "up" else "down"}"
-                    isEnabled = index + direction in ordered.indices
-                    alpha=if (isEnabled) 1f else .25f
-                    setOnClickListener {
-                        val item = ordered.removeAt(index); ordered.add(index + direction, item); update()
+    private fun readProjectType(uri: Uri) {
+        val signal = CancellationSignal()
+        panels.progress("Reading project…", 0f) { signal.cancel() }
+        worker.execute {
+            val name = documentName(uri, "", signal)
+            val timeline = name.endsWith(".otio", true)
+            val archive = !timeline && !signal.isCanceled && (name.endsWith(".zip", true) ||
+                runCatching { contentResolver.getType(uri) }.getOrNull() in listOf("application/zip", "application/x-zip-compressed"))
+            ui.post {
+                if (isDestroyed || isFinishing || signal.isCanceled) return@post
+                panels.close()
+                if (timeline) choose("Timeline media",listOf("Choose media folder","Use app originals")) { option ->
+                    if (option==1) restoreProject(uri,true) else {
+                        pendingTimeline=uri
+                        try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        },48) } catch (_: ActivityNotFoundException) { pendingTimeline=null;message("No folder picker is available") }
                     }
-                }, LinearLayout.LayoutParams(px(48), px(48)))
-                list.addView(row)
+                }
+                else if (archive) restoreProject(uri)
+                else reviewImport(listOf(uri), null, true)
             }
         }
-        update()
-        importDialog = EditorDialog(this, "Import order", if (asProject) "Create project" else "Import", scroll) {
+    }
+
+    private fun reviewImport(uris: List<Uri>, target: MediaImport?, asProject: Boolean, byName: Boolean = false) {
+        if (uris.isEmpty()) return
+        val destination = target ?: MediaImport(editor.project.id, editor.cursor, false, false, editor.project.duplicate())
+        if (uris.size == 1) { importBatch(uris, destination, asProject); return }
+        val signal = android.os.CancellationSignal()
+        panels.progress("Reading ${uris.size} items…", 0f) { signal.cancel() }
+        worker.execute {
+            val names = mutableMapOf<Uri, String>()
+            for (uri in uris) {
+                if (signal.isCanceled) return@execute
+                names.getOrPut(uri) { documentName(uri, "", signal) }
+            }
+            val ordered = uris.toMutableList()
+            if (byName) {
+                val order = android.icu.text.Collator.getInstance() as android.icu.text.RuleBasedCollator
+                order.setNumericCollation(true)
+                order.strength = android.icu.text.Collator.SECONDARY
+                ordered.sortWith { a,b -> order.compare(names.getValue(a),names.getValue(b)) }
+            }
+            ui.post {
+                if (isDestroyed || isFinishing || signal.isCanceled) return@post
+                panels.close()
+                showImportOrder(ordered, names, asProject) { importBatch(it, destination, asProject, names) }
+            }
+        }
+    }
+
+    private fun showImportOrder(ordered: MutableList<Uri>, names: Map<Uri, String>, asProject: Boolean,
+                                start: (List<Uri>) -> Unit) {
+        val dp=resources.displayMetrics.density
+        fun px(n: Int)=(dp*n).toInt()
+        val list = ListView(this).apply {
+            setPadding(px(16),px(8),px(16),0)
+            divider = null
+            itemsCanFocus = true
+        }
+        fun row() = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(TextView(context).apply {
+                setPadding(px(8), px(8), px(8), px(8))
+                setTextColor(Color.WHITE)
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            for (arrow in listOf("↑", "↓")) addView(Button(context,null,0,R.style.DialogAction).apply {
+                textSize = 22f
+                setPadding(0,0,0,0)
+                text = arrow
+            }, LinearLayout.LayoutParams(px(48), px(48)))
+        }
+        list.adapter = object : BaseAdapter() {
+            override fun getCount() = ordered.size
+            override fun getItem(index: Int) = ordered[index]
+            override fun getItemId(index: Int) = index.toLong()
+            override fun getView(index: Int, recycled: View?, parent: ViewGroup): View {
+                val item = recycled as? LinearLayout ?: row()
+                val name = names.getValue(ordered[index]).ifBlank { "Imported file" }
+                (item.getChildAt(0) as TextView).text = "${index + 1}. $name"
+                for (button in 1..2) item.getChildAt(button).apply {
+                    val next = if (button == 1) index - 1 else index + 1
+                    contentDescription = "Move item ${index + 1} ${if (button == 1) "up" else "down"}"
+                    isEnabled = next in ordered.indices
+                    alpha = if (isEnabled) 1f else .25f
+                    setOnClickListener {
+                        Collections.swap(ordered, index, next)
+                        notifyDataSetChanged()
+                    }
+                }
+                return item
+            }
+        }
+        importDialog = EditorDialog(this, "Import order", if (asProject) "Create project" else "Import", list) {
             start(ordered.toList())
         }.also { dialog -> dialog.setOnDismissListener { importDialog = null }; dialog.show() }
     }
 
-    private fun importBatch(uris: List<Uri>, target: MediaImport, asProject: Boolean = false) {
+    private fun importBatch(uris: List<Uri>, target: MediaImport, asProject: Boolean = false,
+                            names: Map<Uri, String> = emptyMap()) {
+        if (!asProject && (target.project != editor.project.id ||
+                target.site != null && target.site !in TimelineRules.insertionSites(editor.project))) {
+            message("The project changed. Select the items again.")
+            return
+        }
         val expected = target.base ?: editor.project.duplicate()
         if (asProject && !saveProject()) return
         val newProject = if (asProject) datedProject() else null
@@ -1434,17 +1536,23 @@ class MainActivity : Activity() {
         val working=File(store.media,".$name")
         val destination=File(store.media,name)
         val signal=android.os.CancellationSignal()
-        panels.progress("Importing ${uris.size} items…", 0f) { signal.cancel() }
+        panels.progress(if (uris.size==1) "Importing…" else "Importing ${uris.size} items…", 0f) { signal.cancel() }
         ProjectAssets.begin(working,destination)
         worker.execute {
+            var item = -1
+            var label = ""
             try {
                 check(working.mkdir()) { "Cannot stage the selected media" }
                 val marker=".myrec-import"
                 java.io.FileOutputStream(File(working,marker)).use { out ->
                     out.write(projectId.toByteArray());out.fd.sync()
                 }
+                val checksums = mutableMapOf<String,String>()
+                val buffer = ByteArray(256 * 1024)
                 val clips = uris.mapIndexed { index, uri ->
                     signal.throwIfCanceled()
+                    item = index
+                    label = names[uri] ?: documentName(uri, "", signal)
                     val ext = android.webkit.MimeTypeMap.getSingleton()
                         .getExtensionFromMimeType(contentResolver.getType(uri))?.takeIf { it.all(Char::isLetterOrDigit) } ?: "media"
                     val file=File(working,"${index+1}.$ext")
@@ -1454,7 +1562,7 @@ class MainActivity : Activity() {
                         val storage=MediaStorage()
                         storage.requireSpace(working,"Not enough storage to import",size.coerceAtLeast(0))
                         java.io.FileOutputStream(file).use { out ->
-                            val buffer=ByteArray(128*1024)
+                            val digest=java.security.MessageDigest.getInstance("SHA-256")
                             var copied=0L
                             while (true) {
                                 signal.throwIfCanceled()
@@ -1462,26 +1570,31 @@ class MainActivity : Activity() {
                                 if (count<0) break
                                 storage.requireSpace(working,"Not enough storage to import",count.toLong())
                                 out.write(buffer,0,count)
+                                digest.update(buffer,0,count)
                                 copied+=count
                             }
                             check(copied>0 && (size<0 || copied==size)) { "The selected media did not transfer completely" }
                             out.fd.sync()
+                            check(file.length()==copied) { "Incomplete media copy" }
+                            checksums[File(destination,file.name).absolutePath] = digest.digest().joinToString("") { "%02x".format(it) }
                         }
                     } }
                     ProjectStore.inspect(file).also {
+                        it.originalName = label.takeIf { name -> name.isNotBlank() && name.length <= 255 }
                         check(it.video || it.audio) { "This file has no playable tracks" }
                         if (target.audio) {
                             check(it.audio) { "This file has no playable audio" }
                             it.video=false;it.linked=false
                         }
-                        ui.post { if (!isDestroyed) panels.updateProgress((index+1f)/uris.size) }
+                        ui.post { if (!isDestroyed && !signal.isCanceled) panels.updateProgress((index+1f)/uris.size) }
                     }
                 }
+                item = -1
                 val shape = clips.firstOrNull { it.video }?.let { ProjectStore.shape(it.path) }
                 signal.throwIfCanceled()
                 store.publishMedia(working,destination)
                 val imported=clips.map { clip -> clip.copy(path=File(destination,File(clip.path).name).absolutePath) }
-                // Build the first preview window while registration reads the original.
+                // Warm the same window that opens when the import completes.
                 val first=imported.firstOrNull { it.video && !it.photo }
                 val lead=if (asProject && first!=null && shape!=null && maxOf(shape.first,shape.second)>=3840)
                     CountDownLatch(1) else null
@@ -1489,7 +1602,7 @@ class MainActivity : Activity() {
                     if (!isDestroyed && !signal.isCanceled) mediaIndex.prepareImport(first,signal,lead)
                     else lead?.countDown()
                 }
-                if (!signal.isCanceled) for (clip in imported) store.registerMedia(projectId,clip.path)
+                if (!signal.isCanceled) store.rememberHashes(projectId,checksums)
                 // Give a cold 4K decoder a short head start before playback
                 // and the filmstrip compete for it. Never wait on the UI.
                 if (!signal.isCanceled) lead?.await(180,java.util.concurrent.TimeUnit.MILLISECONDS)
@@ -1497,23 +1610,27 @@ class MainActivity : Activity() {
                     var saving=false
                     try {
                         if (isDestroyed || isFinishing) return@post
-                        panels.close()
                         if (signal.isCanceled) return@post
+                        panels.close()
                         check(editor.project==expected) { "Import cancelled because the project changed" }
                         val base=if (newProject!=null) EditSession(newProject) else editor.session()
                         val draft=Editor(base.project.duplicate()).apply {
                             load(project,base)
-                            insertBatch(imported,if (asProject) 0.0 else target.at,target.layer,shape)
+                            insertBatch(imported,if (asProject) 0.0 else target.at,target.layer,shape,target.site)
                         }
                         val session=draft.session()
                         saving=true
                         store.save(session)
                         File(destination,marker).delete()
-                        editor.load(session.project,session)
-                        editor.cursor=draft.cursor
-                        editor.selected.addAll(draft.selected)
+                        saveWarning?.visibility = View.GONE
+                        editor.load(session.project,session) {
+                            if (!asProject) {
+                                editor.selected.addAll(draft.selected)
+                                editor.cursor = draft.cursor
+                            }
+                            refreshEditor()
+                        }
                         if (asProject) showEditor()
-                        playback.seek(editor.cursor)
                     } catch (e: Exception) {
                         message(e.message ?: "Cannot import these items")
                     } finally {
@@ -1530,7 +1647,26 @@ class MainActivity : Activity() {
                 working.deleteRecursively()
                 destination.deleteRecursively()
                 ProjectAssets.end(working,destination)
-                ui.post { if (!isDestroyed) { panels.close();if (!cancelled) message(e.message ?: "Cannot import these items") } }
+                ui.post {
+                    if (isDestroyed || isFinishing) return@post
+                    if (cancelled) return@post
+                    panels.close()
+                    if (item < 0 || target.audio || editor.project != expected) {
+                        message(e.message ?: "Cannot import these items")
+                        return@post
+                    }
+                    val reason = if (e is java.io.FileNotFoundException || e is SecurityException)
+                        "Make sure the file is downloaded and accessible on this phone."
+                        else e.message ?: "Check that the file is a supported video or photo."
+                    importDialog = EditorDialog(this, "Couldn’t add item ${item+1} of ${uris.size}", "Retry selection",
+                        message = if (label.isBlank()) reason else "$label\n$reason") {
+                        if (editor.project == expected) importBatch(uris,target,asProject,names)
+                        else message("The project changed. Select the items again.")
+                    }.also { dialog ->
+                        dialog.setOnDismissListener { if (importDialog === dialog) importDialog = null }
+                        dialog.show()
+                    }
+                }
             }
         }
     }

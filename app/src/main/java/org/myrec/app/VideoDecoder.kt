@@ -210,7 +210,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
             lastTime>=0 && (target>lastTime+750000 || target<lastTime-tolerance))) seek(target)
         interruptedAt=-1L
         positioned = true
-        val deadline = System.nanoTime() + 10_000_000_000L
+        val deadline = System.nanoTime() + if (surface != null) 1_000_000_000L else 10_000_000_000L
         var references=false
         while (!outputDone && !cancelled() && System.nanoTime() < deadline) {
             var fed = false
@@ -329,6 +329,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
             interruptedAt = target
             return null
         }
+        if (surface != null && !outputDone) surfaceTime = 0L
         return last?.let { it.copy(it.config!!, true) }
     }
 

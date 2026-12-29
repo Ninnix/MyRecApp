@@ -91,7 +91,7 @@ class ReferenceSlider(context: Context, private val unit: Float) : SeekBar(conte
         )
         paint.color = progressTintList?.defaultColor ?: Color.rgb(255, 55, 74)
         canvas.drawRoundRect(0f, middle - radius, x, middle + radius, radius, radius, paint)
-        paint.color = Color.WHITE
+        paint.color = thumbTintList?.defaultColor ?: Color.WHITE
         canvas.drawRoundRect(
             x - half,
             middle - 7f * unit,

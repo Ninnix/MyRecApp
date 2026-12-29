@@ -26,7 +26,7 @@ import kotlin.math.*
 class Capture(
     private val activity: MainActivity,
     private val store: ProjectStore,
-    private val onClip: (Clip, Double?, Int) -> Unit,
+    private val onClip: (Clip, CaptureReceipt?, Int) -> Unit,
     private val onEdit: () -> Unit,
 ) : FrameLayout(activity) {
     private val texture = TextureView(activity)
@@ -83,6 +83,22 @@ class Capture(
     private val cameraHandler = Handler(handlerThread.looper)
     private val ui = Handler(Looper.getMainLooper())
     private val prefs = activity.captureSettings
+    private val allowPlayback get() = prefs.getBoolean("allowAudioPlayback",false)
+    private var playbackFocus: AudioFocusRequest? = null
+
+    private fun updatePlaybackFocus() {
+        if (closed || allowPlayback) {
+            playbackFocus?.let { audioManager.abandonAudioFocusRequest(it) }
+            playbackFocus = null
+        } else if (playbackFocus == null) {
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+                .build()
+            if (audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+                playbackFocus = request
+        }
+    }
     private val horizon=CameraHorizon(activity,cameraHandler)
     internal var faceFollowEnabled=prefs.getBoolean("followFace",false)
         private set
@@ -450,6 +466,7 @@ class Capture(
     fun resumeCamera() {
         if (closed) refreshCameras()
         closed = false
+        updatePlaybackFocus()
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
         updateLight()
         val now = System.nanoTime()
@@ -1767,7 +1784,8 @@ class Capture(
             }
             bindRecordedBackground(liveEffects)
             softwareStabilization=if (useEditorStabilization) Effect.create("Stabilize") else null
-            receipt=store.beginCapture(activity.editor.project,file,liveEffects.filter { it.kind !in setOf("Dolly Zoom","Crash Zoom") }+listOfNotNull(softwareStabilization),activity.recordingInsertion())
+            receipt=store.beginCapture(activity.editor.project,file,liveEffects.filter { it.kind !in setOf("Dolly Zoom","Crash Zoom") }+listOfNotNull(softwareStabilization),
+                activity.recordingInsertion(), atSite = activity.recordingAtSite())
             recordingDisplayRotation=activity.windowManager.defaultDisplay.rotation
             recordingOrientation=cameraOrientation()
             // Keep the preview's coordinate system for composition and lens changes.
@@ -2105,11 +2123,11 @@ class Capture(
             if (preparedClip != null)
                 try {
                     val clip = preparedClip.getOrThrow()
-                    if (completed == null || completed.project == activity.editor.project.id) onClip(clip,completed?.insertion,r?.fps ?: captureFps)
+                    if (completed == null || completed.project == activity.editor.project.id) onClip(clip,completed,r?.fps ?: captureFps)
                     else {
                         val target = store.editor(Project(id = completed.project))
                         if (completed.insertion == null) target.appendRecording(clip)
-                        else target.insertBatch(listOf(clip), completed.insertion, completed.layer)
+                        else completed.insert(target, clip)
                         store.save(target, false)
                         activity.message("Take saved in ${target.project.name}")
                     }
@@ -2745,47 +2763,57 @@ class Capture(
         ui.post(refresh)
     }
 
+    private var moreDialog: EditorDialog? = null
+
     private fun moreSettings() {
-        activity.choose(
-            "More settings",
-            listOf(
-                "Resolution · ${prefs.getString("quality","1080p")}",
-                "Frame rate · $captureFps fps",
-                "Microphone priority",
-                "Mirror selfie preview · ${if (mirrorPreview) "On" else "Off"}",
-                "Save mirrored selfies · ${if (mirrorRecording) "On" else "Off"}",
-                "Max angle · %.1f°".format(horizonDegrees),
-                "Reset framing",
-            ),
-            disabled = if (recording) setOf(0,1,4) else if (dualLayout!=4) setOf(1) else emptySet(),
-        ) { i ->
-            when (i) {
-                0 ->
-                    if (recording) activity.message("Stop recording to change resolution")
-                    else
-                        activity.choose("Resolution", listOf("1080p", "4K")) {
-                            prefs
-                                .edit()
-                                .putString("quality", if (it == 0) "1080p" else "4K")
-                                .apply()
-                            closeCamera(keepPreview=true)
-                            openDefault()
-                        }
-                1 ->
-                    if (recording) activity.message("Stop recording to change frame rate")
-                    else if (dualLayout==4 && cameraId.isNotEmpty()) {
-                        val chars=cameraInfo.getValue(cameraId)
-                        val rates=listOf(24,30,60).filter { supportedRate(chars,it)!=null }
-                        if (rates.isNotEmpty())
-                            activity.choose("Frame rate",rates.map { "$it fps" }) { setFrameRate(rates[it]) }
-                    }
-                2 -> priority(microphoneDevices())
-                3 -> { setMirrorPreview(!mirrorPreview); moreSettings() }
-                4 -> { setMirrorRecording(!mirrorRecording); moreSettings() }
-                5 -> horizonSettings()
-                6 -> { composition?.reset(); rememberLayout(); overlay.invalidate() }
+        val u = InspectorUi(activity,resources.displayMetrics.density * 1.25f)
+        val body = u.column()
+        val dialog = EditorDialog(activity,"More settings","Done",body,cancelLabel=null)
+        fun setting(label: String, enabled: Boolean = true, change: () -> Unit) {
+            val row = u.disclosure(label,false) { dialog.dismiss(); change() }
+            row.isEnabled = enabled
+            row.alpha = if (enabled) 1f else .4f
+            u.add(body,row,36f)
+        }
+        u.add(body,u.text("Audio",10f,Color.LTGRAY,true))
+        val playback = Switch(activity).apply {
+            text = "Allow audio playback"
+            setTextColor(Color.WHITE)
+            isEnabled = !recording
+            isChecked = allowPlayback
+            setOnCheckedChangeListener { _,allow ->
+                if (!recording) {
+                    prefs.edit().putBoolean("allowAudioPlayback",allow).apply()
+                    updatePlaybackFocus()
+                }
             }
         }
+        u.add(body,playback,38f)
+        u.add(body,u.text("Keep music and other audio apps playing while you use the camera. Your video records the selected microphone.",10f,Color.LTGRAY))
+        setting("Microphone priority") { priority(microphoneDevices()) }
+        u.divider(body)
+        u.add(body,u.text("Video",10f,Color.LTGRAY,true))
+        setting("Resolution · ${prefs.getString("quality","1080p")}", !recording) {
+            activity.choose("Resolution", listOf("1080p", "4K")) {
+                prefs.edit().putString("quality", if (it == 0) "1080p" else "4K").apply()
+                closeCamera(keepPreview=true)
+                openDefault()
+            }
+        }
+        setting("Frame rate · $captureFps fps", !recording && dualLayout==4 && cameraId.isNotEmpty()) {
+            val chars=cameraInfo.getValue(cameraId)
+            val rates=listOf(24,30,60).filter { supportedRate(chars,it)!=null }
+            if (rates.isNotEmpty())
+                activity.choose("Frame rate",rates.map { "$it fps" }) { setFrameRate(rates[it]) }
+        }
+        u.toggle(body,"Mirror selfie preview",mirrorPreview) { setMirrorPreview(it) }
+        u.toggle(body,"Save mirrored selfies",mirrorRecording) { setMirrorRecording(it) }
+        body.getChildAt(body.childCount-1).isEnabled = !recording
+        setting("Max angle · %.1f°".format(horizonDegrees)) { horizonSettings() }
+        setting("Reset framing") { composition?.reset(); rememberLayout(); overlay.invalidate() }
+        moreDialog = dialog
+        dialog.setOnDismissListener { moreDialog = null }
+        dialog.show()
     }
 
     internal var cameraReadTime: ((Double)->Unit)?=null
@@ -3295,11 +3323,13 @@ class Capture(
         teleprompter.dismissSettings()
         lightColorPicker?.dismiss()
         horizonPopup?.dismiss()
+        moreDialog?.dismiss()
         settingsPopup?.dismiss()
         lightPopup?.dismiss()
         gainPopup?.dismiss()
         if (recording && !paused) pause()
         closed = true
+        updatePlaybackFocus()
         teleprompter.tick()
         horizon.close()
         stopMeter()
@@ -3312,11 +3342,13 @@ class Capture(
         teleprompter.dismissSettings()
         lightColorPicker?.dismiss()
         horizonPopup?.dismiss()
+        moreDialog?.dismiss()
         settingsPopup?.dismiss()
         lightPopup?.dismiss()
         gainPopup?.dismiss()
         if (recording) stop()
         closed = true
+        updatePlaybackFocus()
         teleprompter.tick()
         horizon.close()
         stopMeter()

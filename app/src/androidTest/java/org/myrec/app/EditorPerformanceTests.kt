@@ -28,7 +28,8 @@ object EditorPerformanceTests {
                 if (done) return
                 Thread.sleep(20)
             }
-            error(message)
+            val surface = a.editorView.directPreview
+            error("$message (playing=${a.playback.playing}, cursor=${a.editor.cursor}, surface=${surface?.showing}, updates=${surface?.presented})")
         }
         test("overlays reuse full export pixels, downsample previews and reread a replaced image") {
             val file = File(a.cacheDir, "performance-overlay.png")
@@ -145,7 +146,8 @@ object EditorPerformanceTests {
             val pixels=screen()
             val rows=pixels.chunked(19)
             check(pixels.all { abs(Color.red(it)-Color.green(it))<=2 && abs(Color.red(it)-Color.blue(it))<=2 })
-            check(rows.count { Color.red(it[13])-Color.red(it[5])>40 } > rows.size/2)
+            val contrast = rows.map { Color.red(it[13]) - Color.red(it[5]) }
+            check(contrast.count { it > 40 } > rows.size/2) { "Unexpected mirrored contrast $contrast at ${a.editor.cursor}" }
             val ticks=mutableListOf<Long>()
             val clock=object:android.view.Choreographer.FrameCallback {
                 var last=-1L

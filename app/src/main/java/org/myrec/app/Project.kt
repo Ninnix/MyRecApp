@@ -126,21 +126,27 @@ data class Clip(
     val bookmarks: MutableList<SourceBookmark> = mutableListOf(),
     var speedId: String? = null,
     var mutedGainDb: Float? = null,
+    var originalName: String? = null,
 ) {
+    val displayName get() = originalName ?: java.io.File(path).name
     val volumeDb get()=if (gainDb<=-60f) mutedGainDb ?: gainDb else gainDb
+    // Native cuts store source seconds but round durations to 240000 Hz.
+    // Preserve the clock without creating a Speed edit for half a tick.
+    val roundedCut: Boolean get() {
+        if (rate == 1.0 || speedId != null) return false
+        val span = sourceOut - sourceIn
+        return abs(span - span / rate) <= .5 / 240000
+    }
     val speedEditId: String?
-        get() = if (frozen == null && abs(rate - 1) > .000001)
+        get() = if (frozen == null && abs(rate - 1) > .000001 && !roundedCut)
             speedId ?: UUID.nameUUIDFromBytes("$id:speed".toByteArray()).toString() else null
 
-    private var rateState: RateState? = null
-    private var spans = emptyList<PlaybackSpan>()
+    @Volatile private var rateState: RateState? = null
     val playbackSpans: List<PlaybackSpan>
         get() {
-            val state = RateState(rate, sourceIn, sourceOut, pauses, effects.filter {
-                it.kind == "Step Printing" || it.kind == "Undercranking"
-            }.map { it.copyEffect() })
-            if (state != rateState) { spans = computePlaybackSpans(); rateState = state }
-            return spans
+            val saved = rateState
+            if (saved != null && saved.matches(this)) return saved.spans
+            return RateState(this).also { rateState = it }.spans
         }
     val effectiveRate get() = rateAt(sourceIn)
     val duration get() = frozen?.duration ?: playbackSpans.sumOf { it.duration }
@@ -311,18 +317,42 @@ data class Project(
         return from..to
     }
 
-    fun events(): List<Double> =
-        (listOf(0.0, duration) + markers() +
-                clips.flatMap { c ->
-                    listOf(c.start, c.end) +
-                        c.effects.flatMap {
-                            listOf(c.start + it.from, c.start + min(c.duration, it.to))
-                        }
-                } +
-                transitions.flatMap { listOf(it.begin, it.cut, it.end) })
-            .map { it.coerceIn(0.0, duration) }
-            .distinct()
-            .sorted()
+    fun events(effectsOnly: Boolean = false): List<Double> {
+        val end = duration
+        val stops = sortedSetOf(0.0, end)
+        val changes = mutableMapOf<Pair<Double, Any>, Int>()
+        fun edge(time: Double, effect: Any, delta: Int) {
+            val point = TimelineMove.time(time).coerceIn(0.0, end)
+            if (!effectsOnly) { stops.add(point); return }
+            // Equal treatments meeting at a plain split cancel at that edge.
+            val key = point to effect
+            changes[key] = (changes[key] ?: 0) + delta
+        }
+        fun region(from: Double, to: Double, effect: Any) {
+            if (from >= to) return
+            edge(from, effect, 1)
+            edge(to, effect, -1)
+        }
+        if (!effectsOnly) stops.addAll(markers())
+        for (c in clips) {
+            if (!effectsOnly) { stops.add(c.start); stops.add(c.end) }
+            for (fx in c.effects) if (fx.enabled)
+                region(c.start + fx.from, c.start + min(c.duration, fx.to),
+                    if (effectsOnly) fx.copy(id = "", from = 0.0, to = 0.0) else fx)
+            if (c.rate != 1.0) region(c.start, c.end, "speed" to c.rate)
+            if (!c.audio) continue
+            if (c.gainDb != 0f) region(c.start, c.end, "gain" to c.gainDb)
+            c.fadeIn?.let { region(c.start, c.start + it.remaining(c.duration), "in" to it.seconds) }
+            c.fadeOut?.let { region(c.end - it.remaining(c.duration), c.end, "out" to it.seconds) }
+            for (mute in c.censors) region(c.start + mute.from, c.start + mute.to, mute.settings)
+        }
+        for (tr in transitions) {
+            if (!effectsOnly) stops.add(tr.cut.coerceIn(0.0, end))
+            region(tr.begin, tr.end, tr)
+        }
+        for ((key, count) in changes) if (count != 0) stops.add(key.first)
+        return stops.toList()
+    }
 
     fun markers(): List<Double> = resolvedBookmarks().map { it.time }.distinct().sorted()
 
@@ -374,6 +404,21 @@ class Editor(var project: Project = Project()) {
         val old = originals[clip.path]
         if (old == null || clip.sourceOut > old.sourceOut)
             originals[clip.path] = clip.duplicate().apply { start = 0.0 }
+    }
+
+    fun unusedTakes(): List<Clip> {
+        val used = project.clips.filter { it.video }.mapTo(hashSetOf()) { it.path }
+        return originals.values.filter { it.video && it.path !in used }.map { it.duplicate() }
+    }
+
+    fun insertUnused(paths: List<String>, at: Double, site: VideoInsertionSite? = null) {
+        require(paths.isNotEmpty() && paths.distinct().size == paths.size)
+        val available = unusedTakes().associateBy { it.path }
+        val clips = paths.map { path ->
+            val source = available[path] ?: error("This take is no longer available")
+            source.duplicate(newId = true)
+        }
+        insertBatch(clips, at, site = site)
     }
 
     fun session(): EditSession {
@@ -443,7 +488,7 @@ class Editor(var project: Project = Project()) {
     private var moveSelectionBefore = setOf<String>()
     private var moveRangeBefore: ClosedFloatingPointRange<Double>? = null
 
-    fun load(project: Project, saved: EditSession? = null) {
+    fun load(project: Project, saved: EditSession? = null, loaded: () -> Unit = onChange) {
         this.project = project
         resetHistory()
         if (saved != null) {
@@ -461,7 +506,7 @@ class Editor(var project: Project = Project()) {
         clearSelection()
         cursor = 0.0
         wholeProject = false
-        onChange()
+        loaded()
     }
 
     fun change(block: () -> Unit) {
@@ -664,12 +709,12 @@ class Editor(var project: Project = Project()) {
         return if (snap) TimelineSnap.snap(project, bounded, pointsPerSecond) else bounded
     }
 
-    fun jump(forward: Boolean) {
-        val points = project.events()
+    fun jump(forward: Boolean, effectsOnly: Boolean = false) {
+        val points = project.events(effectsOnly)
+        val tolerance = 1.0 / 120
         cursor =
-            if (forward) points.firstOrNull { it > cursor + 0.035 } ?: project.duration
-            else points.lastOrNull { it < cursor - 0.035 } ?: 0.0
-        onChange()
+            if (forward) points.firstOrNull { it > cursor + tolerance } ?: project.duration
+            else points.lastOrNull { it < cursor - tolerance } ?: 0.0
     }
 
     // A cut keeps shared effect identities and independent parameter values.
@@ -766,11 +811,14 @@ class Editor(var project: Project = Project()) {
         val r = range
         return when {
             r != null -> project.clips.filter { it.start < r.endInclusive && it.end > r.start }
-            selected.isNotEmpty() -> project.clips.filter { it.id in TimelineMove.linked(project, selected) }
-            else ->
-                project.clips.filter {
-                    it.contains(cursor.coerceAtMost(max(0.0, project.duration - 0.001)))
-                }
+            selected.isNotEmpty() -> {
+                val ids = TimelineMove.linked(project, selected)
+                project.clips.filter { it.id in ids }
+            }
+            else -> {
+                val time = cursor.coerceAtMost(max(0.0, project.duration - 0.001))
+                project.clips.filter { it.contains(time) }
+            }
         }
     }
 
@@ -1339,15 +1387,16 @@ class Editor(var project: Project = Project()) {
         return result.distinctBy { Triple(it.kind, it.at, it.right) }
     }
 
-    fun paste(target: PasteTarget? = null) {
+    fun paste(target: PasteTarget? = null, site: VideoInsertionSite? = null) {
         if (clipboard.isEmpty()) return
         change {
             val length = clipboard.maxOf { it.end }
             val hasPicture = clipboard.any { it.video }
-            var position = target?.at ?: cursor
-            if (target?.gap != null && hasPicture) {
-                val overflow = max(0.0, length - target.gap.duration)
-                if (overflow > 0) { shiftParts(project.clips.filter { it.start >= target.gap.end }.map { it.id }.toSet(), overflow);project.shiftBookmarks(target.gap.end,overflow) }
+            var position = target?.at ?: site?.start ?: cursor
+            if (site != null && hasPicture) {
+                position = openSite(site, length)
+            } else if (target?.gap != null && hasPicture) {
+                position = openSite(VideoInsertionSite(target.gap.start, target.gap.end), length)
             } else if (target?.kind == PasteKind.SOUND && !hasPicture && target.right != null) {
                 val chain = TimelineMove.companions(project, setOf(target.right)).getValue(MoveScope.RIGHT)
                 shiftParts(chain.filter { id -> project.clips.any { it.id == id && it.start >= position } }.toSet(), length)
@@ -1384,8 +1433,28 @@ class Editor(var project: Project = Project()) {
         }
     }
 
+    private fun openSite(site: VideoInsertionSite, length: Double): Double {
+        val position = site.position(length)
+        val edge = site.next ?: return position
+        val overflow = TimelineMove.time(position + length - edge)
+        if (overflow <= 0) return position
+        // A score under the gap plays through. Only sound linked to the
+        // following pictures needs a cut where the extra time opens.
+        if (project.clips.any { it.audio && it.start < edge && it.end > edge && it.link != null }) {
+            val right = project.clips.filter { it.video && it.start >= edge }.mapTo(hashSetOf()) { it.id }
+            splitAt(edge, TimelineMove.linked(project, right), precise = true)
+        }
+        shiftParts(project.clips.filter { it.start >= edge }.mapTo(hashSetOf()) { it.id }, overflow)
+        project.shiftBookmarks(edge, overflow)
+        return position
+    }
+
     private fun openPictureTime(at: Double, length: Double, rightId: String? = null): Double {
         if (length <= .000001) return at
+        if (rightId == null && at >= project.duration) {
+            project.shiftBookmarks(at, length)
+            return at
+        }
         project.transitions.filter { at > it.begin && at < it.end }.toList().forEach(::detachTransition)
         val position = rightId?.let { id -> project.clips.firstOrNull { it.id == id }?.start } ?: at
         val pictures = project.clips.filter { it.video }.map { it.id }.toSet()
@@ -1663,36 +1732,44 @@ class Editor(var project: Project = Project()) {
     }
 
     fun insert(clip: Clip) {
-        change {
-            val gap = TimelineRules.gap(project, cursor, true)
-            val at = gap?.start ?: cursor
-            if (gap != null) {
-                val overflow = max(0.0, clip.duration - gap.duration)
-                if (overflow > 0) { shiftParts(project.clips.filter { it.start >= gap.end }.map { it.id }.toSet(), overflow);project.shiftBookmarks(gap.end,overflow) }
-            } else openPictureTime(at, clip.duration)
-            clip.start = at
-            clip.track = (project.clips.filter { it.video }.maxOfOrNull { it.track } ?: -1) + 1
-            project.clips.add(clip)
-            clearSelection(); selected.add(clip.id); cursor = clip.end
-        }
+        val gap = TimelineRules.gap(project, cursor, true)
+        insertBatch(listOf(clip), cursor, site = gap?.let { VideoInsertionSite(it.start, it.end) })
     }
 
-    fun insertBatch(clips: List<Clip>, at: Double, layer: Boolean = false, shape: Pair<Int, Int>? = null) {
+    fun insertBatch(clips: List<Clip>, at: Double, layer: Boolean = false,
+                    shape: Pair<Int, Int>? = null, site: VideoInsertionSite? = null) {
         if (clips.isEmpty()) return
         require(shape == null || shape.first in 1..16384 && shape.second in 1..16384) { "This media's dimensions are unsupported" }
         check(batch == null) { "Finish the current edit before importing" }
-        beginBatch()
-        try {
+        change {
             if (shape != null && project.clips.none { it.video }) {
                 project.width = shape.first; project.height = shape.second
             }
-            cursor = at.coerceIn(0.0, project.duration)
-            for (clip in clips) {
-                if (layer) { addLayer(clip, cursor); cursor = clip.end }
-                else insert(clip)
+            val point = at.coerceIn(0.0, project.duration)
+            val length = clips.sumOf { it.duration }
+            var position = when {
+                layer -> point
+                site != null -> openSite(site, length)
+                else -> openPictureTime(point, length)
             }
-            endBatch(false)
-        } catch (e: Exception) { endBatch(true); throw e }
+            var video = project.clips.filter { it.video }.maxOfOrNull { it.track } ?: -1
+            var audio = project.clips.filter { it.audio }.maxOfOrNull { it.track } ?: -1
+            clearSelection()
+            cursor = position
+            for (clip in clips) {
+                clip.start = position
+                clip.track = 1 + when {
+                    !layer || !clip.audio -> video
+                    clip.video -> max(video, audio)
+                    else -> audio
+                }
+                if (clip.video) video = clip.track
+                if (clip.audio) audio = max(audio, clip.track)
+                project.clips.add(clip)
+                selected.add(clip.id)
+                position = clip.end
+            }
+        }
     }
 
     fun addLayer(clip: Clip, at: Double = cursor) {

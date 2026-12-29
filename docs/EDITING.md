@@ -4,11 +4,15 @@ The first action row is Start, Split, Tools, Export. Start marks a range; after
 marking it becomes End, then Move end.
 
 Tap the preview or Play to start and pause. Double-tap Play to audition around
-the cursor. The transport buttons move between editing events and return to
-the previous position. Review speed changes playback without changing the edit.
+the cursor. Tap the arrows next to Play to move between edits or hold one to
+skip plain cuts and go to the next or previous effect change. The outer
+buttons jump between bookmarks. Tap the speed at the lower left of the
+preview to review at 1×, 1.5×, 2×, 2.5× or 3×. You can change speed while
+playing. This leaves the edit and export speed unchanged.
 
 Pinch the preview continuously from 1× to 8× to inspect it, then drag to pan.
-Reset returns to the fitted picture. Inspection changes the view without
+Tap the inward arrows at the lower right to fit the picture again at the
+same review speed. Inspection changes the view without
 changing the edit or export. Tools with draggable content offer Inspect/Edit;
 Crop uses its Frame/Preview tabs. Playback controls return to Play when a preview
 finishes, including a draft that changes the timeline length.
@@ -22,12 +26,27 @@ together. Tap Start or End to use the playhead, or use − and + to step by one
 frame. Hold a clip edge to trim the clip and its aligned linked sound. The yellow
 Snap to cuts button turns snapping on or off.
 
-The + button offers Insert video, Add video layer, and Add audio. Insert video
-accepts videos and photos together. Review the numbered order and use the arrows
-to reorder before importing. The batch makes room at the playhead as one undoable
-edit; photos start at three seconds and honor their stored orientation. Layers
-start on separate tracks and leave existing clips in place. Add audio gives the
-imported sound a waveform of its own.
+Tap **+** beside the timeline to insert at the playhead. The **+** buttons
+inside the picture lane use the neighboring clips. At the start, the last new
+clip meets the first existing picture. In a gap, the first new clip starts
+at the left edge, even if you have zoomed in until the edge is off screen.
+Only the excess moves later clips forward. A soundtrack playing under the
+gap continues. At the end, the first new clip follows the last picture even
+when the soundtrack runs longer.
+
+**From Photos** starts with the order the picker returns. **From Files**
+starts in filename order, with take 2 before take 10. Review the numbered
+list and use the arrows to change the order. The whole batch is one undoable
+edit. Photos start at three seconds and honor their stored orientation.
+If an item is unavailable, download it and tap **Retry selection**.
+
+**Unused takes** appears when a video or photo is still in the project but
+absent from the picture timeline. Tap takes to build the playback order. Drag
+the handles to reorder them or tap a selected row to remove it from this list.
+Tap **Insert** to select the new clips and return to the start of the first one.
+**Record here** adds new footage. **Paste here** appears after copying clips.
+**Add video layer** and **Add audio** keep existing clips in place. Use
+**Record now** in Add audio to record a voiceover.
 
 Select a clip or range, then Copy or Cut. Copies omit wholly unselected gaps;
 a marked range preserves its timing. Paste can insert linked picture and sound
@@ -64,10 +83,17 @@ added as sound. Zoom in to inspect the processed waveform with separate positive
 and negative peaks. The display recalculates after edits.
 
 Drag vertically on audio to change gain. Mark a range first to limit the edit.
-A cancelled drag discards its preview. Releasing commits one undoable change.
-Volume gives you gain, mute, reset,
-and preview controls. Apply keeps the draft. Remove resets the selected gain
-and can be undone. Fade in and Fade out have separate durations, exact time entry,
+The waveform previews the adjustment. The level beside your finger turns red
+if the mix clips. Slide sideways until **Cancel** appears to discard the preview.
+Otherwise, releasing commits one undoable change.
+Volume adjusts gain from −40 to +12 dB in half-decibel steps. **Mixed levels**
+means the selected parts have different gains. Choose a level to give them a
+common gain while keeping muted parts muted. **Clipping at this level** warns
+when the mixed sound would exceed full scale. Reduce the gain or check the
+overlapping tracks. Apply keeps the draft. Remove resets the selected gain
+and clears mute in one undoable edit.
+
+Fade in and Fade out have separate durations, exact time entry,
 Off and edge auditions. With several selected audio parts, only the first start
 and last end receive the fades. Splitting inside a fade keeps its slope.
 
@@ -108,18 +134,25 @@ adds a separate project card. Unreadable files stay with the original collection
 they can still be saved. A file with no readable picture is not made into a
 synthetic black take.
 
-Zip project offers MyRec and compatible YouRec archives. MyRec ZIP includes the
-originals, every editing state, and Timeline.otio. Use Projects → Import to
-start a new project from videos and photos, restore a ZIP or import an OTIO
-timeline. Review the order before choosing Create project. Your previous edit
-stays in Projects. Restore checks entry
-paths and checksums. Missing or damaged media keeps its editing history; damaged
+In Projects, open **… → Zip project → YouRec project** to share a compatible
+edit. Choose **MyRec backup** to preserve MyRec-specific settings, the
+originals, every editing state and Timeline.otio. In **Projects → Import**,
+choose **Project ZIP** to restore a copy, or **OpenTimelineIO** for a standalone
+timeline. Use **From Photos** or **Video from Files** to create a new project.
+Review the order before choosing Create project. Your previous edit stays in
+Projects. Restore checks entry paths and checksums.
+Missing or damaged media keeps its editing history. Damaged
 payloads are retained separately. In Original recordings, Relink original lets
 you select the unchanged source. Missing overlay images have a relink action too.
 MyRec verifies the bytes against a checksum recorded before the loss, then
 updates the complete edit and capture history. A source lost before its first
 checksum cannot be verified. Remove unavailable takes keeps the sources and
 history available and removes the missing clips as one undoable edit.
+
+In **Recently deleted**, **Delete All** asks before removing the listed
+projects. After 30 days MyRec offers to review or permanently delete older
+projects. Choose **Not now** to keep them. Original media and recovery
+files can remain on the device after permanent deletion.
 
 Cancellation removes only that operation's unpublished files. Startup cleans
 marked interrupted copies, restores and repairs; referenced history assets and

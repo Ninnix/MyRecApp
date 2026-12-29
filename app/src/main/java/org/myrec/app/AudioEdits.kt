@@ -111,20 +111,69 @@ fun audioFinish(project: Project, clip: Clip, pcm: FloatArray, start: Double, ra
     }
 }
 
+object AudioGainGrid {
+    const val MIN = -40f
+    const val MAX = 12f
+    fun snap(db: Float) = (sign(db) * (abs(db) * 2).roundToInt() / 2).coerceIn(MIN, MAX)
+}
+
+class AudioHeadroom {
+    private var low = 0.0
+    private var high = Double.POSITIVE_INFINITY
+    var silent = true
+        private set
+
+    // Intersect the gains that keep each channel in [-1, 1]. Opposite
+    // polarities can cancel, so reducing the gain can also cause clipping.
+    fun include(selected: Double, other: Double) {
+        if (!selected.isFinite() || !other.isFinite()) { high = -1.0; return }
+        if (abs(selected) <= 1e-12) {
+            if (abs(other) > 1.0) high = -1.0
+            return
+        }
+        silent = false
+        val a = (-1.0 - other) / selected
+        val b = (1.0 - other) / selected
+        low = max(low, min(a, b))
+        high = min(high, max(a, b))
+    }
+
+    fun clips(db: Float): Boolean {
+        val scale = 10.0.pow(db / 20.0)
+        return scale < low - 1e-7 || scale > high + 1e-7
+    }
+}
+
 class AudioEditsDraft(source: Editor, touched: String? = null) {
     private val original = source.project.duplicate()
     private val edit = Editor(original.duplicate()).apply { cursor = source.cursor; range = source.range
         if (range == null && touched != null && touched !in source.selected) selected.add(touched)
         else selected.addAll(source.selected) }
     private val ids = edit.isolateAudioScope()
-    val clips get() = edit.project.clips.filter { it.id in ids }
+    val clips = edit.project.clips.filter { it.id in ids }
+    val levels get() = clips.minOf { it.volumeDb }..clips.maxOf { it.volumeDb }
+    val initialLevels = if (clips.isEmpty()) null else levels
     val project get() = edit.project
     fun target(out: Boolean) = if (out) clips.maxByOrNull { it.end } else clips.minByOrNull { it.start }
     fun gain(db: Float) {
+        val level = AudioGainGrid.snap(db)
         for (clip in clips) {
-            clip.gainDb=db.coerceIn(-60f,24f)
-            clip.mutedGainDb=null
+            if (clip.gainDb <= -60f) clip.mutedGainDb = level
+            else clip.gainDb = level
         }
+    }
+    fun resetGain() { mute(false); gain(0f) }
+    fun drag(distance: Float) {
+        val initial = initialLevels ?: return
+        val mixed = initial.endInclusive - initial.start >= .001f
+        if (mixed && abs(distance) < 12f && levels == initial) return
+        val base = if (distance > 0) initial.endInclusive else initial.start
+        val delta = if (mixed) sign(distance) * max(0f, abs(distance) - 12f) else distance
+        val raw = base + delta * .125f
+        val current = levels
+        if (current.start == current.endInclusive &&
+            abs(current.start - raw) < (if (current.start == 0f) .6f else .4f)) return
+        gain(raw)
     }
     fun mute(muted: Boolean) {
         for (clip in clips) {

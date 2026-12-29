@@ -38,8 +38,6 @@ object YouRecArchive {
         for (clip in ProjectAssets.clips(saved)) sourceClips[clip.path]?.let {
             if (clip.sourceOut>it.sourceOut) it.sourceOut=clip.sourceOut
             it.video=it.video || clip.video;it.audio=it.audio || clip.audio
-            it.marks.addAll(clip.marks.filter { time -> time !in it.marks })
-            it.bookmarks.addAll(clip.bookmarks.filter { mark -> it.bookmarks.none { old -> old.id==mark.id } })
         }
             ?: run { sourceClips[clip.path]=clip.duplicate() }
         require(sourceClips.values.all { it.sourceOut.isFinite() && it.sourceOut in .000001..604800.0 }) { "A source exceeds the compatible archive duration limit" }
@@ -48,15 +46,18 @@ object YouRecArchive {
         val files=linkedMapOf<String,File>();val names=linkedMapOf<String,String>();val hashes=JSONObject()
         for ((index,path) in paths.withIndex()) {
             stop(cancelled);val file=File(path);check(file.isFile) { "An archived original or asset is missing" }
-            val hash=SourceAudio.hash(file,cancelled);val expected=store.trustedHash(project.id,path)
-            check(expected==null || expected==hash) { "An archived source has changed" }
+            // Verify against this identity as we write the ZIP, before publication.
+            val hash=store.trustedHash(project.id,path) ?: SourceAudio.hash(file,cancelled)
             val prefix=if (path in sourceClips) "source" else when (file.extension.lowercase()) { "ttf","otf","ttc","otc" -> "font";else -> if (path in overlays) "image" else "effect" }
             val name=if (prefix=="font") "font-$hash.sfnt" else "$prefix-$hash-${index.toString(16)}.${file.extension.ifEmpty { "media" }}"
             require(flat(name));files[name]=file;names[path]=name;hashes.put(name,hash)
             if (SourceMirror.enabled(path) || File(path+".primaries").takeIf { it.isFile }?.readText()?.trim()?.let { it!="0" }==true)
                 error("YouRec interchange needs this source's camera color or mirror interpretation applied first. Its original has been kept.")
         }
-        for (file in OriginalMedia.files(store,project.id).filter { it.path !in paths }) {
+        // OriginalMedia resolves Android's /data/user/0 and /data/data aliases.
+        val included=paths.mapTo(hashSetOf()) { File(it).canonicalPath }
+        for (file in OriginalMedia.files(store,project.id)) {
+            if (file.path in included) continue
             val name="Recovery/${YouRecDocument.uuid(file.path)}/${file.name}"
             if (!recovery(name)) continue
             stop(cancelled);files[name]=file;hashes.put(name,SourceAudio.hash(file,cancelled))
@@ -82,12 +83,18 @@ object YouRecArchive {
         val now=System.currentTimeMillis()
         fun date(millis: Long)=(if (millis in 1..now) millis else now)/1000.0-978307200.0
         val sources=JSONArray(sourceClips.map { (path,clip) -> JSONObject().put("id",sourceIds.getValue(names.getValue(path))).put("filename",names.getValue(path))
-            .put("duration",clip.sourceOut).put("recordedAt",date(File(path).lastModified())).put("sha256",hashes.getString(names.getValue(path))).put("audioOnly",!clip.video).put("isStillPhoto",clip.photo).put("originalName",File(path).name.take(255))
-            .put("events",JSONArray((clip.bookmarks+clip.marks.map(::recordingBookmark)).filter { !it.local }.distinctBy { it.id }.map { JSONObject().put("id",YouRecDocument.uuid(it.id)).put("time",it.time).put("kind","bookmark").put("detail",it.label) })) })
+            .put("duration",clip.sourceOut).put("recordedAt",date(File(path).lastModified())).put("sha256",hashes.getString(names.getValue(path))).put("audioOnly",!clip.video).put("isStillPhoto",clip.photo).put("originalName",clip.displayName.take(255))
+            .put("events",JSONArray()) })
         val originals=portable.originals.associateBy { it.path }
         for (i in 0 until sources.length()) {
             val item=sources.getJSONObject(i)
             val original=originals[item.getString("filename")] ?: continue
+            // Only recording events predate every edit. Timeline bookmarks
+            // live in their own snapshots so Undo can actually remove them.
+            val events=original.bookmarks+original.marks.map(::recordingBookmark)
+            for (event in events.filter { !it.local }.distinctBy { it.id })
+                item.getJSONArray("events").put(JSONObject().put("id",YouRecDocument.uuid(event.id))
+                    .put("time",event.time).put("kind","bookmark").put("detail",event.label))
             val recipes=YouRecDocument.sourceEffects(original)
             if (recipes.length()>0) item.put("videoEffects",recipes)
         }
@@ -142,6 +149,8 @@ object YouRecArchive {
                         zip.closeEntry()
                     }
                     for ((name,file) in files) {
+                        zip.setLevel(if (file.extension.lowercase() in listOf("mp4","mov","m4v","m4a","jpg","jpeg","heic","webp","png","mp3","aac","flac"))
+                            Deflater.NO_COMPRESSION else Deflater.DEFAULT_COMPRESSION)
                         stop(cancelled);zip.putNextEntry(ZipEntry(name));val sum=MessageDigest.getInstance("SHA-256")
                         file.inputStream().use { input ->
                             val buffer=ByteArray(131072)
@@ -245,6 +254,10 @@ object YouRecArchive {
                 val saved=EditSession(current,undo,redo,captured,originals)
                 val allPaths=ProjectAssets.paths(saved);require(allPaths.all { it in paths })
                 store.publishMedia(working,destination)
+                // The extraction loop verified every present file. Keep its
+                // digest for relinking without reading the whole project again.
+                val absent=missing.toHashSet()
+                store.rememberHashes(id,allPaths.filterNot { it in absent }.associate { paths.getValue(it) to hashes.getString(it) })
                 val restored=ProjectAssets.remap(saved,id,current.name) { paths.getValue(it) }
                 if (header.isNull("myrecExportColor") && restored.project.clips.any { clip ->
                         clip.video && !clip.photo && File(clip.path).isFile && runCatching { WorkingColor.hdr(clip.path) }.getOrDefault(false)

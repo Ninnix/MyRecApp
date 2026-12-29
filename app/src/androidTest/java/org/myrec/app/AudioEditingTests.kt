@@ -3,6 +3,7 @@ package org.myrec.app
 import android.app.Instrumentation
 import android.content.pm.ActivityInfo
 import android.view.View
+import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.SeekBar
@@ -121,6 +122,36 @@ object AudioEditingTests {
         wave.writeBytes(wav.array())
         fun fixture(rate: Double = 1.0) = Project(name = "Audio editing", width = 160, height = 90,
             clips = mutableListOf(Clip(path = wave.path, sourceOut = 2.0, video = false, rate = rate)))
+        test("headroom uses the unbounded stereo sum and respects the listening interval") {
+            val project = fixture()
+            val selected = setOf(project.clips.first().id)
+            project.clips.add(Clip(path = wave.path, video = false, sourceOut = 1.0, start = 1.0))
+            fun measure(from: Double, to: Double) = AudioMixer(project, a.audioCache, interval = from..to).use {
+                it.prepare()
+                it.headroom(selected) { false }
+            }
+            val solo = measure(0.0, 1.0)
+            check(!solo.silent && !solo.clips(10f) && solo.clips(10.5f))
+            val both = measure(1.0, 2.0)
+            check(!both.clips(7f) && both.clips(7.5f))
+            project.clips.last().gainDb = -60f
+            check(!measure(1.0, 2.0).clips(10f))
+        }
+        test("a preview between two speed edits reads only the prepared side of each cut") {
+            val start = 120004 / 240000.0
+            val end = start + .01
+            val project = fixture(2.0)
+            project.clips.single().sourceOut = start * 2
+            project.clips.add(Clip(path = wave.path, video = false, start = start, sourceOut = .01))
+            project.clips.add(Clip(path = wave.path, video = false, start = end, sourceOut = .5, rate = .5))
+            AudioMixer(project, a.audioCache, interval = start..end).use { mixer ->
+                mixer.prepare()
+                mixer.seek(start)
+                val pcm = mixer.read(1024)
+                check(pcm.any { abs(it) > .1f })
+                check(pcm.take(2).all { it == 0f } && pcm.drop(481 * 2).all { it == 0f })
+            }
+        }
         test("mixer seeks and split clips reuse pitch-preserved source audio") {
             val project = fixture(.5)
             val cancelRoot = File(root, "cancelled-cache")
@@ -190,6 +221,68 @@ object AudioEditingTests {
             if ((!bar || root is SeekBar) && (root.contentDescription?.toString() == name || root is TextView && root.text.toString() == name)) return root
             if (root is ViewGroup) for (i in 0 until root.childCount) find(root.getChildAt(i), name, bar)?.let { return it }
             return null
+        }
+        test("volume warns before clipping and steps back to a safe level without changing the saved mix") {
+            val project = fixture().apply { clips.single().gainDb = 10.5f }
+            onMain { a.editor.load(project.duplicate()); a.panels.volume() }
+            val deadline = android.os.SystemClock.uptimeMillis() + 5000
+            var warned = false
+            while (!warned && android.os.SystemClock.uptimeMillis() < deadline) {
+                Thread.sleep(50)
+                onMain { warned = find(a.root, "Clipping at this level") != null }
+            }
+            onMain {
+                check(warned && find(a.root, "Volume, +10.5 dB, Clipping", true) != null)
+                find(a.root, "Decrease gain by 0.5 dB")!!.performClick()
+                check(find(a.root, "Clipping at this level") == null)
+                check(find(a.root, "Volume, +10.0 dB", true) != null)
+                a.panels.close()
+                check(a.editor.project == project && !a.editor.canUndo)
+            }
+        }
+        test("waveform drag warns on the mix and sliding sideways cancels the preview") {
+            val project = fixture().apply { clips.single().gainDb = 10f }
+            onMain { a.editor.load(project.duplicate()); a.editor.scale = 5.0 }
+            Thread.sleep(250)
+            val view = a.editorView
+            val start = android.os.SystemClock.uptimeMillis()
+            fun send(action: Int, sideways: Boolean = false) {
+                val card = checkNotNull(view.clipBounds(project.clips.single().id, true))
+                val x = card.centerX() - if (sideways) view.width * .4f else 0f
+                val y = card.centerY() - if (action == MotionEvent.ACTION_DOWN) 0f else view.height * .1f
+                val event = MotionEvent.obtain(start, android.os.SystemClock.uptimeMillis(), action, x, y, 0)
+                try { view.dispatchTouchEvent(event) } finally { event.recycle() }
+            }
+            onMain { send(MotionEvent.ACTION_DOWN); send(MotionEvent.ACTION_MOVE) }
+            var warned = false
+            while (!warned && android.os.SystemClock.uptimeMillis() < start + 5000) {
+                Thread.sleep(50)
+                onMain { warned = view.accessibilityNodeProvider.findAccessibilityNodeInfosByText("Clipping", -1).orEmpty().isNotEmpty() }
+            }
+            onMain {
+                check(warned && a.playback.previewProject != null)
+                send(MotionEvent.ACTION_MOVE, true)
+                check(a.playback.previewProject == null)
+                send(MotionEvent.ACTION_UP, true)
+                check(a.editor.project == project && !a.editor.canUndo)
+            }
+        }
+        test("a mixed selection sets a common gain without unmuting the second part") {
+            val project = fixture()
+            project.clips.add(Clip(path = wave.path, video = false, start = 2.0, sourceOut = 2.0,
+                gainDb = -60f, mutedGainDb = -6f))
+            onMain {
+                a.editor.load(project.duplicate())
+                a.editor.selected.addAll(project.clips.map { it.id })
+                a.panels.volume()
+                check(find(a.root, "Mixed levels") != null)
+                find(a.root, "Decrease gain by 0.5 dB")!!.performClick()
+                check(find(a.root, "Volume, -6.0 dB", true) != null)
+                find(a.root, "Apply")!!.performClick()
+                val parts = a.editor.project.clips
+                check(parts.first().gainDb == -6f && parts.last().gainDb == -60f && parts.last().mutedGainDb == -6f)
+                a.editor.undo(); check(a.editor.project == project)
+            }
         }
         test("volume fades and censor tools apply cancel reopen and undo in both orientations") {
             for (orientation in listOf(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)) {

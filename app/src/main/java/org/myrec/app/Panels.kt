@@ -66,7 +66,6 @@ class Panels(private val a: MainActivity) {
     private var captureDraft: MutableList<Effect>? = null
     private var captureDone: ((List<Effect>) -> Unit)? = null
     private var pendingEffects = mutableListOf<Effect>()
-    private var bitmap: Bitmap? = null
     private var backgroundSample: ((EffectValue.Color)->Unit)?=null
     internal val samplingBackground get()=backgroundSample!=null
     internal fun sampleBackground(color: EffectValue.Color) {
@@ -102,9 +101,8 @@ class Panels(private val a: MainActivity) {
     val isOpen
         get() = panel != null
 
-    fun setFrame(frame: Bitmap) {
+    fun frameChanged() {
         frameRevision++
-        bitmap = frame
         preview?.invalidate()
         previewTick?.invoke()
         controlsTick?.invoke()
@@ -772,6 +770,10 @@ class Panels(private val a: MainActivity) {
             reflowControls?.invoke()
             return
         }
+        if (title == "Add video or photo" || title == "Unused takes") {
+            reflowControls?.invoke()
+            return
+        }
         if (title == "Add audio") {
             addAudio(draftOrigin)
             return
@@ -1114,7 +1116,7 @@ class Panels(private val a: MainActivity) {
                     gravity = Gravity.CENTER
                     background = shape(Color.rgb(37, 37, 39), 18f)
                     setOnClickListener {
-                        try { audioDraft?.let { work -> work.gain(0f); work.commit(editor) }; close() }
+                        try { audioDraft?.let { work -> work.resetGain(); work.commit(editor) }; close() }
                         catch (e: IllegalStateException) { a.message(e.message ?: "Unable to reset volume") }
                     }
                 }
@@ -1250,6 +1252,43 @@ class Panels(private val a: MainActivity) {
         } catch (failure: Exception) { hint(list,failure.message ?: "Cannot list original files") }
     }
 
+    private var reviewedTrash = false
+
+    private fun importMenu(anchor: View) {
+        val list = column().apply {
+            background = shape(Color.rgb(38,38,40),14f)
+            pad(this,9f)
+        }
+        val menu = PopupWindow(ScrollView(a).apply { addView(list) }, px(215f), -2, true).apply {
+            isOutsideTouchable = true
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            elevation = px(10f).toFloat()
+        }
+        fun item(title: String, icon: String, detail: String? = null, select: () -> Unit) {
+            val line = row().apply {
+                minimumHeight = px(34f)
+                contentDescription = title
+                isFocusable = true
+                setOnClickListener { menu.dismiss(); close(false); select() }
+            }
+            val labels = column()
+            add(labels,text(title,10f))
+            if (detail != null) add(labels,text(detail,8f,Color.LTGRAY))
+            line.addView(labels,LinearLayout.LayoutParams(0,-2,1f))
+            line.addView(Glyph(a,icon,Color.WHITE),LinearLayout.LayoutParams(px(18f),px(20f)))
+            add(list,line)
+        }
+        label(list,"Create a new project",Color.LTGRAY,8f)
+        item("From Photos","Image","Select photos and videos in playback order") { a.importVideo(asProject=true,photos=true) }
+        item("Video from Files","Film") { a.importVideo(asProject=true) }
+        add(list,View(a).apply { setBackgroundColor(Color.DKGRAY) },1f)
+        label(list,"Restore a project",Color.LTGRAY,8f)
+        item("Project ZIP","Projects","Open a MyRec or YouRec copy with media and edit history") { a.importProject() }
+        item("OpenTimelineIO","Folder") { a.importProject(timeline=true) }
+        a.showChoices(menu)
+        menu.showAsDropDown(anchor,0,px(3f),Gravity.END)
+    }
+
     fun projects(deleted: Boolean = false) {
         a.remoteEditor.stop()
         close(false)
@@ -1310,7 +1349,7 @@ class Panels(private val a: MainActivity) {
                 .apply { typeface = Typeface.create("sans-serif-black", Typeface.NORMAL) },
             34f,
         )
-        fun pill(label: String, background: Int, color: Int, click: () -> Unit): LinearLayout =
+        fun pill(label: String, background: Int, color: Int, click: (View) -> Unit): LinearLayout =
             row().apply {
                 gravity = Gravity.CENTER
                 this.background =
@@ -1318,7 +1357,7 @@ class Panels(private val a: MainActivity) {
                         background,
                         if (label == "Continue recording" || label.contains("Edit")) 21f else 16f,
                     )
-                setOnClickListener { click() }
+                setOnClickListener { click(it) }
                 contentDescription = label
                 val kind =
                     when {
@@ -1349,12 +1388,7 @@ class Panels(private val a: MainActivity) {
         )
         actions.addView(View(a), LinearLayout.LayoutParams(0, 1, 1f))
         actions.addView(
-            pill("⇩ Import", Color.rgb(50, 18, 24), RED) {
-                a.choose("Import", listOf("Videos or photos as a new project", "Project ZIP or timeline")) {
-                    close(false)
-                    if (it == 0) a.importVideo(asProject = true) else a.importProject()
-                }
-            },
+            pill("⇩ Import", Color.rgb(50, 18, 24), RED, ::importMenu),
             LinearLayout.LayoutParams(px(75f), px(28f)),
         )
         if (!deleted) {
@@ -1372,6 +1406,30 @@ class Panels(private val a: MainActivity) {
             space(content, 10f)
         }
         val projects = a.store.catalog(deleted)
+        val trash = if (deleted) projects else a.store.catalog(true)
+        val expired = a.store.expired(trash)
+        var review: EditorDialog? = null
+        fun confirmRemoval(cards: List<ProjectCard>, heading: String, older: Boolean = false) {
+            val count = if (cards.size == 1) "1 project" else "${cards.size} projects"
+            val reason = if (older) "$count in Recently deleted for more than 30 days." else "Permanently remove $count from Recently deleted?"
+            val message = "$reason This cannot be undone. Original media and recovery files may remain on this device."
+            val detail = if (older) column().apply {
+                add(this,text(message,9f))
+                space(this)
+                button(this,"Review") { review?.dismiss(); projects(true) }
+            } else null
+            review = EditorDialog(a, heading, "Delete $count", detail, message, if (older) "Not now" else "Cancel") {
+                try { a.store.eraseDeleted(cards) }
+                catch (e: Exception) { a.message(e.message ?: "Cannot remove projects") }
+                projects(deleted)
+            }.also { it.show() }
+        }
+        if (deleted && trash.isNotEmpty())
+            button(content, "Delete All", RED) { confirmRemoval(trash, "Empty Recently Deleted?") }
+        if (!deleted && !reviewedTrash && expired.isNotEmpty() && a.store.problems.isEmpty()) {
+            reviewedTrash = true
+            confirmRemoval(expired, "Delete older projects?", true)
+        }
         if (a.store.problems.isNotEmpty()) {
             hint(content, a.store.problems.values.distinct().joinToString("\n"))
             button(content, "Retry opening project", RED) { a.retryProjects() }
@@ -1379,7 +1437,7 @@ class Panels(private val a: MainActivity) {
         }
         val worker=java.util.concurrent.ThreadPoolExecutor(1,1,0L,java.util.concurrent.TimeUnit.MILLISECONDS,
             java.util.concurrent.ArrayBlockingQueue<Runnable>(16),java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy())
-        panelClosed={ worker.shutdownNow() }
+        panelClosed={ review?.dismiss(); worker.shutdownNow() }
         fun card(summary: ProjectCard): View {
             val project=summary.project
             val card =
@@ -1460,16 +1518,7 @@ class Panels(private val a: MainActivity) {
                         if (action == 0) {
                             a.store.restore(project)
                             projects(true)
-                        } else
-                            a.choose(
-                                "Delete permanently?",
-                                listOf("Delete permanently", "Cancel"),
-                            ) {
-                                if (it == 0) {
-                                    a.store.erase(project)
-                                    projects(true)
-                                }
-                            }
+                        } else confirmRemoval(listOf(summary), "Delete ${project.name}?")
                     }
                     return@setOnClickListener
                 }
@@ -1479,7 +1528,7 @@ class Panels(private val a: MainActivity) {
                         1 -> a.duplicateProject(project)
                         3 -> originals(project)
                         4 -> { a.openProject(project); if (editor.project.id == project.id) export() }
-                        5 -> a.choose("Project format",listOf("MyRec","YouRec")) { a.exportProject(project,it==1) }
+                        5 -> a.choose("Project format",listOf("MyRec backup","YouRec project")) { a.exportProject(project,it==1) }
                         2 ->
                             a.choose("Delete project?", listOf("Delete project", "Cancel")) {
                                 if (it == 0) {
@@ -1523,6 +1572,7 @@ class Panels(private val a: MainActivity) {
                 LinearLayout.LayoutParams(px(62f), px(42f)).apply { leftMargin = px(6f) },
             )
             if (deleted) {
+                if (summary in expired) hint(card, "Over 30 days")
                 add(
                     card,
                     pill("Restore", Color.rgb(22, 87, 179), Color.WHITE) {
@@ -1571,7 +1621,7 @@ class Panels(private val a: MainActivity) {
             add(
                 footer,
                 pill(
-                        "Recently deleted (${a.store.catalog(true).size})",
+                        "Recently deleted (${trash.size})",
                         Color.TRANSPARENT,
                         RED,
                     ) {
@@ -1635,7 +1685,7 @@ class Panels(private val a: MainActivity) {
         body.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         hint(content, "Add media at ${timeLabel(editor.cursor)}")
         toolsGrid(content,listOf("Add video","Add audio")) {
-            if (it==0) { close();a.importVideo() } else addAudio()
+            if (it==0) { close();a.addMedia() } else addAudio()
         }
         if (editor.project.duration >= 1.0/editor.project.fps) {
             toolRow(content,"Range","Mark",RED,chevron=true) {
@@ -1863,17 +1913,18 @@ class Panels(private val a: MainActivity) {
         build()
     }
 
-    fun addAudio(at: Double = editor.cursor) {
+    private fun mediaSheet(name: String, height: Float, back: (() -> Unit)? = null): LinearLayout {
         a.playback.pause()
-        val content = setup("Add audio")
-        val root = panel ?: return
+        val content = setup(name)
+        val root = checkNotNull(panel)
+        cancelPanel = back
         root.background = shape(Color.rgb(32, 32, 34), 26f).apply {
             setStroke(max(1, px(.5f)), Color.rgb(65, 65, 67))
         }
         root.clipToOutline = true
         root.layoutParams = FrameLayout.LayoutParams(
             a.root.width - px(12f),
-            min(a.root.height - px(45f), px(if (landscape) 245f else 330f)),
+            min(a.root.height - px(45f), px(height)),
             Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
         ).apply { bottomMargin = px(6f) }
         content.removeAllViews()
@@ -1883,25 +1934,102 @@ class Panels(private val a: MainActivity) {
             topMargin = px(5f)
         })
         val header = FrameLayout(a)
-        header.addView(text("Add audio", 10f, Color.WHITE, true).apply { gravity = Gravity.CENTER },
+        header.addView(text(name, 10f, Color.WHITE, true).apply { gravity = Gravity.CENTER },
             FrameLayout.LayoutParams(-1, -1))
-        val cancel = text("Cancel", 10f, RED).apply {
+        val cancel = text(if (back == null) "Cancel" else "‹ Back", 10f, RED).apply {
             gravity = Gravity.CENTER
             background = shape(Color.rgb(55, 55, 58), 16f)
-            setOnClickListener { close() }
+            setOnClickListener { cancel() }
         }
         header.addView(cancel, FrameLayout.LayoutParams(px(60f), px(30f), Gravity.CENTER_VERTICAL)
             .apply { leftMargin = px(10f) })
+        if (back != null) {
+            headerDone = text("Insert",10f,RED,true).apply { gravity = Gravity.CENTER }
+            header.addView(headerDone,FrameLayout.LayoutParams(px(66f),px(32f),Gravity.END or Gravity.CENTER_VERTICAL))
+        }
         add(content, header, 42f)
         val scroll = ScrollView(a)
         val controls = column().apply { setPadding(px(14f), px(10f), px(14f), px(14f)) }
         scroll.addView(controls)
         content.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        return controls
+    }
+
+    fun addVideo(site: VideoInsertionSite?, paste: () -> Unit) {
+        val takes = editor.unusedTakes()
+        val height = 354f + (if (takes.isEmpty()) 0f else 51f) + (if (editor.clipboard.isEmpty()) 0f else 52f)
+        val controls = mediaSheet(site?.label ?: "Add video or photo",height)
+        reflowControls = { addVideo(site,paste) }
+        val at = site?.start ?: editor.cursor
+        val placement = when {
+            site == null -> "The first starts at the playhead."
+            at == 0.0 && site.next == null -> "The first starts at 0:00."
+            at == 0.0 -> "The last one meets your first clip."
+            site.next == null -> "The first starts where your last clip ends."
+            else -> "They fill the gap from ${timeLabel(at)}, moving later footage forward if needed."
+        }
+        if (site == null) add(controls,text("Insert at ${timeLabel(at)}",10f,Color.WHITE,true))
+        space(controls)
+        add(controls,text("Choose photos and videos in playback order. $placement Each photo lasts 3 seconds.",9f,Color.LTGRAY))
+        fun option(title: String, icon: String, primary: Boolean = false, detail: String? = null, run: () -> Unit) {
+            space(controls,10f)
+            val color = if (primary) Color.WHITE else RED
+            val button = column().apply {
+                background = shape(if (primary) RED else Color.rgb(48,48,51),21f)
+                minimumHeight = px(42f)
+                gravity = Gravity.CENTER
+                contentDescription = title
+                isFocusable = true
+                setOnClickListener { close(false); run() }
+            }
+            val line = row().apply { gravity = Gravity.CENTER }
+            line.addView(Glyph(a,icon,color),LinearLayout.LayoutParams(px(17f),px(18f)))
+            line.addView(text("  $title",10f,color,true))
+            add(button,line)
+            if (detail!=null) add(button,text(detail,7.5f,Color.LTGRAY).apply { gravity = Gravity.CENTER })
+            add(controls,button)
+        }
+        option("From Photos","Image",true) { a.importVideo(photos=true,site=site) }
+        option("From Files","Folder",detail="Multiple files are added in filename order") { a.importVideo(site=site) }
+        option("Record here","Record here") { a.recordHere(site) }
+        if (editor.clipboard.isNotEmpty()) option("Paste here","Paste",run=paste)
+        if (takes.isNotEmpty()) {
+            space(controls,10f)
+            toolRow(controls,"Unused takes (${takes.size})","Stack",RED,true) { unusedTakes(takes,at,site,paste) }
+        }
+        space(controls)
+        toolsGrid(controls,listOf("Add video layer","Add audio")) {
+            if (it==0) { close(false); a.importVideo(layer=true,site=site) } else addAudio(at)
+        }
+    }
+
+    private fun unusedTakes(takes: List<Clip>, at: Double, site: VideoInsertionSite?, paste: () -> Unit,
+                            selected: MutableList<Clip> = mutableListOf()) {
+        val project = editor.project.id
+        val list = mediaSheet("Unused takes",530f) { addVideo(site,paste) }
+        val insert = checkNotNull(headerDone)
+        val picker = UnusedTakePicker(InspectorUi(a,factor), list, takes, selected, insert)
+        panelClosed = { picker.close() }
+        reflowControls = { unusedTakes(takes,at,site,paste,selected) }
+        insert.setOnClickListener {
+            try {
+                check(project == editor.project.id) { "Project changed. Choose the takes again." }
+                check(selected.all { java.io.File(it.path).isFile }) { "Relink missing originals before inserting them." }
+                editor.insertUnused(selected.map { it.path },at,site)
+                close(false)
+                a.playback.seek(editor.cursor)
+            } catch (e: Exception) { a.message(e.message ?: "Cannot insert these takes") }
+        }
+    }
+
+    fun addAudio(at: Double = editor.cursor) {
+        val controls = mediaSheet("Add audio", 360f)
         add(controls, text("At ${timeLabel(at)}", 10f, Color.WHITE, true), 28f)
         space(controls, 8f)
         add(controls, text("Adds a separate sound layer. Your existing video and audio stay in place.",
             10f, MUTED), 44f)
         space(controls, 8f)
+        toolRow(controls,"Record now","Voiceover here",TEAL) { a.voiceover(at) }
         val choose = row().apply {
             gravity = Gravity.CENTER
             background = shape(Color.rgb(0, 207, 185), 24f)
@@ -3798,7 +3926,7 @@ class Panels(private val a: MainActivity) {
                 }
                 fun sample(): String? {
                     fx.values["lockedColors"]?.let { return it }
-                    val image = bitmap ?: a.editorView.bitmap
+                    val image = a.editorView.bitmap
                     if (image==null || image.isRecycled) {
                         a.message("Wait for a preview frame")
                         return null
@@ -4454,9 +4582,6 @@ class Panels(private val a: MainActivity) {
     fun volume() {
         val work = AudioEditsDraft(editor)
         if (work.clips.isEmpty()) { a.message("Select an audio section first"); return }
-        val initial = work.clips.first().gainDb
-        var gain = initial
-        var mute: ReferenceToggle? = null
         val body =
             setup(
                 "Volume",
@@ -4467,34 +4592,83 @@ class Panels(private val a: MainActivity) {
             )
         audioDraft = work
         val controls = contentWithPreview(body)
-        label(controls, "This audio section")
-        val value = text("%+.1f dB".format(java.util.Locale.US, gain), 14f)
-        add(controls, value, 30f)
-        space(controls, 14f)
-        var bar: SeekBar? = null
-        fun update(level: Float, changeGain: Boolean=true) {
-            gain = level.coerceIn(-60f, 24f)
-            mute?.checked = gain <= -60f
-            if (changeGain) work.gain(gain)
-            value.text = "%+.1f dB".format(java.util.Locale.US, gain)
-            bar?.progress = ((gain + 60) / 84 * 1000).roundToInt()
+        label(controls, if (work.clips.size == 1) "This audio section" else "Selected audio")
+        val check = HeadroomCheck(a.audioCache)
+        panelClosed = { check.close() }
+        controls.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {}
+            override fun onViewDetachedFromWindow(v: View) { check.close() }
+        })
+        val direct = work.levelSensitive
+        var headroom: AudioHeadroom? = null
+        var checking = true
+        val adjustment = row()
+        val value = text("", 15f)
+        adjustment.addView(value, LinearLayout.LayoutParams(0, px(34f), 1f))
+        add(controls, adjustment, 34f)
+        val bar = ReferenceSlider(a, factor).apply {
+            max = ((AudioGainGrid.MAX - AudioGainGrid.MIN) * 2).toInt()
+            keyProgressIncrement = 1
+        }
+        add(controls, bar, 32f)
+        val warning = text("", 9f, MUTED)
+        val advice = text("", 9f, MUTED)
+        add(controls, warning)
+        add(controls, advice)
+        var mute: ReferenceToggle? = null
+        fun display() {
+            val levels = work.levels
+            val mixed = levels.endInclusive - levels.start >= .001f
+            val muted = work.clips.all { it.gainDb <= -60f }
+            val gain = levels.endInclusive
+            val clipping = !mixed && !muted && headroom?.clips(if (direct) 0f else gain) == true
+            value.text = when {
+                mixed -> "Mixed levels"
+                muted -> "Muted"
+                else -> "%+.1f dB".format(java.util.Locale.US, gain)
+            }
+            mute?.checked = muted
+            warning.text = when {
+                clipping -> "Clipping at this level"
+                checking -> "Checking headroom…"
+                headroom == null -> "Headroom unavailable"
+                headroom?.silent == true -> "Selection is silent or muted"
+                else -> ""
+            }
+            warning.visibility = if (warning.text.isEmpty()) View.GONE else View.VISIBLE
+            warning.setTextColor(if (clipping) RED else MUTED)
+            advice.text = listOfNotNull(
+                if (mixed) "Choose a level to set all selected parts to the same gain." else null,
+                if (!muted && work.clips.any { it.gainDb <= -60f })
+                    "Some selected parts are muted. Gain preserves their mute settings." else null
+            ).joinToString("\n")
+            advice.visibility = if (advice.text.isEmpty()) View.GONE else View.VISIBLE
+            bar.progress = ((gain - AudioGainGrid.MIN) * 2).roundToInt()
+            bar.progressTintList = android.content.res.ColorStateList.valueOf(if (mixed) MUTED else if (clipping) RED else TEAL)
+            bar.thumbTintList = android.content.res.ColorStateList.valueOf(if (mixed) MUTED else if (clipping) RED else Color.WHITE)
+            bar.contentDescription = "Volume, ${value.text}" + if (clipping) ", Clipping" else ""
+            bar.invalidate()
+        }
+        fun update(rescan: Boolean = true) {
+            if (rescan) {
+                checking = true
+                headroom = null
+                check.measure(work, direct) {
+                    checking = false
+                    headroom = it
+                    display()
+                }
+            }
+            display()
             renderDraft()
         }
-        bar =
-            slider(
-                controls,
-                "",
-                gain,
-                -60f,
-                24f,
-                format = { "%+.1f dB".format(java.util.Locale.US, it) },
-                color = Effects.color("Video effects"),
-            ) {
-                update(it)
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(view: SeekBar, progress: Int, user: Boolean) {
+                if (user) { work.gain(AudioGainGrid.MIN + progress * .5f); update(direct) }
             }
-        space(controls, 10f)
-        val adjustment = row()
-        adjustment.addView(text("Adjust by 0.5 dB", 10f), LinearLayout.LayoutParams(0, px(34f), 1f))
+            override fun onStartTrackingTouch(view: SeekBar) {}
+            override fun onStopTrackingTouch(view: SeekBar) {}
+        })
         for ((label, delta) in listOf("−" to -0.5f, "+" to 0.5f)) {
             val step =
                 text(label, 14f).apply {
@@ -4503,16 +4677,21 @@ class Panels(private val a: MainActivity) {
                     contentDescription =
                         if (delta < 0) "Decrease gain by 0.5 dB" else "Increase gain by 0.5 dB"
                 }
-            step.setOnClickListener { update(gain + delta) }
+            step.setOnClickListener {
+                val levels = work.levels
+                val next = if (levels.endInclusive - levels.start < .001f) levels.start + delta
+                    else if (delta > 0) levels.endInclusive else levels.start
+                work.gain(next)
+                update(direct)
+            }
             adjustment.addView(step, LinearLayout.LayoutParams(px(29f), px(25f)))
         }
-        add(controls, adjustment, 34f)
-        mute = toggle(controls, "Mute", gain <= -60) {
+        mute = toggle(controls, "Mute", false) {
             work.mute(it)
-            update(work.clips.first().gainDb,false)
+            update()
         }
         val reset = text("Reset to 0 dB", 10f, RED)
-        reset.setOnClickListener { update(0f) }
+        reset.setOnClickListener { work.resetGain(); update() }
         add(controls, reset, 30f)
         for (out in listOf(false, true)) {
             val target = work.target(out) ?: continue
@@ -4522,9 +4701,9 @@ class Panels(private val a: MainActivity) {
             hint(controls, "Audio ${editor.project.clips.indexOfFirst { it.id == target.id }.takeIf { it >= 0 }?.plus(1) ?: target.track + 1} · ${timeLabel(target.start)}–${timeLabel(target.end)}")
             val bar = slider(controls, "$name duration", (fade?.remaining(target.duration) ?: 0.0).toFloat(), 0f, target.duration.toFloat(),
                 format = { if (it <= 0) "Off" else "%.2f s".format(java.util.Locale.US, it) }) {
-                work.fade(out, it.toDouble()); renderDraft()
+                work.fade(out, it.toDouble()); update()
             }
-            button(controls, "Turn $name off") { work.fade(out, 0.0); bar.progress = 0; renderDraft() }
+            button(controls, "Turn $name off") { work.fade(out, 0.0); bar.progress = 0; update() }
             button(controls, "Audition $name") {
                 a.playback.pause()
                 editor.cursor = if (out) max(target.start, target.end - max(2.0, (target.fadeOut?.remaining(target.duration) ?: 0.0) + .5)) else target.start
@@ -4532,7 +4711,7 @@ class Panels(private val a: MainActivity) {
                 a.playback.play(if (out) target.end else min(target.end, target.start + max(2.0, (target.fadeIn?.remaining(target.duration) ?: 0.0) + .5)))
             }
         }
-        renderDraft()
+        update()
     }
 
     fun censor(existingId: String? = null) {
@@ -5225,7 +5404,7 @@ class Panels(private val a: MainActivity) {
             c.drawColor(Color.BLACK)
             paint.color = Color.WHITE
             paint.style = Paint.Style.FILL
-            val b = bitmap ?: a.editorView.bitmap ?: return
+            val b = a.editorView.bitmap ?: return
             val ratio = min((width - inset * 2) / b.width, height.toFloat() / b.height)
             bounds =
                 RectF(
@@ -5283,7 +5462,10 @@ class Panels(private val a: MainActivity) {
                 edge = rect.left - factor * 4
             }
             if (editsContent() && fx?.kind != "Crop") badge(inspectButton, if (inspecting()) "Edit" else "Inspect", 48f)
-            if (inspection.zoom > 1.001f) badge(resetButton, "%.1f× · Reset".format(java.util.Locale.US, inspection.zoom), 66f)
+            if (inspection.zoom > 1.001f) {
+                badge(resetButton, "", 27f)
+                a.editorView.icon(c, "resetPreviewZoom", resetButton.centerX(), resetButton.centerY(), factor * 12)
+            }
             paint.textAlign = Paint.Align.LEFT
             if (title == "Video effects") {
                 val badge =
@@ -5465,7 +5647,7 @@ class Panels(private val a: MainActivity) {
 
         override fun onTouchEvent(e: MotionEvent): Boolean {
             backgroundSample?.let {
-                if (e.actionMasked==MotionEvent.ACTION_UP && bounds.contains(e.x,e.y) && frameRevision>sampleRevision) bitmap?.let { image ->
+                if (e.actionMasked==MotionEvent.ACTION_UP && bounds.contains(e.x,e.y) && frameRevision>sampleRevision) a.editorView.bitmap?.let { image ->
                     val x=((e.x-bounds.left)/bounds.width()*image.width).toInt().coerceIn(0,image.width-1)
                     val y=((e.y-bounds.top)/bounds.height()*image.height).toInt().coerceIn(0,image.height-1)
                     val pixel=image.getPixel(x,y)

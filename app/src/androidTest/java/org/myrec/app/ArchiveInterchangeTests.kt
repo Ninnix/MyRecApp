@@ -28,6 +28,46 @@ object ArchiveInterchangeTests {
         editor.applyEffect(Effect(kind="Color LUTs",values=mutableMapOf("lut" to "Natural","strength" to ".7")));editor.undo()
         store.save(editor,false);val archive=File(root,"yourec.zip")
         try {
+            test("a native cut between audio samples keeps its ticks, source name and picture follower") {
+                val clip=Clip(path="take.mp4",sourceOut=3.172619104385376)
+                val tail=Clip(path=clip.path,sourceIn=clip.sourceOut,sourceOut=6.0,start=clip.sourceOut)
+                val project=Project(clips=mutableListOf(clip,tail),fps=30)
+                val ids=mapOf(clip.path to uid())
+                val source=JSONObject().put("id",ids.getValue(clip.path)).put("filename",clip.path).put("duration",6).put("originalName","Camera 1.mp4")
+                val header=JSONObject().put("id",project.id).put("title",project.name).put("sources",JSONArray().put(source))
+                val native=YouRecDocument.snapshot(project,ids,0)
+                val imported=YouRecDocument.project(native,header,mapOf(clip.path to clip.path))
+                val local=store.decode(store.encode(imported))
+                check(local.clips.size==4 && local.clips.all { it.roundedCut && it.speedEditId==null && it.displayName=="Camera 1.mp4" })
+                check(kotlin.math.abs(local.duration-6.0)<1e-10)
+                check(kotlin.math.abs(local.clips.first().duration-761429/240000.0)<1e-10)
+                fun timeline()=YouRecDocument.snapshot(local,ids,0).getJSONObject("state").getJSONObject("timeline")
+                val pair=timeline()
+                val video=pair.getJSONArray("video").getJSONObject(0)
+                val audio=pair.getJSONArray("audio").getJSONObject(0)
+                check(audio.getString("followsVideo")==video.getJSONObject("content").getString("id"))
+                check(audio.getJSONObject("mapping").toString()==video.getJSONObject("mapping").toString())
+                val sound=local.clips.first { it.audio }
+                sound.start=.25
+                check(!timeline().getJSONArray("audio").getJSONObject(0).has("followsVideo"))
+                sound.start=0.0
+                sound.link=null
+                check(!timeline().getJSONArray("audio").getJSONObject(0).has("followsVideo"))
+            }
+            test("native recovery includes a separate original but never a path alias of the live take") {
+                val take=fixture("alias.mp4")
+                val alias=File(store.media,"./alias.mp4")
+                val project=Editor(Project(clips=mutableListOf(take.copy(path=alias.path))))
+                store.save(project,false)
+                val folder=File(store.media,project.project.id).apply { mkdirs() }
+                alias.copyTo(File(folder,"unused.mp4"))
+                val file=File(root,"recovery.zip")
+                YouRecArchive.export(store,project.project,file,{ false },{})
+                ZipFile(file).use { zip ->
+                    val movies=zip.entries().asSequence().map { it.name }.filter { it.endsWith(".mp4") }.toList()
+                    check(movies.size==2 && movies.single { it.startsWith("Recovery/") }.endsWith("/unused.mp4")) { movies }
+                }
+            }
             test("current native archive retains timed grades and framing with the export settings and undo history") {
                 val clip=fixture("scoped-native.mp4")
                 val project=Editor(Project(clips=mutableListOf(clip),movieSettings=MovieSettings(
@@ -264,6 +304,7 @@ object ArchiveInterchangeTests {
                 val entries=linkedMapOf<String,ByteArray>()
                 ZipFile(archive).use { zip -> for (e in zip.entries()) entries[e.name]=zip.getInputStream(e).readBytes() }
                 val header=JSONObject(String(entries.getValue("project.json")));header.remove("myrecSession")
+                check(!header.getJSONArray("sources").toString().contains("Colosseum"))
                 val names=header.getJSONArray("snapshotFiles")
                 for (j in 0 until names.length()) {
                     val old="History/${names.getString(j)}";val snapshot=JSONObject(String(entries.getValue(old)));snapshot.remove("myrec")
@@ -271,6 +312,8 @@ object ArchiveInterchangeTests {
                 }
                 entries["project.json"]=header.toString().toByteArray();val file=File(root,"native-only.zip");write(file,entries)
                 val restored=ProjectArchive.restore(store,file);val loaded=store.editor(restored.project)
+                for (clip in loaded.session().originals)
+                    check(store.trustedHash(loaded.project.id,clip.path)==SourceAudio.hash(File(clip.path)))
                 check(loaded.project.clips.count { it.video }==2 && loaded.project.clips.count { it.audio }==2)
                 check(loaded.project.clips.flatMap { it.effects }.any { it.kind=="Text" && it.values["y"]!!.toDouble() in .799.. .801 && it.values["entrance"]=="Drift" })
                 check(loaded.project.resolvedBookmarks().any { it.mark.label=="Colosseum" })

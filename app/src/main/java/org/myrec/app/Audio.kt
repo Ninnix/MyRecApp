@@ -300,6 +300,45 @@ class AudioCache(internal val root: File) {
     }
 }
 
+internal val AudioEditsDraft.levelSensitive get() = clips.any { clip ->
+    clip.censors.isNotEmpty() || clip.effects.any { it.enabled && it.kind in Effects.audio }
+}
+
+internal class HeadroomCheck(private val cache: AudioCache) : Closeable {
+    private val worker = java.util.concurrent.ScheduledThreadPoolExecutor(1)
+    private val ui = android.os.Handler(android.os.Looper.getMainLooper())
+    private var signal = android.os.CancellationSignal()
+
+    fun measure(work: AudioEditsDraft, direct: Boolean, done: (AudioHeadroom?) -> Unit) {
+        if (worker.isShutdown) return
+        signal.cancel()
+        val request = android.os.CancellationSignal()
+        signal = request
+        val selected = work.clips.filter { it.gainDb > -60f }.mapTo(hashSetOf()) { it.id }
+        if (selected.isEmpty()) { done(AudioHeadroom()); return }
+        val project = work.snapshot()
+        // A limiter or shared censor can respond to the input level. Measure
+        // those edits at the chosen gain. Linear edits can reuse one scan.
+        if (!direct) for (clip in project.clips) if (clip.id in selected) clip.gainDb = 0f
+        val range = work.clips.minOf { it.start }..work.clips.maxOf { it.end }
+        worker.schedule({
+            if (request.isCanceled) return@schedule
+            val result = try {
+                AudioMixer(project, cache, interval = range).use {
+                    it.prepare({ request.isCanceled })
+                    it.headroom(selected) { request.isCanceled }
+                }
+            } catch (_: Exception) { null }
+            ui.post { if (!request.isCanceled) done(result) }
+        }, 120, java.util.concurrent.TimeUnit.MILLISECONDS)
+    }
+
+    override fun close() {
+        signal.cancel()
+        worker.shutdownNow()
+    }
+}
+
 class AudioMixer(
     @Volatile private var project: Project,
     private val cache: AudioCache,
@@ -318,6 +357,8 @@ class AudioMixer(
     private val backgrounds=BackgroundAudio(cache)
     internal var onEditedPeak: ((Float) -> Unit)? = null
 
+    private val Clip.pcmRate get() = effectiveRate.let { if (it == rate && roundedCut) 1.0 else it }
+
     fun seek(time: Double) {
         framePosition = (time * 48000).toLong()
         states.values.forEach { Native.audioDestroy(it) }
@@ -330,8 +371,8 @@ class AudioMixer(
             it.start < interval.endInclusive && it.end > interval.start) }
         for ((path,clips) in audible.groupBy { it.path }) {
             // Pitch and neural processing depend on context outside the edit.
-            if (clips.all { it.frozen == null && it.rate == 1.0 && it.pauses == null &&
-                    it.playbackSpans.size == 1 && it.effectiveRate == 1.0 && SpeedRamp.forClip(it) == null } &&
+            if (clips.all { it.frozen == null && (it.rate == 1.0 || it.roundedCut) && it.pauses == null &&
+                    it.playbackSpans.size == 1 && it.pcmRate == 1.0 && SpeedRamp.forClip(it) == null } &&
                 !Studio.has(Project(clips=clips.toMutableList()))) {
                 val from = clips.minOf { it.sourceIn + max(0.0,(interval?.start ?: 0.0)-it.start) }
                 val to = clips.maxOf { min(it.sourceOut, it.sourceIn + (interval?.endInclusive ?: it.end)-it.start) }
@@ -350,7 +391,7 @@ class AudioMixer(
                 if (ramp!=null) {
                     ramps[clip.id]=RampAudio(ramp,RandomAccessFile(cache.rampPcm(cache.get(clip.path,cancelled),ramp,cancelled,progress),"r"),
                         wet?.let { RandomAccessFile(cache.rampPcm(it,ramp,cancelled,progress),"r") })
-                } else for (speed in clip.playbackPieces().map { it.effectiveRate }.distinct()) {
+                } else for (speed in clip.playbackPieces().map { it.pcmRate }.distinct()) {
                     if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
                     if (speed != 1.0 && clip.path to speed !in stretched) {
                         val dry = cache.stretched(clip.path, speed, cancelled, progress)
@@ -435,27 +476,47 @@ class AudioMixer(
         }
     }
 
-    fun read(frames: Int): FloatArray {
+    fun headroom(selected: Set<String>, cancelled: () -> Boolean): AudioHeadroom {
+        val range = requireNotNull(interval)
+        val result = AudioHeadroom()
+        seek(range.start)
+        val end = ceil(range.endInclusive * 48000).toLong()
+        while (framePosition < end) {
+            if (cancelled()) throw InterruptedIOException("Level check cancelled")
+            mix(min(4096L, end - framePosition).toInt(), selected, result)
+        }
+        return result
+    }
+
+    fun read(frames: Int) = mix(frames, null, null)
+
+    private fun mix(frames: Int, selected: Set<String>?, headroom: AudioHeadroom?): FloatArray {
         val project = this.project
         val mixed = FloatArray(frames * 2)
+        val isolated = if (headroom != null) FloatArray(mixed.size) else null
         val measure=onEditedPeak
         val contributors=if (measure!=null) ByteArray(frames) else null
         val boosted=if (measure!=null) BooleanArray(frames) else null
         val time = framePosition / 48000.0
         val end = (framePosition + frames) / 48000.0
-        for (original in project.clips) for (clip in original.playbackPieces()) {
-            if (!clip.audio || clip.start >= end || clip.end <= time) continue
-            val ramp=ramps[clip.id]
-            val prepared = ramp?.wet ?: studio[clip.id to clip.effectiveRate]
-            val drySource = ramp?.dry ?: if (clip.effectiveRate == 1.0) files[clip.path]
-                else stretched[clip.path to clip.effectiveRate] ?: error("Pitch-preserved audio has not been prepared")
-            val file = prepared ?: drySource ?: continue
-            val first = max(0, ceil((clip.start - time) * 48000).toInt())
-            val last = min(frames, ceil((clip.end - time) * 48000).toInt())
+        // A seek rounds down to a sample and the last buffer can straddle
+        // a cut. Neither neighbor was prepared for this audition.
+        val from = max(time, interval?.start ?: time)
+        val to = min(end, interval?.endInclusive ?: end)
+        for (original in project.clips) if (original.audio && original.start < to && original.end > from) for (clip in original.playbackPieces()) {
+            if (clip.start >= to || clip.end <= from) continue
+            val first = max(0, ceil((max(clip.start, from) - time) * 48000).toInt())
+            val last = min(frames, ceil((min(clip.end, to) - time) * 48000).toInt())
             if (last <= first) continue
+            val ramp=ramps[clip.id]
+            val speed = clip.pcmRate
+            val prepared = ramp?.wet ?: studio[clip.id to speed]
+            val drySource = ramp?.dry ?: if (speed == 1.0) files[clip.path]
+                else stretched[clip.path to speed] ?: error("Pitch-preserved audio has not been prepared")
+            val file = prepared ?: drySource ?: continue
             val sourceTime=if (clip.frozen==null) clip.sourceTime(time+first/48000.0)
                 else clip.frozen!!.sourceTime+clip.frozen!!.offset+time+first/48000.0-clip.start
-            val startSource=if (ramp!=null) ramp.clock.outputTime(sourceTime)*48000 else sourceTime*48000/clip.effectiveRate
+            val startSource=if (ramp!=null) ramp.clock.outputTime(sourceTime)*48000 else sourceTime*48000/speed
             val pcm = readSource(file, max(0.0, startSource-(offsets[clip.path] ?: 0L)), last - first)
             val gain =
                 if (clip.gainDb <= -60f) 0f else 10f.pow(clip.gainDb / 20)
@@ -522,12 +583,13 @@ class AudioMixer(
                 }
             }
             if (finishing) audioFinish(project, clip, pcm, time + first / 48000.0 - clip.start)
+            val output = if (isolated != null && selected?.contains(original.id) == true) isolated else mixed
             for (i in first until last) {
                 val j=(i-first)*2
-                mixed[i*2]+=pcm[j];mixed[i*2+1]+=pcm[j+1]
+                output[i*2]+=pcm[j];output[i*2+1]+=pcm[j+1]
                 if (contributors!=null && boosted!=null && (pcm[j]!=0f || pcm[j+1]!=0f)) {
                     if (contributors[i]<2) contributors[i]=(contributors[i]+1).toByte()
-                    if (clip.gainDb>0f || clip.effectiveRate!=1.0 || ramp!=null) boosted[i]=true
+                    if (clip.gainDb>0f || speed!=1.0 || ramp!=null) boosted[i]=true
                 }
             }
         }
@@ -546,7 +608,9 @@ class AudioMixer(
                 peak=max(peak,max(abs(mixed[i*2]),abs(mixed[i*2+1])))
             if (peak>0f && peak.isFinite()) measure(peak)
         }
-        for (i in mixed.indices) mixed[i] = mixed[i].coerceIn(-1f, 1f)
+        if (headroom != null && isolated != null) {
+            for (i in mixed.indices) headroom.include(isolated[i].toDouble(), mixed[i].toDouble())
+        } else for (i in mixed.indices) mixed[i] = mixed[i].coerceIn(-1f, 1f)
         framePosition += frames
         return mixed
     }

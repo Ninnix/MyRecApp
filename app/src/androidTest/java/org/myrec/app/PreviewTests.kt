@@ -117,6 +117,25 @@ object PreviewTests {
             val e = MotionEvent.obtain(t, t, action, x, y, 0)
             try { check(view.dispatchTouchEvent(e)) } finally { e.recycle() }
         }
+        fun awaitPreview(label: String, ready: () -> Boolean) {
+            val deadline = SystemClock.uptimeMillis() + 1500
+            var done = false
+            do {
+                onMain { done = ready() }
+                if (done) return
+                Thread.sleep(12)
+            } while (SystemClock.uptimeMillis() < deadline)
+            val view = a.editorView
+            error("$label at ${a.editor.playbackRate}× (cursor=${a.editor.cursor}, playing=${a.playback.playing}, " +
+                "surface=${view.directPreview?.surface?.isValid}, frames=${view.directPreview?.presented}, zoom=${view.inspection.zoom})")
+        }
+        fun tap(id: String) {
+            val view = a.editorView
+            val r = view.controlBounds(id) ?: error("Missing $id")
+            touch(view, MotionEvent.ACTION_DOWN, r.centerX(), r.centerY())
+            touch(view, MotionEvent.ACTION_MOVE, r.centerX() + r.width() / 8, r.centerY())
+            touch(view, MotionEvent.ACTION_UP, r.centerX() + r.width() / 8, r.centerY())
+        }
         test("editor preview accepts continuous pinch without changing the edit or toggling playback") {
             onMain {
                 val view = a.editorView
@@ -146,6 +165,24 @@ object PreviewTests {
                 snapshot("inspection-zoom")
             }
         }
+        test("inline review speeds work on a zoomed picture without moving it") {
+            onMain { tap("playbackSpeed") }
+            awaitPreview("Review choices did not open") { a.editorView.controlBounds("reviewSpeed:3.0") != null }
+            onMain {
+                val view = a.editorView
+                val zoom = view.inspection.zoom
+                snapshot("review-speed")
+                val reset = view.controlBounds("resetPreviewZoom")!!
+                for (speed in listOf(1f, 1.5f, 2f, 2.5f, 3f)) {
+                    val choice = view.controlBounds("reviewSpeed:$speed")!!
+                    check(choice.right < reset.left)
+                }
+                tap("reviewSpeed:1.5")
+                check(a.editor.playbackRate == 1.5f && !a.playback.playing)
+                check(view.inspection.zoom == zoom && abs(view.inspection.x) < .01f)
+                unchanged()
+            }
+        }
         test("editor preview pans while zoomed and its reset restores the fitted view") {
             Thread.sleep(150)
             onMain {
@@ -158,13 +195,97 @@ object PreviewTests {
             }
             Thread.sleep(100)
             onMain {
-                val reset = a.editorView.controlBounds("resetPreviewZoom") ?: error("Zoom reset is absent")
-                touch(a.editorView, MotionEvent.ACTION_DOWN, reset.centerX(), reset.centerY())
-                touch(a.editorView, MotionEvent.ACTION_UP, reset.centerX(), reset.centerY())
+                tap("resetPreviewZoom")
                 check(a.editorView.inspection.zoom == 1f && a.editorView.inspection.x == 0f)
+                check(a.editor.playbackRate == 1.5f)
                 unchanged()
                 snapshot("inspection-reset")
+                check(a.editorView.controlBounds("resetPreviewZoom") == null)
             }
+        }
+        test("full preview changes live playback speed from the playhead and preserves the stop point") {
+            onMain { tap("fullscreen") }
+            Thread.sleep(150)
+            onMain {
+                check(a.editorView.fullscreen)
+                a.editor.cursor = 0.0
+                a.playback.play(2.5)
+                tap("playbackSpeed")
+            }
+            awaitPreview("Full preview did not start") {
+                a.editor.cursor > .2 && a.editorView.controlBounds("reviewSpeed:2.5") != null
+            }
+            var start = 0.0
+            var clock = 0L
+            onMain {
+                start = a.editor.cursor
+                tap("reviewSpeed:2.5")
+                clock = System.nanoTime()
+                check(a.playback.playing && a.editor.cursor == start && a.editor.playbackRate == 2.5f)
+            }
+            Thread.sleep(400)
+            onMain {
+                val elapsed = a.editor.cursor - start
+                val wall = (System.nanoTime() - clock) / 1e9
+                check(abs(elapsed - wall * 2.5) < .16) { "2.5× advanced $elapsed seconds in $wall seconds" }
+                tap("playbackSpeed")
+            }
+            awaitPreview("Playback passed the requested stop") { !a.playback.playing }
+            onMain {
+                check(!a.playback.playing && a.editor.cursor == 2.5)
+                tap("reviewSpeed:1.0")
+                check(a.editor.playbackRate == 1f)
+                tap("fullscreen")
+                a.playback.seek(0.0)
+                unchanged()
+            }
+        }
+        test("each review speed advances the audio output, decoded video and playhead together") {
+            val audio = Playback::class.java.getDeclaredField("track").apply { isAccessible = true }
+            val video = Playback::class.java.getDeclaredField("directDecoder").apply { isAccessible = true }
+            val pts = VideoDecoder::class.java.getDeclaredField("lastTime").apply { isAccessible = true }
+            fun sample(): DoubleArray {
+                val track = audio.get(a.playback) as? android.media.AudioTrack ?: error("No audio output")
+                val decoder = video.get(a.playback) ?: error("No video output")
+                check(a.editorView.directPreview?.showing == true)
+                return doubleArrayOf(System.nanoTime() / 1e9, track.playbackHeadPosition / 48000.0,
+                    pts.getLong(decoder) / 1e6, a.editor.cursor)
+            }
+            for (speed in listOf(1.5f, 2f, 2.5f, 3f, 1f)) {
+                awaitPreview("Speed choices stayed open") { a.editorView.controlBounds("reviewSpeed:$speed") == null }
+                onMain {
+                    if (speed == 2f) check(a.editorView.performAccessibilityAction(0x02000101, null))
+                    tap("playbackSpeed")
+                }
+                awaitPreview("Speed choices did not open") { a.editorView.controlBounds("reviewSpeed:3.0") != null }
+                onMain {
+                    tap("reviewSpeed:$speed")
+                    check(a.editor.playbackRate == speed)
+                    a.editor.cursor = 0.0
+                    a.playback.play()
+                }
+                awaitPreview("Video did not start") {
+                    a.editor.cursor > .35 * speed && a.editorView.directPreview?.showing == true &&
+                        video.get(a.playback) != null
+                }
+                lateinit var start: DoubleArray
+                onMain { start = sample() }
+                Thread.sleep(600)
+                onMain {
+                    val end = sample()
+                    a.playback.pause()
+                    val rates = (1..3).map { (end[it] - start[it]) / (end[0] - start[0]) }
+                    val report = "Review ${speed}× measured audio, video, cursor $rates"
+                    instrumentation.sendStatus(0, Bundle().apply { putString("stream", report + "\n") })
+                    check(rates.all { abs(it - speed) < .24 }) { report }
+                    if (speed == 2f) {
+                        check(a.editorView.inspection.zoom > 1f)
+                        tap("resetPreviewZoom")
+                    }
+                }
+            }
+            onMain { a.playback.seek(0.0) }
+            unchanged()
         }
         test("tool inspection zoom stays separate from export settings including Crop Inspect") {
             onMain { a.panels.videoEffects(Effect(kind = "RGB Offset")) }
@@ -313,6 +434,54 @@ object PreviewTests {
             back { !a.editorView.fullscreen && !a.panels.isOpen }
             back { a.panels.isOpen && find(a.root, "Projects") != null }
             back { !a.panels.isOpen && a.editorView.isShown }
+        }
+        test("transport targets meet around a centered Play button and holding Next skips plain cuts") {
+            val clip = ProjectStore.inspect(source).apply { sourceOut = 2.0 }
+            val next = clip.duplicate(true).apply {
+                start = 2.0
+                effects.add(Effect(kind = "Mirror", from = .5, to = 1.5))
+            }
+            val edit = Project(clips = mutableListOf(clip, next))
+            val view = a.editorView
+            for (landscape in listOf(false, true)) {
+                onMain {
+                    a.editor.load(edit.duplicate())
+                    a.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+                Thread.sleep(700)
+                val arrow = RectF()
+                onMain {
+                    check((view.width > view.height) == landscape)
+                    snapshot(if (landscape) "transport-wide" else "transport")
+                    val boxes = listOf("previousMark", "previous", "play", "next", "forwardPoint")
+                        .map { checkNotNull(view.controlBounds(it)) }
+                    for ((left, right) in boxes.zipWithNext()) check(abs(left.right - right.left) < 1f)
+                    check(boxes[2].width() > boxes[1].width())
+                    check(abs(boxes.first().left + boxes.last().right - 2 * boxes[2].centerX()) < 1f)
+                    if (!landscape) {
+                        check(abs(boxes[2].centerX() - view.width / 2f) < 2)
+                        view.playing = true
+                        try {
+                            snapshot("transport-pause")
+                            check(view.controlBounds("play") == boxes[2])
+                        } finally { view.playing = false }
+                    }
+                    arrow.set(boxes[3])
+                    touch(view, MotionEvent.ACTION_DOWN, arrow.centerX(), arrow.centerY())
+                }
+                awaitPreview("Holding Next did not reach the effect (landscape=$landscape)") {
+                    abs(a.editor.cursor - 2.5) < .001
+                }
+                onMain {
+                    touch(view, MotionEvent.ACTION_UP, arrow.centerX(), arrow.centerY())
+                    check(abs(a.editor.cursor - 2.5) < .001)
+                    val prev = checkNotNull(view.controlBounds("previous"))
+                    touch(view, MotionEvent.ACTION_DOWN, prev.centerX(), prev.centerY())
+                    touch(view, MotionEvent.ACTION_UP, prev.centerX(), prev.centerY())
+                    check(abs(a.editor.cursor - 2.0) < .001 && !a.editor.canUndo)
+                }
+            }
         }
     }
 }

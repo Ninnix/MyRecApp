@@ -7,6 +7,34 @@ object AudioEditTests {
         fun near(a: Double, b: Double) = check(abs(a - b) < .00001) { "$a != $b" }
         fun fixture() = Editor(Project(clips = mutableListOf(Clip(path = "a", sourceOut = 4.0),
             Clip(path = "b", start = 4.0, sourceOut = 4.0))))
+        test("headroom includes cancellation and both limits of a stereo mix") {
+            val headroom = AudioHeadroom()
+            check(headroom.silent && !headroom.clips(12f))
+            headroom.include(.5, .25)
+            check(!headroom.silent && !headroom.clips(3f) && headroom.clips(4f))
+            headroom.include(.5, -1.25)
+            check(headroom.clips(-7f) && !headroom.clips(-6f) && !headroom.clips(0f))
+            headroom.include(0.0, 1.01)
+            check(headroom.clips(0f))
+        }
+        test("mixed level drags use the half dB grid and preserve each mute") {
+            val e = fixture()
+            val clips = e.project.clips
+            clips[0].gainDb = -60f; clips[0].mutedGainDb = -4f
+            clips[1].gainDb = 2f
+            e.selected.addAll(clips.map { it.id })
+            val work = AudioEditsDraft(e)
+            work.drag(8f)
+            check(work.levels == -4f..2f)
+            work.drag(16f)
+            check(work.levels == 2.5f..2.5f)
+            check(work.clips.first().gainDb == -60f && work.clips.last().gainDb == 2.5f)
+            work.gain(18f); check(work.levels == 12f..12f)
+            work.gain(-48f); check(work.levels == -40f..-40f)
+            work.mute(false); check(work.clips.all { it.gainDb == -40f })
+            work.gain(-3.25f); check(work.levels == -3.5f..-3.5f)
+            work.mute(true); work.resetGain(); check(work.clips.all { it.gainDb == 0f && it.mutedGainDb == null })
+        }
         test("audio fade cuts retain slope and speed fitting keeps visible fades bounded") {
             val e = fixture()
             e.project.clips[0].fadeIn = AudioEdgeFade(3.0)

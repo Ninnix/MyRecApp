@@ -77,7 +77,7 @@ internal class EditorDialog(
             setLineSpacing(0f, 1.15f)
             setTextColor(Color.rgb(220, 220, 225))
         }
-        val scroll = body as? ScrollView ?: ScrollView(a).apply { addView(body) }
+        val scroll = if (body is ScrollView || body is ListView) body else ScrollView(a).apply { addView(body) }
         panel.addView(scroll, LinearLayout.LayoutParams(-1, -2, 1f))
         u.add(panel, feedback)
         if (remove != null) {

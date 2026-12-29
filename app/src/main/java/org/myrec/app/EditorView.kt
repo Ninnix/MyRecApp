@@ -42,6 +42,16 @@ class EditorView(
         set(value) { field = value; invalidate() }
     val inspection = PreviewViewport()
     var onInspection: (Float) -> Unit = {}
+    var onReviewSpeed: (Float) -> Unit = {}
+    private val reviewSpeeds = floatArrayOf(1f, 1.5f, 2f, 2.5f, 3f)
+    private var speedsOpen = false
+    private val openSpeeds = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
+        duration = 160
+        interpolator = android.view.animation.DecelerateInterpolator()
+        addUpdateListener { invalidate() }
+    }
+    private var previewControl: String? = null
+    var onInsert: (VideoInsertionSite) -> Unit = {}
     var onCopyFrame: (Bitmap) -> Unit = {}
     var onScrub: (Double) -> Unit = seek
     internal var directPreview: DirectPreview? = null
@@ -64,10 +74,16 @@ class EditorView(
     private var laneScrollMax = 0f
     private var downLaneScroll = 0f
     private var longPressed = false
+    private var heldArrow: String? = null
     private val longPress = Runnable {
         val clip = gestureClip
+        val change = heldArrow
         val chip = hits.lastOrNull { (r,id) -> id.startsWith("effect:") && r.contains(downX,downY) }
-        if (!moved && !moving && chip!=null) {
+        if (!moved && change != null) {
+            longPressed = true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            action("${change}Effect")
+        } else if (!moved && !moving && chip!=null) {
             longPressed=true
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             action("timing:"+chip.second.substringAfter(':'))
@@ -101,6 +117,7 @@ class EditorView(
     private var slotHeight = 0f
     private var slotMoving = emptySet<String>()
     private var layoutSlots = emptyList<TimelineSlot>()
+    private var insertionSites = emptyList<VideoInsertionSite>()
     private var downX = 0f
     private var downY = 0f
     private var moved = false
@@ -117,17 +134,59 @@ class EditorView(
     private var chipLimit = 0f
     private var downChipScroll = 0f
     private var chipBounds = RectF()
-    private var downGain = 0f
     private var gainDraft: AudioEditsDraft? = null
+    private var gainCheck: HeadroomCheck? = null
+    private var gainHeadroom: AudioHeadroom? = null
+    private val gainBox = RectF()
+    private var gainLabel = ""
+    private var cancelGain = false
+    private var gainTargets = emptySet<String>()
     var onGainPreview: (Project?) -> Unit = {}
+
+    private fun dragGain(x: Float, y: Float) {
+        val first = gainDraft == null
+        val draft = gainDraft ?: AudioEditsDraft(editor, gestureClip!!.id).also {
+            gainDraft = it
+            gainCheck = index.headroomCheck()
+            gainTargets = if (editor.range == null && gestureClip!!.id !in editor.selected)
+                setOf(gestureClip!!.id) else editor.targets().mapTo(hashSetOf()) { clip -> clip.id }
+        }
+        if (draft.clips.isEmpty()) return
+        val left = (x - 81f).coerceIn(6f, bw - 80f)
+        val top = (y - 36f).coerceIn(6f, bh - 30f)
+        gainBox.set(left, top, left + 74f, top + 24f)
+        val cancelling = abs(x - downX) > 60f
+        val before = draft.levels
+        draft.drag(downY - y)
+        val changed = before != draft.levels
+        if (first || changed || cancelGain != cancelling) {
+            cancelGain = cancelling
+            onGainPreview(if (cancelling) null else draft.snapshot())
+            if (first || draft.levelSensitive && changed) {
+                gainHeadroom = null
+                gainCheck?.measure(draft, draft.levelSensitive) { gainHeadroom = it; invalidate() }
+            }
+        }
+        invalidate()
+    }
+
+    override fun onDetachedFromWindow() {
+        finishGain(false)
+        super.onDetachedFromWindow()
+    }
 
     private fun finishGain(commit: Boolean) {
         val draft = gainDraft ?: return
         gainDraft = null
+        gainCheck?.close()
+        gainCheck = null
+        gainHeadroom = null
+        gainTargets = emptySet()
         try {
-            if (commit && draft.clips.any { it.gainDb != downGain } &&
+            if (commit && !cancelGain && draft.initialLevels != null && draft.levels != draft.initialLevels &&
                 editor.project.clips.any { it === gestureClip }) draft.commit(editor)
         } finally {
+            cancelGain = false
             onGainPreview(null)
             invalidate()
         }
@@ -197,9 +256,16 @@ class EditorView(
     private fun activate(id: String) {
         when {
             id.startsWith("insert:") -> {
-                editor.clearSelection()
-                seek(id.substringAfter(':').toDouble())
-                action("addVideo")
+                val edge = id.substringAfter(':').toDouble()
+                insertionSites.firstOrNull { it.start == edge }?.let(onInsert)
+            }
+            id == "playbackSpeed" -> {
+                speedsOpen = !speedsOpen
+                if (speedsOpen) openSpeeds.start()
+            }
+            id.startsWith("reviewSpeed:") -> {
+                speedsOpen = false
+                onReviewSpeed(id.substringAfter(':').toFloat())
             }
             id == "resetPreviewZoom" -> { inspection.reset(); onInspection(1f) }
             id == "preview" -> action("play")
@@ -317,27 +383,29 @@ class EditorView(
             c.drawPath(path, p)
         }
         when (name) {
-            "play",
+            "play" -> {
+                p.style = Paint.Style.FILL_AND_STROKE
+                p.strokeWidth = size * .077f
+                path(-.66f, -.91f, .91f, 0f, -.66f, .91f, -.66f, -.91f)
+            }
             "next",
             "previous" -> {
-                val path = Path()
                 val sign = if (name == "previous") -1 else 1
-                path.moveTo(x - s * 0.65f * sign, y - s)
-                path.lineTo(x + s * 0.95f * sign, y)
-                path.lineTo(x - s * 0.65f * sign, y + s)
-                path.close()
-                if (name == "play") p.style = Paint.Style.FILL
-                c.drawPath(path, p)
-                p.style = Paint.Style.STROKE
-                if (name != "play")
-                    line(
-                        if (name == "previous") -1.15f else 1.15f,
-                        -1f,
-                        if (name == "previous") -1.15f else 1.15f,
-                        1f,
-                    )
+                path(-.92f * sign, -.88f, .6f * sign, 0f, -.92f * sign, .88f, -.92f * sign, -.88f)
+                line(.94f * sign, -.91f, .94f * sign, .91f)
             }
-            "pause",
+            "pause" -> {
+                p.style = Paint.Style.FILL
+                c.drawRoundRect(x - s * .76f, y - s, x - s * .18f, y + s, .8f, .8f, p)
+                c.drawRoundRect(x + s * .18f, y - s, x + s * .76f, y + s, .8f, .8f, p)
+            }
+            "previousMark", "forwardPoint" -> {
+                p.strokeWidth = size * .085f
+                path(-.58f, .97f, -.58f, -.94f, .58f, -.94f, .58f, .97f, 0f, .47f, -.58f, .97f)
+                val side = if (name == "previousMark") -1f else 1f
+                p.strokeWidth = size * .06f
+                path(1.02f * side, -.31f, 1.34f * side, 0f, 1.02f * side, .31f)
+            }
             "split" -> {
                 c.drawRoundRect(x - s, y - s, x - s * 0.15f, y + s, 0.3f, 0.3f, p)
                 c.drawRoundRect(x + s * 0.15f, y - s, x + s, y + s, 0.3f, 0.3f, p)
@@ -456,11 +524,25 @@ class EditorView(
                 path(-0.5f, -0.5f, -1f, 0f, -0.5f, 0.5f)
                 path(0.5f, -0.5f, 1f, 0f, 0.5f, 0.5f)
             }
+            "resetPreviewZoom" -> {
+                line(-1f, -1f, -.16f, -.16f)
+                path(-.16f, -.94f, -.16f, -.16f, -.94f, -.16f)
+                line(1f, 1f, .16f, .16f)
+                path(.16f, .94f, .16f, .16f, .94f, .16f)
+            }
             "fullscreen" -> {
-                path(-1f, -0.2f, -1f, -1f, -0.2f, -1f)
-                path(0.2f, 1f, 1f, 1f, 1f, 0.2f)
-                line(-1f, -1f, -0.2f, -0.2f)
-                line(1f, 1f, 0.2f, 0.2f)
+                fun arrows() {
+                    path(-1f, -.26f, -1f, -1f, -.26f, -1f)
+                    path(.26f, 1f, 1f, 1f, 1f, .26f)
+                    line(-1f, -1f, -.18f, -.18f)
+                    line(1f, 1f, .18f, .18f)
+                }
+                p.color = Color.BLACK
+                p.strokeWidth = size * .12f + 1.8f
+                arrows()
+                p.color = color
+                p.strokeWidth = size * .12f
+                arrows()
             }
             "delete" -> {
                 path(-0.7f, -0.5f, -0.6f, 1f, 0.6f, 1f, 0.7f, -0.5f)
@@ -508,15 +590,17 @@ class EditorView(
             landscape -> RectF(46f, 0f, 309f, 127f)
             else -> RectF(0f, 74f, 294f, 350f)
         }
+        val r = previewBounds
+        val before = inspection.zoom
+        inspection.configure(r.width(), r.height(), editor.project.width.toFloat(), editor.project.height.toFloat())
+        if (inspection.zoom != before) onInspection(inspection.zoom)
         val surface = directPreview?.takeIf { it.showing && canvas.isHardwareAccelerated }
         if (surface != null) {
-            val r = previewBounds
-            val ratio = min(r.width()/editor.project.width, r.height()/editor.project.height)
-            val x = ratio*editor.project.width/2
-            val y = ratio*editor.project.height/2
-            val picture = RectF((r.centerX()+ox-x)*unit,(r.centerY()+oy-y)*unit,
-                (r.centerX()+ox+x)*unit,(r.centerY()+oy+y)*unit)
+            val picture = pictureBounds(editor.project.width, editor.project.height)
+            picture.offset(ox, oy)
+            picture.set(picture.left * unit, picture.top * unit, picture.right * unit, picture.bottom * unit)
             surface.position(picture)
+            picture.intersect((r.left + ox) * unit, (r.top + oy) * unit, (r.right + ox) * unit, (r.bottom + oy) * unit)
             canvas.save()
             canvas.clipOutRect(picture)
             canvas.drawColor(Color.BLACK)
@@ -528,11 +612,13 @@ class EditorView(
         hits.clear()
         hitLabels.clear()
         if (fullscreen) {
+            timeline.setEmpty()
+            chipBounds.setEmpty()
             index.beginFilmstrip()
             index.endFilmstrip()
             drawPreview(canvas, previewBounds, surface != null)
             rect(canvas, RectF(0f, bh - 38, bw, bh), Color.rgb(15, 15, 16))
-            transport(canvas, RectF(20f, bh - 36, bw - 20, bh - 6))
+            transport(canvas, RectF(12f, bh - 36, bw - 12, bh - 2))
             text(canvas, "Done", bw - 10, 20f, 10f, Color.WHITE, Paint.Align.RIGHT)
             hit(RectF(bw - 60, 0f, bw, 35f), "fullscreen")
             remoteEditingBadge(canvas, RectF(12f, 6f, 102f, 36f))
@@ -542,7 +628,7 @@ class EditorView(
         if (landscape) {
             drawPreview(canvas, previewBounds, surface != null)
             rect(canvas, RectF(309f, 11f, 594f, 118f), Color.rgb(15, 15, 16))
-            transport(canvas, RectF(317f, 12f, 586f, 43f))
+            transport(canvas, RectF(317f, 11f, 586f, 46f))
             controls(canvas, 318f, 47f, 268f)
             timeline = RectF(46f, 127f, 594f, 236f)
         } else {
@@ -554,7 +640,7 @@ class EditorView(
             text(canvas, name, 38f, 64f, 10f)
             drawPreview(canvas, previewBounds, surface != null)
             rect(canvas, RectF(0f, 350f, 294f, 383f), Color.rgb(15, 15, 16))
-            transport(canvas, RectF(8f, 350f, 286f, 380f))
+            transport(canvas, RectF(8f, 350f, 286f, 383f))
             controls(canvas, 8f, 536f, 278f)
             timeline = RectF(36f, 383f, 294f, 492f)
         }
@@ -567,7 +653,7 @@ class EditorView(
         p.style = Paint.Style.STROKE
         p.strokeWidth = .8f
         canvas.drawCircle(addX, addY, 9f, p)
-        icon(canvas, "add", addX, addY, 5f)
+        icon(canvas, "add", addX, addY, 9f)
         if (!moving) hit(RectF(addX - 14, addY - 18, addX + 14, addY + 18), "addMedia")
         drawTimeline(canvas)
         val fxY = timeline.bottom + 22f
@@ -588,27 +674,28 @@ class EditorView(
         }
         val fullX = if (landscape) 286f else 272f
         val fullY = if (landscape) 14f else 96f
-        icon(canvas, "fullscreen", fullX, fullY, 11f)
+        icon(canvas, "fullscreen", fullX, fullY, 13.5f)
         hit(RectF(fullX - 17, fullY - 17, fullX + 17, fullY + 17), "fullscreen")
-        val speed =
-            RectF(
-                previewBounds.left + 5,
-                previewBounds.bottom - 38,
-                previewBounds.left + 39,
-                previewBounds.bottom - 5,
-            )
-        rect(canvas, speed, Color.argb(170, 15, 15, 16), 18f)
-        text(
-            canvas,
-            "${editor.playbackRate.let { if(it%1f==0f)it.toInt().toString() else it.toString() }}×",
-            speed.centerX(),
-            speed.centerY() + 3f,
-            10f,
-            Color.WHITE,
-            Paint.Align.CENTER,
-        )
-        hit(speed, "playbackSpeed")
         remoteEditingBadge(canvas, if (landscape) RectF(83f, 4f, 173f, 33f) else RectF(195f, 44f, 289f, 74f))
+        gainDraft?.takeIf { it.clips.isNotEmpty() }?.let { draft ->
+            val level = draft.clips.first().volumeDb
+            val mixed = draft.clips.any { it.volumeDb != level }
+            val clipping = !cancelGain && !mixed && gainHeadroom?.clips(if (draft.levelSensitive) 0f else level) == true
+            val label = when {
+                cancelGain -> "Cancel"
+                mixed -> "Mixed"
+                else -> "%+.1f dB".format(java.util.Locale.US, level)
+            }
+            gainLabel = if (clipping) "$label, Clipping" else label
+            rect(canvas, gainBox, Color.argb(242, 20, 20, 20), 9f)
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = .8f
+            p.color = if (clipping) red else cyan
+            canvas.drawRoundRect(gainBox, 9f, 9f, p)
+            p.style = Paint.Style.FILL
+            text(canvas, label, gainBox.centerX(), gainBox.centerY() + 3.5f, 10f,
+                if (clipping) red else Color.WHITE, Paint.Align.CENTER)
+        }
         canvas.restore()
     }
 
@@ -620,31 +707,58 @@ class EditorView(
         hitLabels["remoteEditing"] = "AI Server connected"
     }
 
+    private fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×"
+
+    private fun drawReviewSpeed(c: Canvas, r: RectF) {
+        val enabled = editor.project.duration > 0
+        if (!enabled) speedsOpen = false
+        val button = RectF(r.left + 6, r.bottom - 39, r.left + 42, r.bottom - 6)
+        val pill = RectF(button)
+        if (speedsOpen) pill.right += 33f * reviewSpeeds.size * openSpeeds.animatedFraction
+        rect(c, pill, Color.argb(166, 0, 0, 0), 16.5f)
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = .4f
+        p.color = Color.argb(51, 255, 255, 255)
+        c.drawRoundRect(pill, 16.5f, 16.5f, p)
+        text(c, speedLabel(editor.playbackRate), button.centerX(), button.centerY() + 4, 11f,
+            if (enabled) Color.WHITE else grey, Paint.Align.CENTER, true)
+        if (enabled) hit(button, "playbackSpeed")
+        if (!speedsOpen) return
+        for ((i, speed) in reviewSpeeds.withIndex()) {
+            val x = button.right + 33 * i
+            if (x + 33 > pill.right) break
+            val choice = RectF(x, button.top, x + 33, button.bottom)
+            val label = speedLabel(speed)
+            text(c, label, choice.centerX(), choice.centerY() + 3, 9f,
+                if (editor.playbackRate == speed) yellow else Color.WHITE, Paint.Align.CENTER, true)
+            val id = "reviewSpeed:$speed"
+            hit(choice, id)
+            hitLabels[id] = "Review at ${label.dropLast(1)} times speed"
+        }
+    }
+
+    private fun pictureBounds(w: Int, h: Int): RectF {
+        val r = previewBounds
+        val half = min(r.width() / w, r.height() / h) * inspection.zoom / 2
+        val x = r.centerX() + inspection.x
+        val y = r.centerY() + inspection.y
+        return RectF(x - w * half, y - h * half, x + w * half, y + h * half)
+    }
+
     private fun drawPreview(c: Canvas, r: RectF, direct: Boolean) {
         hit(RectF(r), "preview")
-        val before = inspection.zoom
-        inspection.configure(r.width(), r.height(), editor.project.width.toFloat(), editor.project.height.toFloat())
-        if (inspection.zoom != before) onInspection(inspection.zoom)
         if (!direct) bitmap?.let { b ->
-            val ratio = min(r.width() / b.width, r.height() / b.height) * inspection.zoom
-            val dest =
-                RectF(
-                    r.centerX() + inspection.x - b.width * ratio / 2,
-                    r.centerY() + inspection.y - b.height * ratio / 2,
-                    r.centerX() + inspection.x + b.width * ratio / 2,
-                    r.centerY() + inspection.y + b.height * ratio / 2,
-                )
             c.save()
             c.clipRect(r)
             p.alpha = 255
-            c.drawBitmap(b, null, dest, p)
+            c.drawBitmap(b, null, pictureBounds(b.width, b.height), p)
             c.restore()
         }
+        drawReviewSpeed(c, r)
         if (inspection.zoom > 1.001f) {
-            val reset = RectF(r.right - 64, r.bottom - 29, r.right - 5, r.bottom - 5)
-            rect(c, reset, Color.argb(210, 15, 15, 15), 12f)
-            text(c, "%.1f× · Reset".format(java.util.Locale.US, inspection.zoom), reset.centerX(), reset.centerY() + 3,
-                7f, Color.WHITE, Paint.Align.CENTER)
+            val reset = RectF(r.right - 42, r.bottom - 42, r.right - 6, r.bottom - 6)
+            rect(c, reset, Color.argb(179, 0, 0, 0), 18f)
+            icon(c, "resetPreviewZoom", reset.centerX(), reset.centerY(), 14f)
             hit(reset, "resetPreviewZoom")
         }
         preparing?.let { progress ->
@@ -676,25 +790,20 @@ class EditorView(
     }
 
     private fun transport(c: Canvas, r: RectF) {
-        text(c, timeLabel(editor.cursor), r.left, r.centerY() + 2, 8f)
-        val x = r.left + r.width() * 0.24f
-        val gap = r.width() * 0.12f
-        val names =
-            listOf("bookmark", "previous", if (playing) "pause" else "play", "next", "bookmark")
-        val ids = listOf("previousMark", "previous", "play", "next", "forwardPoint")
-        for (i in names.indices) {
-            icon(c, names[i], x + i * gap, r.centerY(), if (i == 2) 12f else 9f)
-            hit(RectF(x + i * gap - 13, r.top, x + i * gap + 13, r.bottom), ids[i])
+        val y = r.centerY()
+        var left = r.centerX() - 81.5f
+        fun control(id: String, size: Float, width: Float = 32f) {
+            icon(c, if (id == "play" && playing) "pause" else id, left + width / 2, y, size)
+            hit(RectF(left, r.top, left + width, r.bottom), id)
+            left += width
         }
-        text(
-            c,
-            timeLabel(editor.project.duration),
-            r.right,
-            r.centerY() + 2,
-            8f,
-            grey,
-            Paint.Align.RIGHT,
-        )
+        control("previousMark", 12.5f)
+        control("previous", 10.5f)
+        control("play", if (playing) 13f else 14.5f, 35f)
+        control("next", 10.5f)
+        control("forwardPoint", 12.5f)
+        text(c, timeLabel(editor.cursor), r.left, y + 3f, 9f)
+        text(c, timeLabel(editor.project.duration), r.right, y + 3f, 9f, grey, Paint.Align.RIGHT)
     }
 
     private fun controls(c: Canvas, x: Float, y: Float, w: Float) {
@@ -809,6 +918,7 @@ class EditorView(
             slotMoving = movingItems
             layoutSlots = TimelineLayout.slots(project, slotHeight, movingItems)
             slots = layoutSlots.groupBy { it.id }
+            insertionSites = TimelineRules.insertionSites(project)
         }
         laneScrollMax = max(0f, (layoutSlots.maxOfOrNull { it.bottom } ?: 0f) + 1 - timeline.height())
         laneScroll = laneScroll.coerceIn(0f, laneScrollMax)
@@ -818,7 +928,8 @@ class EditorView(
         val tick = listOf(.1, .2, .5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0)
             .firstOrNull { it * timeline.width() / span >= 30 } ?: 3600.0
         var t = max(0.0, ceil(start / tick) * tick)
-        while (t <= min(editor.project.duration, start + span)) {
+        val lastTick = min(editor.project.duration, start + span)
+        while (t <= lastTick) {
             val x = xFor(t)
             text(
                 c,
@@ -834,6 +945,7 @@ class EditorView(
         }
         var videoNumber = 0
         var audioNumber = 0
+        val levels = gainDraft?.takeIf { !cancelGain && it.clips.isNotEmpty() }?.levels
         for (clip in editor.project.clips) {
             if (clip.video) videoNumber++
             if (clip.audio) audioNumber++
@@ -911,26 +1023,30 @@ class EditorView(
                     p.color = cyan
                     p.strokeWidth = 0.8f
                     val gain = if (clip.gainDb<=-60f) 0f else 10f.pow(clip.gainDb / 20)
+                    val ratio = if (levels != null && gain > 0 && clip.id in gainTargets && levels.start == levels.endInclusive)
+                        10f.pow((levels.start - clip.gainDb) / 20) else 1f
                     val duration = indexedDuration(clip.path)
                     var x = max(left, segmentLeft)
                     while (x < min(right, segmentRight)) {
+                        val at = start + (x - timeline.left) / timeline.width() * span
                         val i =
                             if (wave != null && wave.isNotEmpty())
-                                (clip.sourceTime(start + (x - timeline.left) / timeline.width() * span) / duration * wave.size)
+                                (clip.sourceTime(at) / duration * wave.size)
                                     .toInt()
                                     .coerceIn(0, wave.size - 1)
                             else -1
+                        val preview = if (editor.range?.contains(at) != false) ratio else 1f
                         val amplitude =
                             if (i >= 0)
-                                min(1f, sqrt(wave!![i]*gain)) * (clipR.bottom - audioTop) / 2
+                                min(1f, sqrt(wave!![i]*gain*preview)) * (clipR.bottom - audioTop) / 2
                             else 0.6f
-                        val local=start+(x-timeline.left)/timeline.width()*span-clip.start
+                        val local=at-clip.start
                         val signed=if (edited || span<=2.0) index.waveform(clip,local,span<=2.0) else null
                         if (signed==null) c.drawLine(x,mid-amplitude,x,mid+amplitude,p)
                         else {
                             val height=(clipR.bottom-audioTop)/2
-                            val low=sqrt((-signed.first).coerceIn(0f,1f))*height
-                            val high=sqrt((signed.second).coerceIn(0f,1f))*height
+                            val low=sqrt((-signed.first*preview).coerceIn(0f,1f))*height
+                            val high=sqrt((signed.second*preview).coerceIn(0f,1f))*height
                             c.drawLine(x,mid-high,x,mid+low,p)
                         }
                         x += 1f
@@ -987,17 +1103,6 @@ class EditorView(
             c.drawLine(x, timeline.top + 15, x, timeline.bottom, p)
             icon(c, "bookmark", x, timeline.top + 10, 4f, yellow)
         }
-        if (!moving && editor.range==null && editor.mark==null) {
-            for (time in insertionSites()) {
-                val x=xFor(time)
-                if (x !in timeline.left..timeline.right) continue
-                val center=x.coerceIn(timeline.left+7,timeline.right-7)
-                val box=RectF(center-7,timeline.top,center+7,timeline.top+14)
-                rect(c,box,Color.rgb(52,54,59),6f)
-                text(c,"+",center,timeline.top+11,12f,Color.WHITE,Paint.Align.CENTER)
-                hit(box,"insert:$time")
-            }
-        }
         editor.range?.let { r ->
             val rr = RectF(xFor(r.start), timeline.top + 16, xFor(r.endInclusive), timeline.bottom)
             rect(c, rr, Color.argb(55, 255, 212, 0))
@@ -1028,6 +1133,8 @@ class EditorView(
         p.color = Color.WHITE
         p.strokeWidth = 0.8f
         c.drawLine(cursor, timeline.top, cursor, timeline.bottom, p)
+        if (!moving && editor.range == null && editor.mark == null && gainDraft == null && !scrubbing)
+            drawInsertionSites(c)
         rect(
             c,
             RectF(timeline.right - 30, timeline.top + 17, timeline.right - 3, timeline.top + 31),
@@ -1039,26 +1146,6 @@ class EditorView(
             RectF(timeline.right - 32, timeline.top + 13, timeline.right, timeline.top + 45),
             "scale",
         )
-        gainDraft?.let { draft ->
-            val gain = draft.clips.firstOrNull()?.gainDb ?: 0f
-            val r =
-                RectF(
-                    timeline.centerX() - 30,
-                    timeline.top + 41,
-                    timeline.centerX() + 30,
-                    timeline.top + 60,
-                )
-            rect(c, r, Color.argb(230, 24, 24, 26), 9f)
-            text(
-                c,
-                "%+.1f dB".format(gain),
-                r.centerX(),
-                r.centerY() + 3,
-                9f,
-                Color.WHITE,
-                Paint.Align.CENTER,
-            )
-        }
         c.restore()
         index.endFilmstrip()
     }
@@ -1071,9 +1158,37 @@ class EditorView(
                 ?: 1.0,
         )
 
-    private fun insertionSites(): List<Double> {
-        val picture=TimelineRules.union(editor.project.clips.filter { it.video }.map { TimelineSpan(it.start,it.end) })
-        return (listOf(0.0)+picture.map { it.end }).distinct()
+    private fun drawInsertionSites(c: Canvas) {
+        val y = timeline.top + 48f - laneScroll
+        if (y < timeline.top + 32f) return
+        val size = 32f
+        for (site in insertionSites) {
+            val edge = xFor(site.start)
+            var left = max(timeline.left, edge + 2f)
+            var right = min(timeline.right, site.next?.let { xFor(it) - 2f } ?: timeline.right)
+            if (site.start == 0.0 && site.next == null) {
+                left = timeline.left
+            } else if (site.start == 0.0 && edge - timeline.left >= size + 2f) {
+                right = min(timeline.right, edge - 2f)
+                left = max(timeline.left, right - size - 32f)
+            } else if (site.next == null && edge >= timeline.left) {
+                right = min(right, left + size + 32f)
+            }
+            // A long gap can fill the viewport with both cuts off screen.
+            if (right - left < size) continue
+            val x = (left + right) / 2
+            val top = if (x + size / 2 > timeline.right - 32f) max(y - size / 2, timeline.top + 46f) else y - size / 2
+            val box = RectF(x - size / 2, top, x + size / 2, top + size)
+            p.style = Paint.Style.FILL
+            p.color = Color.rgb(38, 38, 40)
+            c.drawCircle(x, box.centerY(), 9f, p)
+            p.style = Paint.Style.STROKE
+            p.strokeWidth = .8f
+            p.color = grey
+            c.drawCircle(x, box.centerY(), 9f, p)
+            icon(c, "add", x, box.centerY(), 9f, Color.WHITE)
+            hit(box, "insert:${site.start}")
+        }
     }
 
     private fun xFor(t: Double) = timeline.left + ((t - start) / span * timeline.width()).toFloat()
@@ -1221,12 +1336,16 @@ class EditorView(
             val overlapping = editor.project.active(editor.cursor).size > 1
             if (overlapping && active.none { it.kind == "Placement" })
                 chip("Placement · default", Effects.color("Placement"), "placement")
-            val gain =
-                editor.project.clips.firstOrNull {
-                    it.audio && it.contains(editor.cursor) && it.gainDb != 0f
+            val hasGain = sound.any { it.gainDb != 0f }
+            if (hasGain) {
+                val gain = sound.first().gainDb
+                val level = when {
+                    sound.any { it.gainDb != gain } -> "Mixed levels"
+                    gain <= -60f -> "Muted"
+                    else -> "%+.1f dB".format(java.util.Locale.US, gain)
                 }
-            if (gain != null)
-                chip("%+.1f dB".format(java.util.Locale.US, gain.gainDb), cyan, "volume", "volume")
+                chip(level, cyan, "volume", "volume")
+            }
             previousPosition?.let { chip("Back to ${timeLabel(it)}", red, "backPoint") }
             c.restore()
             chipLimit = max(0f, x + chipScroll - 5 - right)
@@ -1237,7 +1356,7 @@ class EditorView(
             if (x + chipScroll > left) chipBounds.set(left, y - 17, right, y + 17)
             return active.isNotEmpty() || speeds.isNotEmpty() || sound.any { it.censors.isNotEmpty() || it.fadeIn != null || it.fadeOut != null } ||
                 overlapping ||
-                gain != null ||
+                hasGain ||
                 tr != null ||
                 boundary ||
                 previousPosition != null
@@ -1248,11 +1367,25 @@ class EditorView(
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val x = event.x / unit - ox
         val y = event.y / unit - oy
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) previewGesture = previewBounds.contains(x, y)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            previewGesture = previewBounds.contains(x, y)
+            previewControl = if (previewGesture)
+                hits.lastOrNull { (r, id) -> id != "preview" && r.contains(x, y) }?.second else null
+        }
+        // A finger resting on a button must never drag the zoomed picture.
+        previewControl?.let { id ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_UP -> {
+                    previewControl = null
+                    if (hits.any { it.second == id && it.first.contains(x, y) }) activate(id)
+                }
+                MotionEvent.ACTION_CANCEL -> previewControl = null
+            }
+            return true
+        }
         if (previewGesture) previewPinch.event(event) else pinch.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                previewGesture = previewBounds.contains(x, y)
                 panAnchored = true
                 panX = x; panY = y
                 downX = x
@@ -1269,10 +1402,12 @@ class EditorView(
                 downLaneScroll = laneScroll
                 longPressed = false
                 removeCallbacks(longPress)
-                if (!moving && (chipBounds.contains(x,y) || timeline.contains(x,y) || previewGesture &&
-                        hits.none { (rect,id) -> id!="preview" && rect.contains(x,y) }))
+                heldArrow = hits.lastOrNull { (rect, id) ->
+                    (id == "previous" || id == "next") && rect.contains(x, y)
+                }?.second
+                if (heldArrow != null) postDelayed(longPress, 450)
+                else if (!moving && (chipBounds.contains(x,y) || timeline.contains(x,y) || previewGesture))
                     postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
-                downGain = gestureClip?.gainDb ?: 0f
                 rangeHandle = 0
                 editor.range?.let { r ->
                     if (timeline.contains(x, y)) {
@@ -1295,10 +1430,13 @@ class EditorView(
                 val dy = y - downY
                 if (abs(dx) + abs(dy) > 3) { moved = true; removeCallbacks(longPress) }
                 if (longPressed) return true
-                if (chipBounds.contains(downX, downY) && moved) {
+                if (gainDraft != null) {
+                    dragGain(x, y)
+                } else if (chipBounds.contains(downX, downY) && moved) {
                     chipScroll = (downChipScroll - dx).coerceIn(0f, chipLimit)
                     invalidate()
                 } else if (timeline.contains(downX, downY) && moved) {
+                    speedsOpen = false
                     if (rangeHandle != 0) {
                         val range = editor.range ?: return true
                         val t =
@@ -1326,11 +1464,7 @@ class EditorView(
                         !scrubbing && !moving && abs(dy) > abs(dx) * 1.4f && audioGesture && gestureClip?.audio == true
                     ) {
                         scrubbing = false
-                        val draft = gainDraft ?: AudioEditsDraft(editor, gestureClip!!.id).also { gainDraft = it }
-                        val value = (downGain - dy * .25f).coerceIn(-60f, 24f)
-                        draft.gain(if (abs(value) < .35f) 0f else value)
-                        onGainPreview(draft.snapshot())
-                        invalidate()
+                        dragGain(x, y)
                     } else {
                         finishGain(false)
                         scrubbing = true
@@ -1430,6 +1564,7 @@ class EditorView(
     }
 
     fun resetScroll() {
+        speedsOpen = false
         slotProject = null
         invalidate()
     }
@@ -1468,16 +1603,20 @@ class EditorView(
             val box = bounds(rect) ?: continue
             val value = when (id) {
                 "snap" -> if (editor.snap) "On" else "Off"
-                "playbackSpeed" -> "${editor.playbackRate}×"
+                "playbackSpeed" -> speedLabel(editor.playbackRate)
                 "preview" -> "${inspection.zoom}×"
                 else -> null
             }
             if (id.startsWith("insert:")) {
                 val time = id.substringAfter(':').toDouble()
                 add(EditorAccessibility.Item(id, "Insert video at ${timeLabel(time)}", box, click = { activate(id) }))
+            } else if (id == "previous" || id == "next") {
+                add(EditorAccessibility.Item("control:$id", label(id), box, "Hold to skip cuts",
+                    click = { activate(id) }, longClick = { activate("${id}Effect") }))
             } else add(EditorAccessibility.Item("control:$id", label(id), box, value, click = { activate(id) }))
         }
         if (fullscreen || timeline.isEmpty) return@buildList
+        if (gainDraft != null) bounds(gainBox)?.let { add(EditorAccessibility.Item("gainReadout", gainLabel, it)) }
         val duration = editor.project.duration
         bounds(timeline)?.let { box ->
             add(EditorAccessibility.Item("timeline", "Video and audio timeline", box, timeLabel(editor.cursor),
@@ -1505,11 +1644,12 @@ class EditorView(
                 val rect = clipBounds(clip.id, audio) ?: continue
                 val box = Rect().also(rect::roundOut)
                 val interval = "${timeLabel(clip.start)} to ${timeLabel(clip.end)}"
-                val gain = if (audio) ", %+.1f dB".format(clip.gainDb) else ""
+                val gain = if (!audio) "" else if (clip.gainDb <= -60f) ", Muted" else ", %+.1f dB".format(clip.gainDb)
                 add(EditorAccessibility.Item("clip:$audio:${clip.id}", "${if (audio) "Audio" else "Video"} $number", box,
                     interval + gain, clip.id in editor.selected,
                     click = { editor.select(clip); invalidate() }, longClick = { editor.toggleSelection(clip); invalidate() },
-                    range = if (audio) -60f..24f else null, progress = clip.gainDb.coerceIn(-60f, 24f),
+                    range = if (audio) AudioGainGrid.MIN..AudioGainGrid.MAX else null,
+                    progress = clip.volumeDb.coerceIn(AudioGainGrid.MIN, AudioGainGrid.MAX),
                     adjust = if (audio) ({ value -> AudioEditsDraft(editor, clip.id).apply { gain(value) }.commit(editor) }) else null, increment = .5f))
             }
         }

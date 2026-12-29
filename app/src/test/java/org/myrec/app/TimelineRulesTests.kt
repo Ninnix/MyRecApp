@@ -8,6 +8,36 @@ object TimelineRulesTests {
         fun sequence() = Editor(Project(clips = (0..3).map {
             Clip(path = "$it.mp4", sourceOut = 2.0, start = it * 2.0)
         }.toMutableList()))
+        test("playback timing follows in-place speed changes without rebuilding unchanged spans") {
+            val clip = Clip(path = "clip", sourceOut = 4.0)
+            val fx = Effect(kind = "Step Printing").apply { setNumber("speed", .5f) }
+            near(clip.duration, 4.0)
+            clip.effects.add(fx)
+            near(clip.duration, 8.0)
+            val spans = clip.playbackSpans
+            clip.effects.add(Effect(kind = "Mirror"))
+            check(clip.playbackSpans === spans)
+            fx.setNumber("speed", 1f)
+            near(clip.duration, 4.0)
+            fx.setNumber("speed", .5f); fx.enabled = false
+            near(clip.duration, 4.0)
+            fx.enabled = true; clip.sourceIn = 1.0
+            near(clip.duration, 6.0)
+            clip.effects.remove(fx); near(clip.duration, 3.0)
+        }
+        test("holding a transport arrow skips plain cuts while a tap reaches adjacent frames without saving") {
+            val e = sequence()
+            val left = e.project.clips[0]
+            val right = e.project.clips[1]
+            left.effects.add(Effect(kind = "Mirror", from = 1.0, to = 2.0))
+            right.effects.add(Effect(kind = "Mirror", from = 0.0, to = 1.0))
+            e.onChange = { error("Seeking should not save the project") }
+            e.cursor = 1.0
+            e.jump(true, true); near(e.cursor, 3.0)
+            e.jump(false, true); near(e.cursor, 1.0)
+            e.cursor = 2.0 - 1.0 / 30
+            e.jump(true); near(e.cursor, 2.0)
+        }
         test("assembling short passages keeps cuts on the edit clock") {
             val editor = Editor(Project(clips = mutableListOf(Clip(path = "take", sourceOut = 4.0))))
             val cut = editor.assemble(List(100) { 2.0..2.06 })
@@ -71,6 +101,59 @@ object TimelineRulesTests {
             e.undo(); e.cursor = 3.0; e.insert(Clip(path = "long.mp4", sourceOut = 3.0))
             near(e.project.clips.last().start, 2.0); near(e.project.clips[1].start, 5.0)
             check(e.project.clips.single { it.id == music.id } == music)
+        }
+        test("a batch at the start meets the first picture and publishes one complete edit") {
+            val first = Clip(path = "first", start = 5.0, sourceOut = 2.0)
+            val score = Clip(path = "score", sourceOut = 20.0, video = false, linked = false)
+            val e = Editor(Project(clips = mutableListOf(first, score)))
+            val before = e.project.duplicate()
+            val sites = TimelineRules.insertionSites(e.project)
+            check(sites == listOf(VideoInsertionSite(0.0, 5.0), VideoInsertionSite(7.0, null)))
+            val clips = listOf(Clip(path = "one", sourceOut = 1.0), Clip(path = "two", sourceOut = 2.0))
+            var changes = 0
+            e.onChange = {
+                changes++
+                check(e.selected == clips.map { it.id }.toSet() && e.project.clips.size == 4)
+                near(e.cursor, 2.0)
+            }
+            e.insertBatch(clips, 0.0, site = sites.first())
+            check(changes == 1 && e.canUndo)
+            e.onChange = {}
+            near(clips.first().start, 2.0); near(clips.last().end, first.start)
+            e.undo(); check(e.project == before && !e.canUndo)
+            e.insertBatch(clips, 0.0, site = sites.last())
+            near(clips.first().start, 7.0); near(e.project.duration, 20.0)
+            check(e.project.clips.take(2) == before.clips)
+        }
+        test("gap overflow cuts linked sound once, moves later anchors and leaves the score playing") {
+            val left = Clip(path = "left", sourceOut = 2.0)
+            val right = Clip(path = "right", start = 5.0, sourceOut = 2.0, audio = false, link = "pair")
+            val sound = Clip(path = "speech", start = 4.0, sourceOut = 3.0, video = false, link = "pair")
+            val score = Clip(path = "score", sourceOut = 20.0, video = false, linked = false)
+            val e = Editor(Project(clips = mutableListOf(left, right, sound, score),
+                bookmarks = mutableListOf(SourceBookmark(time = 4.0), SourceBookmark(time = 5.0))))
+            val before = e.project.duplicate()
+            val site = TimelineRules.insertionSites(e.project)[1]
+            val clips = List(3) { Clip(path = "new$it", sourceOut = 1.5) }
+            e.insertBatch(clips, 12.0, site = site)
+            check(clips.map { it.start } == listOf(2.0, 3.5, 5.0))
+            near(right.start, 6.5)
+            val speech = e.project.clips.filter { it.path == "speech" }
+            near(speech.first().end, 5.0); near(speech.last().start, 6.5)
+            check(right.link != null && right.link == speech.last().link)
+            check(e.project.bookmarks.map { it.time } == listOf(4.0, 6.5))
+            check(e.project.clips.single { it.path == "score" } == before.clips.last())
+            e.undo(); check(e.project == before && !e.canUndo)
+        }
+        test("a paste at the opening and a playhead import inside it have different anchors") {
+            val first = Clip(path = "first", start = 5.0, sourceOut = 2.0)
+            val e = Editor(Project(clips = mutableListOf(first)))
+            e.select(first); e.copySelection()
+            e.paste(site = TimelineRules.insertionSites(e.project).first())
+            near(e.project.clips.last().start, 3.0); near(first.start, 5.0)
+            e.undo()
+            e.insertBatch(listOf(Clip(path = "new", sourceOut = 2.0)), 1.0)
+            near(e.project.clips.last().start, 1.0); near(e.project.clips.first().start, 7.0)
         }
         test("deleting linked production footage ripples production groups but leaves overlays and score") {
             val e = sequence()
@@ -186,6 +269,32 @@ object TimelineRulesTests {
             e.undo(); check(e.project == before && !e.canUndo)
             check(e.session().originals.size == 2)
             e.redo(); check(e.project == session.project)
+        }
+        test("unused takes reinsert in chosen order as one undo and keep independent identities") {
+            val e = sequence()
+            val first = e.project.clips.first()
+            val audio = Clip(path = "voice.wav", video = false, sourceOut = 1.0)
+            e.insertBatch(listOf(audio), 8.0, layer = true)
+            e.session()
+            e.change {
+                first.video = false
+                e.project.clips.removeAt(1)
+            }
+            val before = e.project.duplicate()
+            val paths = e.unusedTakes().map { it.path }
+            check(paths == listOf("0.mp4", "1.mp4"))
+            check(runCatching { e.insertUnused(paths + paths.first(), 4.0) }.isFailure)
+            check(runCatching { e.insertUnused(paths + "voice.wav", 4.0) }.isFailure)
+            check(e.project == before)
+            e.insertUnused(paths.reversed(), 4.0)
+            val inserted = e.project.clips.filter { it.id in e.selected }.sortedBy { it.start }
+            check(inserted.map { it.path } == paths.reversed() && e.unusedTakes().isEmpty())
+            check(inserted.last().occurrence != first.occurrence && inserted.last().id != first.id)
+            val after = e.project.duplicate()
+            e.undo()
+            check(e.project == before && e.unusedTakes().size == 2)
+            e.redo()
+            check(e.project == after)
         }
         test("picture and sound clipboard destinations remain distinct at coincident cuts") {
             val e = sequence()

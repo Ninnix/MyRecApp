@@ -135,10 +135,19 @@ object TimelineLayout {
             TimelineMove.time(b.span.start) < TimelineMove.time(a.span.endInclusive)
         val transitionPairs = project.transitions.map { setOfNotNull(it.leftId, it.rightId) }.toSet()
         fun pack(parts: List<Clip>, audio: Boolean) {
+            if (parts.isEmpty()) return
+            val items = parts.map { Item(it, interval(project, it, moving.isEmpty())) }
+            val ordered = items.sortedBy { it.span.start }
+            if ((1 until ordered.size).all {
+                    TimelineMove.time(ordered[it - 1].span.endInclusive) <= TimelineMove.time(ordered[it].span.start)
+                }) {
+                rows.add(audio to items.toMutableList())
+                return
+            }
             val base = rows.size
             val placed = mutableListOf<Pair<Item, Int>>()
-            for (clip in parts) {
-                val item = Item(clip, interval(project, clip, moving.isEmpty()))
+            for (item in items) {
+                val clip = item.clip
                 val minimum = if (audio) base else
                     (placed.filter { overlaps(it.first, item) &&
                         setOf(it.first.clip.id, clip.id) !in transitionPairs

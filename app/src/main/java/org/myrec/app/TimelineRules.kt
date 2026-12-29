@@ -20,7 +20,30 @@ enum class PasteKind { PICTURE, SOUND, PROJECT }
 data class PasteTarget(val at: Double, val kind: PasteKind, val label: String,
                        val right: String? = null, val gap: TimelineSpan? = null)
 
+data class VideoInsertionSite(val start: Double, val next: Double?) {
+    val label get() = when {
+        start == 0.0 -> "Add video or photo at start"
+        next == null -> "Add video or photo at end"
+        else -> "Add video or photo in gap"
+    }
+
+    fun position(length: Double) = if (start == 0.0 && next != null) max(0.0, next - length) else start
+}
+
 object TimelineRules {
+    fun insertionSites(project: Project): List<VideoInsertionSite> {
+        val spans = project.clips.filter { it.video }.map { TimelineSpan(it.start, it.end) } +
+            project.transitions.filter { it.controls != null }.map { TimelineSpan(max(0.0, it.begin), it.end) }
+        val sites = mutableListOf<VideoInsertionSite>()
+        var start = 0.0
+        for (span in union(spans)) {
+            sites.add(VideoInsertionSite(start, span.start))
+            start = span.end
+        }
+        sites.add(VideoInsertionSite(start, null))
+        return sites
+    }
+
     fun union(spans: List<TimelineSpan>): List<TimelineSpan> {
         val result = mutableListOf<TimelineSpan>()
         for (span in spans.sortedBy { it.start }.filter { it.duration > .000001 }) {

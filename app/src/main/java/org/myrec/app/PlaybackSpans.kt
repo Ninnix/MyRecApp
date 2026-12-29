@@ -8,8 +8,24 @@ data class PlaybackSpan(val start: Double, val end: Double, val rate: Double) {
     val duration get() = (end - start) / rate
 }
 
-internal data class RateState(val rate: Double, val sourceIn: Double, val sourceOut: Double,
-    val pauses: PauseReview?, val effects: List<Effect>)
+internal class RateState(clip: Clip) {
+    private val rate = clip.rate
+    private val start = clip.sourceIn
+    private val end = clip.sourceOut
+    private val pauses = clip.pauses
+    private fun changesRate(fx: Effect) = fx.kind == "Step Printing" || fx.kind == "Undercranking"
+    private val effects = clip.effects.filter(::changesRate).map { it.copyEffect() }
+    val spans = clip.computePlaybackSpans()
+
+    // Effects can be edited in place. Compare against the saved parameters
+    // without copying the entire animation on every duration lookup.
+    fun matches(clip: Clip): Boolean {
+        if (rate != clip.rate || start != clip.sourceIn || end != clip.sourceOut || pauses != clip.pauses) return false
+        var index = 0
+        for (fx in clip.effects) if (changesRate(fx) && effects.getOrNull(index++) != fx) return false
+        return index == effects.size
+    }
+}
 
 fun Clip.rateAt(source: Double): Double = (rate * effects.filter { it.enabled }.fold(1.0) { value,fx ->
     val active=source>=(fx.values["rangeStart"]?.toDoubleOrNull() ?: fx.values["origin"]?.toDoubleOrNull() ?: sourceIn) && source<(fx.values["rangeEnd"]?.toDoubleOrNull() ?: fx.values["clockEnd"]?.toDoubleOrNull() ?: sourceOut)

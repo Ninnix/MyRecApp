@@ -12,8 +12,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 data class CaptureReceipt(val id: String, val project: String, val filename: String,
-                          val insertion: Double? = null, val layer: Boolean = false)
-data class ProjectCard(val project: Project,val duration: Double,val takes: Int,val preview: Clip?)
+                          val insertion: Double? = null, val layer: Boolean = false, val atSite: Boolean = false) {
+    fun insert(editor: Editor, clip: Clip) {
+        val point = requireNotNull(insertion)
+        val site = if (atSite) TimelineRules.insertionSites(editor.project).lastOrNull { it.start <= point } else null
+        editor.insertBatch(listOf(clip), point, layer, site = site)
+    }
+}
+data class ProjectCard(val project: Project,val duration: Double,val takes: Int,val preview: Clip?,
+                       val deletedAt: Long = 0)
 
 class NewerProject : IOException("This project was saved by a newer MyRec. Its files have been kept.")
 
@@ -337,14 +344,15 @@ class ProjectStore(val root: File) {
     }
 
     fun beginCapture(project: Project, file: File, effects: List<Effect>, insertion: Double? = null,
-                     layer: Boolean = false): CaptureReceipt {
+                     layer: Boolean = false, atSite: Boolean = false): CaptureReceipt {
         require(file.parentFile?.canonicalFile == media.canonicalFile)
         require(insertion == null || insertion.isFinite() && insertion >= 0 && insertion <= 604800)
         if (!File(root, "${id(project.id)}.json").exists()) save(project)
-        val receipt = CaptureReceipt(uid(), project.id, file.name, insertion, layer)
+        val receipt = CaptureReceipt(uid(), project.id, file.name, insertion, layer, atSite)
         val o = JSONObject().apply {
             put("version", if (insertion == null) 1 else 2); put("id", receipt.id); put("project", receipt.project)
             insertion?.let { put("insertion", it); put("layer", layer) }
+            if (atSite) put("atSite", true)
             put("filename", receipt.filename); put("complete", false)
             put("recipe", clips(listOf(Clip(id = receipt.id, path = file.absolutePath,
                 sourceOut = 1.0, effects = effects.map { it.copyEffect(true) }.toMutableList()))))
@@ -411,7 +419,8 @@ class ProjectStore(val root: File) {
                 val o = JSONObject(String(bytes(entry), Charsets.UTF_8))
                 require(o.getInt("version") in 1..2) { "Unknown recording receipt version" }
                 val receipt = CaptureReceipt(id(o.getString("id")), id(o.getString("project")), o.getString("filename"),
-                    if (o.getInt("version") >= 2) o.getDouble("insertion") else null, o.optBoolean("layer", false))
+                    if (o.getInt("version") >= 2) o.getDouble("insertion") else null, o.optBoolean("layer", false),
+                    o.optBoolean("atSite", false))
                 require(receipt.insertion == null || receipt.insertion.isFinite() && receipt.insertion in 0.0..604800.0)
                 require(entry.name == "${receipt.id}.json") { "Invalid recording receipt identity" }
                 val file = recordingFile(receipt)
@@ -441,7 +450,7 @@ class ProjectStore(val root: File) {
                 }
                 val editor = Editor(saved.project).apply { load(saved.project, saved) }
                 if (receipt.insertion == null) editor.appendRecording(source)
-                else editor.insertBatch(listOf(source), receipt.insertion, receipt.layer)
+                else receipt.insert(editor, source)
                 save(editor, false)
                 if (acknowledgeCapture(receipt)) CaptureSamples.clean(file)
                 recovered++
@@ -489,12 +498,15 @@ class ProjectStore(val root: File) {
     }
 
     @Synchronized
-    private fun rememberHash(project: String, path: String, hash: String) {
+    internal fun rememberHashes(project: String, checksums: Map<String,String>) {
+        if (checksums.isEmpty()) return
         val data = mediaHashes(project)
         val files = data.getJSONObject("files")
-        val previous = files.optString(path)
-        check(previous.isEmpty() || previous == hash) { "This is not the unchanged original media" }
-        files.put(path, hash)
+        for ((path,hash) in checksums) {
+            val previous = files.optString(path)
+            check(previous.isEmpty() || previous == hash) { "This is not the unchanged original media" }
+            files.put(path, hash)
+        }
         write(File(root, "checksums/${id(project)}.json"), data.toString().toByteArray())
     }
 
@@ -502,7 +514,7 @@ class ProjectStore(val root: File) {
         val actual = mediaHash(File(path))
         val expected = trustedHash(project, path)
         check(expected == null || expected == actual) { "The original media has changed" }
-        rememberHash(project, path, actual)
+        rememberHashes(project, mapOf(path to actual))
         return actual
     }
 
@@ -728,6 +740,25 @@ class ProjectStore(val root: File) {
         syncDirectory(deleted)
     }
 
+    // The index timestamp belongs to the last edit, even after moving it to trash.
+    private fun deletionTime(project: String) = File(deleted, "${id(project)}.tombstone").lastModified()
+
+    fun expired(cards: List<ProjectCard>, now: Long = System.currentTimeMillis()): List<ProjectCard> {
+        val cutoff = java.util.Calendar.getInstance().apply {
+            timeInMillis = now
+            add(java.util.Calendar.DAY_OF_MONTH, -30)
+        }.timeInMillis
+        return cards.filter { it.deletedAt in 1 until cutoff }
+    }
+
+    fun eraseDeleted(cards: List<ProjectCard>) {
+        for (card in cards) {
+            val key = card.project.id
+            if (File(deleted, "${id(key)}.json").isFile && deletionTime(key) == card.deletedAt)
+                erase(card.project)
+        }
+    }
+
     fun recentlyDeleted(): List<Project> = list(deleted)
     fun list(): List<Project> = list(root)
 
@@ -753,7 +784,7 @@ class ProjectStore(val root: File) {
                         val time=saved.getDouble("time");require(time.isFinite() && time>=0)
                         Clip(path=saved.getString("path"),sourceIn=time,sourceOut=time+1.0,video=true,audio=false)
                     } else null
-                    return ProjectCard(p,duration,takes,preview)
+                    return ProjectCard(p,duration,takes,preview,if (recentlyDeleted) deletionTime(project) else 0)
                 }
                 val candidates=listOfNotNull(index.optJSONObject("summary"),prior?.takeIf { it.optString("index")==hash }?.optJSONObject("summary"))
                 candidates.firstNotNullOfOrNull { runCatching { card(it) }.getOrNull() } ?: run {
@@ -870,6 +901,7 @@ class ProjectStore(val root: File) {
                                 put("track", c.track)
                                 put("rate", c.rate)
                                 c.speedId?.let { put("speedId", it) }
+                                c.originalName?.let { put("originalName", it) }
                                 put("video", c.video)
                                 put("audio", c.audio)
                                 put("linked", c.linked)
@@ -1002,6 +1034,7 @@ class ProjectStore(val root: File) {
             clip.link = if (c.has("link")) c.getString("link") else null
             if (clip.gainDb<=-60f && c.has("mutedGain")) clip.mutedGainDb=c.getDouble("mutedGain").toFloat()
             clip.speedId = if (c.has("speedId")) id(c.getString("speedId")) else null
+            clip.originalName = c.opt("originalName") as? String
             clip.photo = c.optBoolean("photo", false)
             c.optJSONArray("marks")?.let { marks ->
                 for (j in 0 until marks.length()) clip.marks.add(marks.getDouble(j))

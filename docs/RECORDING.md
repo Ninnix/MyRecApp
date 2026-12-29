@@ -218,6 +218,12 @@ implementation.
 
 ## Choose a microphone
 
+**More settings → Allow audio playback** lets other apps keep playing while
+the camera is open. The switch is off by default and can be changed between
+takes. With the switch off, MyRec requests Android audio focus until you leave
+the camera. Other apps decide how to respond. MyRec records the selected
+microphone, which can pick up sound from the phone's speakers.
+
 Tap the microphone name to open Recording volume. Gain ranges from −40 to
 +12 dB in half-decibel steps, with Reset to 0. MyRec remembers gain for each
 input and applies changes smoothly to the saved audio, including during a take.

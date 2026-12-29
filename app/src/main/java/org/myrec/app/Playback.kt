@@ -46,6 +46,8 @@ class Playback(
     private var directDecoder: VideoDecoder? = null
     private var directKey: DirectKey? = null
     private var failedDirect: DirectKey? = null
+    private var failedGeneration = -1
+    private var retryDirectAt = 0L
     private var directRequested = false
     @Volatile private var closed = false
     @Volatile
@@ -95,9 +97,8 @@ class Playback(
     fun inspect(zoom: Float) {
         if (inspectionZoom == zoom) return
         inspectionZoom = zoom
-        if (zoom > 1f) hideSurface()
         ui.removeCallbacks(refreshInspection)
-        ui.postDelayed(refreshInspection, 85)
+        if (!playing) ui.postDelayed(refreshInspection, 85)
     }
     private val display = Choreographer.getInstance()
     private var videoSnapshot: Project? = null
@@ -157,13 +158,13 @@ class Playback(
         else project.duplicate()
         rendering = true
         val ratio = snapshot.width.toDouble() / snapshot.height
-        val edge = if (playing && inspectionZoom<=1f) playbackEdge else if (inspectionZoom <= 1f) 768 else
+        val edge = if (playing) playbackEdge else if (inspectionZoom <= 1f) 768 else
             (768 * inspectionZoom).roundToInt().coerceAtMost(min(4096, max(snapshot.width, snapshot.height)))
         val w = if (ratio >= 1) edge else (edge * ratio).toInt().coerceAtLeast(2)
         val h = if (ratio >= 1) (edge / ratio).toInt().coerceAtLeast(2) else edge
         val preparation = preparationEpoch
         val original = originalStabilization
-        val live=playing && inspectionZoom<=1f
+        val live=playing
         val dragging=scrubbing
         val ticket=generation
         val clip=if (live && previewProject==null && project===editor.project &&
@@ -177,7 +178,10 @@ class Playback(
             try {
                 activePreparationEpoch = preparation
                 val start=SystemClock.elapsedRealtimeNanos()
-                if (clip!=null && edit!=null && direct!=null && direct!=failedDirect && ticket==generation) {
+                val retry = direct == failedDirect && ticket == failedGeneration
+                if (clip!=null && edit!=null && direct!=null && ticket==generation &&
+                    (!retry || SystemClock.elapsedRealtime() >= retryDirectAt)) {
+                    var unsupported = false
                     val frame=try {
                         if (directKey!=direct) {
                             closeDirect()
@@ -189,18 +193,24 @@ class Playback(
                         // has early pictures that still belong to this slot.
                         val from=position-.5/snapshot.fps.coerceIn(24,60)
                         directDecoder?.draw(clip.sourceTime(from)) { closed || ticket!=generation || preparation!=preparationEpoch }
-                    } catch (_: Exception) {
-                        failedDirect=direct
+                    } catch (_: IllegalArgumentException) {
+                        unsupported = true
+                        null
+                    } catch (e: Exception) {
+                        android.util.Log.w("MyRec", "Preview decoder failed (${e.javaClass.simpleName})")
                         null
                     }
                     if (frame!=null) {
                         ui.post {
-                            if (!closed && playing && ticket==generation && preparation==preparationEpoch && inspectionZoom<=1f)
+                            if (!closed && playing && ticket==generation && preparation==preparationEpoch)
                                 onSurfaceFrame(direct.surface,frame,edit)
                         }
                         return@execute
                     }
                     if (ticket!=generation || preparation!=preparationEpoch || closed) return@execute
+                    // Give a busy codec one more chance while the bitmap path keeps playing.
+                    retryDirectAt = if (retry || unsupported) Long.MAX_VALUE else SystemClock.elapsedRealtime() + 250
+                    failedGeneration = ticket
                     failedDirect=direct
                 }
                 closeDirect()
@@ -250,10 +260,30 @@ class Playback(
         if (playing) pause() else play()
     }
 
+    fun setReviewSpeed(speed: Float) {
+        if (speed == editor.playbackRate) return
+        editor.playbackRate = speed
+        if (!playing) return
+        val output = track
+        if (output == null) {
+            play(until)
+            return
+        }
+        try {
+            output.playbackParams = PlaybackParams().setSpeed(speed)
+            baseTime = editor.cursor
+            baseClock = System.nanoTime()
+            nextVideoFrame = 0
+        } catch (_: RuntimeException) {
+            play(until)
+        }
+    }
+
     fun play(end: Double = editor.project.duration) {
         pause()
         val snapshot = (previewProject ?: editor.project).duplicate()
         if (snapshot.duration <= 0) return
+        cancelPreparation()
         val limit = min(end, snapshot.duration)
         if (editor.cursor >= limit - 0.01) editor.cursor = 0.0
         val ticket = ++generation
@@ -305,13 +335,17 @@ class Playback(
                             .setBufferSizeInBytes(size)
                             .setTransferMode(AudioTrack.MODE_STREAM)
                             .build()
-                    track = output
                     output.playbackParams = PlaybackParams().setSpeed(speed)
                     var position = start
-                    baseTime = start
-                    baseClock = System.nanoTime()
+                    val clock = System.nanoTime()
                     output.play()
-                    ui.post { if (ticket == generation && playing) display.postFrameCallback(tick) }
+                    ui.post {
+                        if (ticket == generation && playing) {
+                            track = output
+                            baseClock = clock
+                            display.postFrameCallback(tick)
+                        }
+                    }
                     while (
                         playing && ticket == generation && position < min(until, snapshot.duration)
                     ) {
@@ -336,7 +370,7 @@ class Playback(
                     output?.stop()
                 } catch (_: Exception) {}
                 output?.release()
-                if (track === output) track = null
+                ui.post { if (track === output) track = null }
             }
         }
     }
@@ -348,6 +382,7 @@ class Playback(
     }
 
     fun pause() {
+        val restoreDetail = playing && inspectionZoom > 1f
         ui.removeCallbacks(settle)
         scrubClip = null
         scrubCrop = null
@@ -364,7 +399,8 @@ class Playback(
             track?.pause()
             track?.flush()
         } catch (_: Exception) {}
-        if (directRequested && !closed) {
+        track = null
+        if ((directRequested || restoreDetail) && !closed) {
             directRequested=false
             refresh()
         }

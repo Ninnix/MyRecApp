@@ -548,8 +548,68 @@ object MediaEditingTest {
                 }
             }
         }
+        test("a long gap keeps its add button on screen and cancellation preserves the edit") {
+            val first = ProjectStore.inspect(source).apply { sourceOut = 1.0 }
+            val second = ProjectStore.inspect(snapSource).apply { start = 25.0 }
+            val before = Project(clips = mutableListOf(first, second))
+            onMain {
+                a.editor.load(before.duplicate())
+                a.editor.selected.add(first.id)
+                a.editor.scale = 5.0
+                a.playback.seek(12.0)
+            }
+            Thread.sleep(250)
+            tap("insert:1.0")
+            onMain {
+                check(find(a.root, "Add video or photo in gap") != null)
+                a.panels.close()
+                check(a.editor.project == before && a.editor.selected == setOf(first.id))
+                check(a.editor.cursor == 12.0 && !a.editor.canUndo)
+            }
+        }
+        test("opening insertion survives the file picker and a native project ZIP round trip") {
+            val first = ProjectStore.inspect(snapSource).apply { start = duration + 3.0 }
+            val before = Project(clips = mutableListOf(first))
+            onMain { a.editor.load(before.duplicate()); a.editor.scale = 5.0 }
+            Thread.sleep(250)
+            fun pick(file: File, action: () -> Unit, done: () -> Boolean) {
+                val filter = IntentFilter(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addDataType("*/*"); addCategory(Intent.CATEGORY_OPENABLE)
+                }
+                val monitor = instrumentation.addMonitor(filter, Instrumentation.ActivityResult(
+                    Activity.RESULT_OK, Intent().setData(Uri.fromFile(file))), true)
+                try {
+                    onMain(action)
+                    val deadline = SystemClock.uptimeMillis() + 10000
+                    var finished = false
+                    while (!finished && SystemClock.uptimeMillis() < deadline) {
+                        Thread.sleep(50)
+                        onMain { finished = done() }
+                    }
+                    check(finished && monitor.hits == 1) { "Did not finish importing ${file.name}" }
+                } finally { instrumentation.removeMonitor(monitor) }
+            }
+            tap("insert:0.0")
+            pick(source, { checkNotNull(find(a.root, "From Files")).performClick() }) { a.editor.project.clips.size == 2 }
+            val added = a.store.current()
+            check(added == a.editor.project && a.editor.selected == setOf(added.clips.last().id))
+            check(abs(a.editor.cursor - 3.0) < .00001 && abs(added.clips.last().end - first.start) < .00001)
+            val archive = File(folder, "${uid()}.zip")
+            YouRecArchive.export(a.store, added, archive, { false }) {}
+            pick(archive, { a.importProject() }) { a.editor.project.id != added.id }
+            val restored = a.store.current()
+            check(restored == a.editor.project && restored.clips.size == 2)
+            check(abs(restored.clips.minOf { it.start } - 3.0) < .00001)
+            onMain {
+                a.editor.undo()
+                check(a.editor.project.clips.size == 1 && abs(a.editor.project.clips.single().start - first.start) < .00001)
+                a.editor.redo()
+                check(a.editor.project == restored)
+            }
+            check(a.store.open(added.id).project == added)
+        }
         test("mixed import reviews numbered order, reads photo orientation and commits one undo") {
-            val photo = File(folder, "batch-photo.jpg")
+            val photo = File(folder, "test-photo.jpg")
             val bitmap = Bitmap.createBitmap(240, 160, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
             val paint = Paint()
@@ -623,7 +683,26 @@ object MediaEditingTest {
                 onMain { }
                 val created=a.store.current()
                 check(created==a.editor.project && created.id!=edit.id && created.clips.map { it.photo }==listOf(false,true))
+                check(a.editor.cursor==0.0 && a.editor.selected.isEmpty())
+                for (clip in created.clips) check(a.store.trustedHash(created.id,clip.path)==SourceAudio.hash(File(clip.path)))
                 check(a.store.open(edit.id).project==edit)
+                onMain {
+                    a.editor.undo()
+                    val takes=a.editor.unusedTakes()
+                    check(takes.map { it.displayName }==listOf(source.name,photo.name))
+                    a.addMedia()
+                    checkNotNull(find(a.root,"Unused takes (2)")).performClick()
+                    check(!checkNotNull(find(a.root,"Insert")).isEnabled)
+                    for (take in takes.reversed())
+                        checkNotNull(find(a.root,"Add take ${take.displayName}")).performClick()
+                    checkNotNull(find(a.root,"Remove item 2 from selection")).performClick()
+                    checkNotNull(find(a.root,"Add take ${takes.first().displayName}")).performClick()
+                    checkNotNull(find(a.root,"Insert 2")).performClick()
+                    check(a.editor.project.clips.map { it.path }==takes.reversed().map { it.path })
+                    check(a.editor.selected.size==2 && a.editor.cursor==0.0)
+                    a.editor.undo()
+                    check(a.editor.project.clips.isEmpty() && a.editor.unusedTakes().size==2)
+                }
             } finally { instrumentation.removeMonitor(monitor) }
         }
         test("a failed second import leaves the committed edit and its completed movie intact") {
@@ -653,6 +732,11 @@ object MediaEditingTest {
                     onMain { finished=!a.panels.isOpen }
                 }
                 check(finished && a.editor.project==before && !a.editor.canUndo)
+                onMain {
+                    val retry = checkNotNull(a.importDialog)
+                    check(retry.confirm.text=="Retry selection")
+                    retry.cancelButton.performClick()
+                }
                 check(a.store.open(before.id).project==before)
                 check(movie.file.isFile && SourceAudio.hash(movie.file)==hash)
                 check(a.store.media.listFiles().orEmpty().none { File(it,".myrec-import").exists() })
