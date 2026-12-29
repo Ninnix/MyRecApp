@@ -9,7 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.*
 
-class AudioCache(internal val root: File) {
+class AudioCache(internal val root: File, private val mp3Packets: Int = 32) {
     private val soundtracks = ConcurrentHashMap.newKeySet<String>()
     @Volatile private var decoding: Soundtrack? = null
 
@@ -36,18 +36,23 @@ class AudioCache(internal val root: File) {
         root.mkdirs()
     }
 
-    fun get(path: String, cancelled: () -> Boolean = { false }) = pcm(path, cancelled, null)
+    private fun pcmKey(path: String, cancelled: () -> Boolean): String {
+        if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
+        return SourceAudio.identity(File(path), cancelled) + "-pcm-v10"
+    }
+
+    fun get(path: String, cancelled: () -> Boolean = { false }) = pcm(path, cancelled)
 
     @Synchronized
-    private fun pcm(path: String, cancelled: () -> Boolean, peaks: PeakOverview?): File {
-        if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
-        val source = File(path)
-        val hash = SourceAudio.identity(source, cancelled) + "-pcm-v10"
+    private fun pcm(path: String, cancelled: () -> Boolean, soundtrackKey: String? = null,
+                    peaks: PeakOverview? = null): File {
+        val hash = pcmKey(path, cancelled)
+        if (soundtrackKey != null && hash != soundtrackKey) throw IOException("Soundtrack changed during preparation")
         val file = File(root, "$hash.f32")
         if (PcmCache.valid(file,cancelled)) return file
         val temp = File(root, "$hash-${uid()}.partial")
         try {
-            decode(path, temp, cancelled = cancelled, overview = peaks, stream = peaks != null)
+            decode(path, temp, cancelled = cancelled, overview = peaks, stream = soundtrackKey != null)
             check(temp.renameTo(file))
             PcmCache.seal(file,cancelled)
         } catch (e: Exception) {
@@ -132,8 +137,10 @@ class AudioCache(internal val root: File) {
         val file = File(path)
         RandomAccessFile(target,"rw").use { output ->
             output.setLength(0)
+            val writePcm = overview == null || stream
             Aiff.read(file)?.let {
-                it.decode(file,StereoPcm(output,first,limit,false,overview),first,cancelled)
+                if (stream) decoding = Soundtrack(path, target)
+                it.decode(file,StereoPcm(output,first,limit,false,overview,writePcm),first,cancelled)
                 return
             }
             val end = if (rawClock) limit else min(limit,Mp4Audio.presentedDuration(file)?.let {
@@ -168,13 +175,39 @@ class AudioCache(internal val root: File) {
             if (stream && audio.size == 1) decoding = Soundtrack(path, target)
             for ((i,entry) in audio.withIndex()) {
                 val (track,info) = entry
-                val pcm = StereoPcm(output,first,end,i != 0,overview,writePcm = overview == null || stream)
+                val pcm = StereoPcm(output,first,end,i != 0,overview,writePcm)
                 decodeTrack(path,track,pcm,first,info?.offset ?: 0.0,rawClock,cancelled)
             }
         }
     }
 
     private fun MediaFormat.integer(key: String) = if (containsKey(key)) getInteger(key) else 0
+
+    private fun MediaCodec.supportsMultipleFrames(mime: String): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 29) return false
+        return runCatching {
+            codecInfo.getCapabilitiesForType(mime)
+                .isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_MultipleFrames)
+        }.getOrDefault(false)
+    }
+
+    // Send complete MP3 packets together to reduce codec round trips.
+    // Leave the extractor on the first packet that won't fit.
+    private fun MediaExtractor.readAudio(buffer: ByteBuffer, packets: Int): Int {
+        var size = readSampleData(buffer, 0)
+        if (size < 0) return size
+        var count = 1
+        while (advance() && count < packets) {
+            val next = sampleSize
+            if (next <= 0 || next > buffer.capacity() - size) break
+            buffer.clear()
+            val bytes = readSampleData(buffer, size)
+            if (bytes < 0) break
+            size += bytes
+            count++
+        }
+        return size
+    }
 
     private fun decodeTrack(path: String, track: Int, pcm: StereoPcm, first: Long, offset: Double,
                             rawClock: Boolean, cancelled: () -> Boolean) {
@@ -184,6 +217,7 @@ class AudioCache(internal val root: File) {
             extractor.setDataSource(path)
             extractor.selectTrack(track)
             val format = extractor.getTrackFormat(track)
+            val mime = format.getString(MediaFormat.KEY_MIME)!!
             // Older extractors express the edit as decoder delay; newer ones
             // shift packet timestamps. Apply only one of these trimming paths.
             // The encoder timing probe deliberately keeps the raw coded prefix.
@@ -196,14 +230,19 @@ class AudioCache(internal val root: File) {
             val seek = (first/48000.0 - delay - .25).coerceAtLeast(0.0)
             // MP3 seeks can land at an estimated byte offset with the requested
             // timestamp. Count decoded samples instead. StereoPcm skips the prefix.
-            if (seek > 0 && format.getString(MediaFormat.KEY_MIME) != MediaFormat.MIMETYPE_AUDIO_MPEG) {
+            if (seek > 0 && mime != MediaFormat.MIMETYPE_AUDIO_MPEG) {
                 extractor.seekTo((seek*1_000_000).toLong(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 if (extractor.sampleTime > 0) format.setInteger(MediaFormat.KEY_ENCODER_DELAY,0)
             }
             // Some AAC decoders discard the priming samples but timestamp the
             // first PCM buffer several coded packets into the stream.
             val trimmedAtStart = extractor.sampleTime==0L && format.integer(MediaFormat.KEY_ENCODER_DELAY)>0
-            codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
+            codec = MediaCodec.createDecoderByType(mime)
+            val packets = if (mime == MediaFormat.MIMETYPE_AUDIO_MPEG && !rawClock &&
+                extractor.sampleTime == 0L && codec.supportsMultipleFrames(mime)) mp3Packets else 1
+            if (packets > 1) {
+                format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, max(32768, format.integer(MediaFormat.KEY_MAX_INPUT_SIZE)))
+            }
             codec.configure(format, null, null, 0)
             codec.start()
             var rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -223,7 +262,8 @@ class AudioCache(internal val root: File) {
                     if (index >= 0) {
                         fed = true
                         val buffer = codec.getInputBuffer(index)!!
-                        val size = extractor.readSampleData(buffer, 0)
+                        val time = extractor.sampleTime
+                        val size = extractor.readAudio(buffer, packets)
                         if (size < 0) {
                             codec.queueInputBuffer(
                                 index,
@@ -234,8 +274,7 @@ class AudioCache(internal val root: File) {
                             )
                             inputDone = true
                         } else {
-                            codec.queueInputBuffer(index, 0, size, extractor.sampleTime, 0)
-                            extractor.advance()
+                            codec.queueInputBuffer(index, 0, size, time, 0)
                         }
                     }
                 }
@@ -287,26 +326,44 @@ class AudioCache(internal val root: File) {
         }
     }
 
+    private fun File.readPeaks(bins: Int): FloatArray? {
+        if (length() != bins * 4L) return null
+        return try {
+            val bytes = readBytes()
+            if (bytes.size != bins * 4) return null
+            val values = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+            val peaks = FloatArray(bins)
+            values.get(peaks)
+            if (peaks.all { it.isFinite() && it >= 0f }) peaks else null
+        } catch (_: IOException) { null }
+    }
+
+    private fun File.savePeaks(peaks: FloatArray) {
+        val temp = File(root, "peaks-${uid()}.partial")
+        try {
+            val bytes = ByteBuffer.allocate(peaks.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+            bytes.asFloatBuffer().put(peaks)
+            temp.writeBytes(bytes.array())
+            temp.renameTo(this)
+        } catch (_: IOException) {
+            // A full cache must not hide a waveform we already computed.
+        } finally { temp.delete() }
+    }
+
     internal fun overview(path: String, duration: Double, cancelled: () -> Boolean,
                           update: (FloatArray) -> Unit): FloatArray {
         require(duration > 0 && duration <= 3600)
         val key = SourceAudio.identity(File(path), cancelled)
         val bins = ceil(duration * 100).toInt()
         val saved = File(root, "$key-$bins-v1.peaks")
-        if (saved.length() == bins * 4L) {
-            val values = ByteBuffer.wrap(saved.readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-            return FloatArray(bins).also { values.get(it) }
-        }
+        saved.readPeaks(bins)?.let { return it }
         val overview = PeakOverview(duration, update)
         val temp = File(root, "peaks-${uid()}.partial")
         try {
             decode(path, temp, (duration * 48000).roundToLong(), cancelled, overview = overview)
-            val bytes = ByteBuffer.allocate(bins * 4).order(ByteOrder.LITTLE_ENDIAN)
-            bytes.asFloatBuffer().put(overview.peaks)
-            temp.writeBytes(bytes.array())
-            temp.renameTo(saved)
-            return overview.peaks
         } finally { temp.delete() }
+        saved.savePeaks(overview.peaks)
+        return overview.peaks
     }
 
     // MP3 windows count samples from the beginning. Keep the decode used
@@ -315,9 +372,15 @@ class AudioCache(internal val root: File) {
                             cancelled: () -> Boolean): FloatArray {
         soundtracks.add(path)
         try {
-            val peaks = PeakOverview(duration, update)
-            val file = pcm(path, cancelled, peaks)
-            return waveform(file, peaks.peaks.size, cancelled)
+            val key = pcmKey(path, cancelled)
+            val bins = ceil(duration * 100).toInt()
+            val saved = File(root, "$key-$bins.peaks")
+            // Draw the complete waveform while playback verifies or rebuilds the PCM.
+            val cached = saved.readPeaks(bins)
+            if (cached != null) update(cached)
+            val peaks = if (cached == null) PeakOverview(duration, update) else null
+            val file = pcm(path, cancelled, key, peaks)
+            return cached ?: waveform(file, bins, cancelled).also { saved.savePeaks(it) }
         } catch (e: Exception) {
             soundtracks.remove(path)
             throw e
@@ -332,19 +395,19 @@ class AudioCache(internal val root: File) {
         val count = file.length() / 8
         if (count == 0L) return FloatArray(bins)
         val peaks = FloatArray(bins)
-        FileInputStream(file).channel.use { channel ->
+        RandomAccessFile(file, "r").use { input ->
             val bytes = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
+            val floats = bytes.asFloatBuffer()
+            val samples = FloatArray(floats.capacity())
             var position = 0L
-            while (channel.read(bytes) > 0) {
+            while (position < count) {
                 if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
-                bytes.flip()
-                while (bytes.remaining() >= 8) {
-                    val peak = max(abs(bytes.float), abs(bytes.float))
-                    val bin = (position * bins / count).toInt().coerceIn(0, bins - 1)
-                    peaks[bin] = max(peaks[bin], peak)
-                    position++
-                }
-                bytes.clear()
+                val frames = min(count - position, samples.size / 2L).toInt()
+                input.readFully(bytes.array(), 0, frames * 8)
+                floats.rewind()
+                floats.get(samples, 0, frames * 2)
+                peaks.addPeaks(samples, frames * 2, position, count, bins)
+                position += frames
             }
         }
         return peaks

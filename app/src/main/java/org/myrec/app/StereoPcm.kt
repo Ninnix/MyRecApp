@@ -89,10 +89,11 @@ internal class StereoMix(private val channels: Int, mask: Int = 0) {
 // timeline mix, keeping working memory independent of movie length.
 internal class StereoPcm(private val file: RandomAccessFile, private val first: Long,
                          private val end: Long, private val mix: Boolean,
-                         private val overview: PeakOverview? = null,
-                         private val writePcm: Boolean = overview == null) {
-    private val buffer = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
-    private val previous = if (mix) ByteBuffer.allocate(buffer.capacity()).order(ByteOrder.LITTLE_ENDIAN) else null
+                         private val overview: PeakOverview?, private val writePcm: Boolean) {
+    private val buffer = ByteBuffer.allocate(if (writePcm) 65536 else 0).order(ByteOrder.LITTLE_ENDIAN)
+    private val floats = buffer.asFloatBuffer()
+    private val pending = FloatArray(floats.capacity())
+    private var used = 0
     private var frame = first
     private var source = 0L
     private var rate = 48000
@@ -109,24 +110,27 @@ internal class StereoPcm(private val file: RandomAccessFile, private val first: 
     }
 
     private fun flush() {
-        val size = buffer.position()
+        val size = used * 4
         if (size == 0) return
-        if (previous != null) {
+        if (mix) {
             val at = file.filePointer
             val n = (file.length()-at).coerceIn(0L,size.toLong()).toInt()
             if (n > 0) {
-                file.readFully(previous.array(),0,n)
-                for (i in 0 until n step 4) buffer.putFloat(i,buffer.getFloat(i)+previous.getFloat(i))
+                file.readFully(buffer.array(),0,n)
+                for (i in 0 until n / 4) pending[i] += floats[i]
                 file.seek(at)
             }
         }
+        floats.clear()
+        floats.put(pending,0,used)
         file.write(buffer.array(),0,size)
-        buffer.clear()
+        used = 0
     }
 
     private fun put(a: Float,b: Float) {
-        if (buffer.remaining() < 8) flush()
-        buffer.putFloat(a).putFloat(b)
+        if (used == pending.size) flush()
+        pending[used++] = a
+        pending[used++] = b
         frame++
     }
 
@@ -161,6 +165,26 @@ internal class StereoPcm(private val file: RandomAccessFile, private val first: 
     }
 }
 
+// A bin ends at the first whole frame in the next bin. Keep the same
+// boundaries when an input block splits a bin across two reads.
+internal fun FloatArray.addPeaks(samples: FloatArray, size: Int, first: Long, frames: Long, bins: Int) {
+    var i = 0
+    while (i < size) {
+        val bin = ((first + i / 2) * bins / frames).toInt()
+        if (bin >= this.size) break
+        val next = ((bin + 1L) * frames + bins - 1) / bins
+        val end = min(size.toLong(), (next - first) * 2).toInt()
+        if (bin < 0 || end <= i) { i += 2; continue }
+        var peak = this[bin]
+        while (i < end) {
+            val value = samples[i++]
+            if (value > peak) peak = value
+            else if (-value > peak) peak = -value
+        }
+        this[bin] = peak
+    }
+}
+
 // A source overview needs neither a 48 kHz resample nor a full PCM file.
 // The mixer still supplies processed waveforms and sub-10 ms detail.
 internal class PeakOverview(duration: Double, private val update: (FloatArray) -> Unit) {
@@ -168,16 +192,7 @@ internal class PeakOverview(duration: Double, private val update: (FloatArray) -
     private var next = 0L
 
     fun add(samples: FloatArray, first: Long, rate: Int) {
-        var i = 0
-        while (i < samples.size) {
-            val bin = ((first + i / 2) * 100 / rate).toInt()
-            if (bin >= peaks.size) break
-            val end = min(samples.size.toLong(), (((bin + 1L) * rate + 99) / 100 - first) * 2).toInt()
-            if (bin < 0 || end <= i) { i += 2; continue }
-            var peak = peaks[bin]
-            while (i < end) peak = max(peak, abs(samples[i++]))
-            peaks[bin] = peak
-        }
+        peaks.addPeaks(samples, samples.size, first, rate.toLong(), 100)
         val now = android.os.SystemClock.uptimeMillis()
         if (now >= next) {
             update(peaks.copyOf())

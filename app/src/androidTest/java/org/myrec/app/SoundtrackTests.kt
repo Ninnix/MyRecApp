@@ -16,6 +16,12 @@ object SoundtrackTests {
             i.context.assets.open(name).use { input -> file.outputStream().use { input.copyTo(it) } }
         }
         val cache = AudioCache(File(root,"stems"))
+        test("Batching VBR MP3 packets preserves every sample including encoder trim") {
+            val path = asset("window.mp3").path
+            val single = AudioCache(File(root, "single-mp3"), mp3Packets = 1).get(path)
+            val samples = single.readBytes()
+            check(samples.isNotEmpty() && samples.contentEquals(cache.get(path).readBytes()))
+        }
         test("VBR MP3 auditions match the same samples in a full decode") {
             val path = asset("window.mp3").path
             RandomAccessFile(cache.get(path), "r").use { full ->
@@ -32,6 +38,37 @@ object SoundtrackTests {
                     check(actual.contentEquals(expected)) { "MP3 window shifted at sample $first" }
                 }
             }
+        }
+        test("Soundtrack peaks match the playback samples and reopen from cache") {
+            val file = asset("window.mp3")
+            val duration = ProjectStore.inspect(file).sourceOut
+            val folder = File(root, "music-peaks")
+            val audio = AudioCache(folder)
+            val peaks = audio.soundtrack(file.path, duration) { false }
+            val decoded = audio.get(file.path)
+            val pcm = ByteBuffer.wrap(decoded.readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+            val frames = pcm.remaining() / 2
+            val expected = FloatArray(peaks.size)
+            for (i in 0 until frames) {
+                val bin = (i.toLong() * peaks.size / frames).toInt()
+                expected[bin] = max(expected[bin], max(abs(pcm.get()), abs(pcm.get())))
+            }
+            check(peaks.contentEquals(expected))
+            val saved = folder.listFiles()!!.single { it.extension == "peaks" }
+            check(decoded.delete())
+            var shown = false
+            val reopened = AudioCache(folder).soundtrack(file.path, duration, {
+                check(!shown && !decoded.exists() && it.contentEquals(expected))
+                shown = true
+            }) { false }
+            check(shown && decoded.isFile && reopened.contentEquals(expected))
+            saved.writeBytes(byteArrayOf(1))
+            check(audio.soundtrack(file.path, duration) { false }.contentEquals(expected))
+            check(saved.length() == expected.size * 4L)
+            asset("sample.aiff").copyTo(file, overwrite = true)
+            val replaced = audio.soundtrack(file.path, duration) { false }
+            check(audio.get(file.path).length() == 6000L * 8)
+            check(!replaced.contentEquals(expected) && replaced.max() in .08f.. .1f)
         }
         test("Play can read the decoded part of a soundtrack before its waveform finishes") {
             val music = ProjectStore.inspect(asset("window.mp3"))
