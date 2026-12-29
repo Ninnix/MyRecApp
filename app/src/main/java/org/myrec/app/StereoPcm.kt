@@ -89,7 +89,8 @@ internal class StereoMix(private val channels: Int, mask: Int = 0) {
 // timeline mix, keeping working memory independent of movie length.
 internal class StereoPcm(private val file: RandomAccessFile, private val first: Long,
                          private val end: Long, private val mix: Boolean,
-                         private val overview: PeakOverview? = null) {
+                         private val overview: PeakOverview? = null,
+                         private val writePcm: Boolean = overview == null) {
     private val buffer = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
     private val previous = if (mix) ByteBuffer.allocate(buffer.capacity()).order(ByteOrder.LITTLE_ENDIAN) else null
     private var frame = first
@@ -131,8 +132,8 @@ internal class StereoPcm(private val file: RandomAccessFile, private val first: 
 
     fun append(samples: FloatArray) {
         if (samples.isEmpty()) return
-        if (overview != null) {
-            overview.add(samples, source, rate)
+        overview?.add(samples, source, rate)
+        if (!writePcm) {
             source += samples.size / 2
             frame = source * 48000 / rate
             return
@@ -153,7 +154,7 @@ internal class StereoPcm(private val file: RandomAccessFile, private val first: 
     }
 
     fun finish() {
-        if (overview != null) return
+        if (!writePcm) return
         val last = min(end,(source*48000.0/rate).roundToLong())
         while (frame < last) put(l,r)
         flush()

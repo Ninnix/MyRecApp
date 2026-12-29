@@ -149,6 +149,7 @@ class EditorView(
     private var moved = false
     private var downCursor = 0.0
     private var downSpan = 10.0
+    private var timelinePinch = false
     private var scrubbing = false
         set(value) {
             if (value == field) return
@@ -228,25 +229,14 @@ class EditorView(
     private val grey = Color.rgb(130, 130, 134)
     private val cyan = Color.rgb(5, 191, 179)
     private val yellow = Color.rgb(255, 211, 0)
-    private val pinch =
-        ScaleGestureDetector(
-            context,
-            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                    finishScrub()
-                    moved = true
-                    panAnchored = false
-                    return true
-                }
-                override fun onScale(detector: ScaleGestureDetector): Boolean {
-                    editor.wholeProject = false
-                    editor.scale = (editor.scale / detector.scaleFactor).coerceIn(
-                        1.0, max(1.0, editor.project.duration))
-                    invalidate()
-                    return true
-                }
-            },
-        )
+    private val timelineZoom = InspectionGesture { factor, _, _, _, _ ->
+        if (factor.isFinite() && factor > 0) {
+            val seconds = if (editor.wholeProject) span else editor.scale
+            editor.wholeProject = false
+            editor.scale = (seconds / factor).coerceIn(1.0, max(1.0, editor.project.duration))
+            invalidate()
+        }
+    }
 
     init {
         isFocusable = true
@@ -1424,6 +1414,7 @@ class EditorView(
         val x = event.x / unit - ox
         val y = event.y / unit - oy
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            timelinePinch = false
             val target = hits.lastOrNull { it.first.contains(x, y) }
             pressedTransport = when (target?.second) {
                 "play", "previous", "next", "previousMark", "forwardPoint", "bookmarks" -> target
@@ -1459,7 +1450,20 @@ class EditorView(
             }
             return true
         }
-        if (previewGesture) previewPinch.event(event) else if (!fullscreen) pinch.onTouchEvent(event)
+        if (previewGesture) previewPinch.event(event) else if (!fullscreen) {
+            if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && timeline.contains(downX, downY)) {
+                timelinePinch = true
+                removeCallbacks(longPress)
+                finishGain(false)
+                finishScrub()
+            }
+            // The last finger still belongs to the pinch. Treating it as a
+            // drag from the first finger's down point can seek across the edit.
+            if (timelinePinch) {
+                timelineZoom.event(event)
+                return true
+            }
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 panAnchored = true
@@ -1492,7 +1496,7 @@ class EditorView(
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
-                if ((!previewGesture && pinch.isInProgress) || event.pointerCount > 1) return true
+                if (event.pointerCount > 1) return true
                 pressedTransport?.let { (button, _) ->
                     if (!button.contains(x, y)) { moved = true; removeCallbacks(longPress) }
                     return true
@@ -1554,7 +1558,6 @@ class EditorView(
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(longPress)
                 if (longPressed) return true
-                if (pinch.isInProgress) return true
                 if (gainDraft != null) {
                     finishGain(true)
                     return true

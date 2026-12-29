@@ -204,13 +204,19 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
         return list[index.toInt()]
     }
 
-    private fun loadWave(path: String, duration: Double) {
+    private fun loadWave(path: String, duration: Double, mp3: Boolean = false) {
         if (closed) return
         audio.execute {
+            fun partial(peaks: FloatArray) {
+                ui.post { if (!closed) { loading[path] = peaks; changed() } }
+            }
             val peaks = runCatching {
-                cache.overview(path, duration, { closed }) { partial ->
-                    ui.post { if (!closed) { loading[path] = partial; changed() } }
+                // Bound automatic PCM storage to ten minutes of stereo float audio.
+                if (mp3 && duration > 0 && duration <= 600 && MediaStorage().fits(cache.root, ceil(duration * 48000 * 8).toLong())) {
+                    try { return@runCatching cache.soundtrack(path, duration, ::partial) { closed } }
+                    catch (_: java.io.IOException) { if (closed) return@runCatching FloatArray(0) }
                 }
+                cache.overview(path, duration, { closed }, ::partial)
             }.getOrElse {
                 if (!closed && duration in 0.001..60.0)
                     runCatching { cache.waveform(path, ceil(duration * 100).toInt()) }.getOrDefault(FloatArray(0))
@@ -240,7 +246,10 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
             }
         }
         if (!requested.add(clip.path)) return
-        worker.execute {
+        // A soundtrack may be drawn after dozens of video clips. Do not
+        // queue its metadata behind all of their thumbnail decodes.
+        val executor = if (clip.audio && !clip.video) audio else worker
+        executor.execute {
             if (closed) return@execute
             if (clip.photo) {
                 val image = try { PhotoSource.frame(clip.path, 192, 108) } catch (_: Exception) { null }
@@ -260,7 +269,8 @@ class MediaIndex(private val cache: AudioCache, private val changed: () -> Unit)
                         ?.toDoubleOrNull() ?: 0.0) / 1000
                 ui.post { durations[clip.path] = duration }
                 if (reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes") {
-                    loadWave(clip.path, duration)
+                    val mime = reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
+                    loadWave(clip.path, duration, mime == "audio/mpeg" || clip.path.endsWith(".mp3", true))
                     scheduled = true
                 }
                 if (clip.video) {

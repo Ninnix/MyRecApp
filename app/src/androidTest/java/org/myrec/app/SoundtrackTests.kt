@@ -3,6 +3,11 @@ package org.myrec.app
 import android.app.Instrumentation
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.*
 
 object SoundtrackTests {
@@ -27,6 +32,64 @@ object SoundtrackTests {
                     check(actual.contentEquals(expected)) { "MP3 window shifted at sample $first" }
                 }
             }
+        }
+        test("Play can read the decoded part of a soundtrack before its waveform finishes") {
+            val music = ProjectStore.inspect(asset("window.mp3"))
+            val audio = AudioCache(File(root, "soundtrack"))
+            val project = Project(clips = mutableListOf(music))
+            val ready = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val worker = Executors.newSingleThreadExecutor()
+            var updates = 0
+            val peaks = worker.submit<FloatArray> {
+                audio.soundtrack(music.path, music.duration, { updates++ }) {
+                    if (ready.count > 0 && (audio.decoding(music.path)?.partial?.length() ?: 0) > 2 * 48000 * 8) {
+                        ready.countDown()
+                        check(resume.await(5, TimeUnit.SECONDS))
+                    }
+                    false
+                }
+            }
+            fun preview(at: Double) = AudioMixer(project, audio, interval = at..music.end, realtime = true).use { mixer ->
+                mixer.prepare()
+                mixer.seek(at)
+                mixer.read(1024)
+            }
+            val first = try {
+                check(ready.await(5, TimeUnit.SECONDS))
+                preview(1.71)
+            } finally {
+                resume.countDown()
+                worker.shutdown()
+            }
+            check(peaks.get(5, TimeUnit.SECONDS).max() > .01f && updates > 0)
+            check(first.contentEquals(preview(1.71)))
+            RandomAccessFile(audio.get(music.path), "r").use { full ->
+                for (at in listOf(2.38, 1.71, 2.38)) {
+                    val samples = preview(at)
+                    val bytes = ByteArray(samples.size * 4)
+                    full.seek((at * 48000).roundToLong() * 8)
+                    full.readFully(bytes)
+                    val expected = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                    check(samples.indices.all { abs(samples[it] - expected[it]) < 1e-5f })
+                }
+            }
+        }
+        test("preparing later soundtrack clips during playback preserves the samples across cuts") {
+            val sources = listOf("center.m4a", "sample.aiff", "window.mp3").map { ProjectStore.inspect(asset(it)) }
+            var end = 0.0
+            for (clip in sources) {
+                clip.start = end
+                end = clip.end
+            }
+            val project = Project(clips = sources.reversed().toMutableList())
+            fun mixed(live: Boolean) = AudioMixer(project, cache, interval = .05..end, realtime = live).use {
+                it.prepare()
+                it.seek(.05)
+                it.read(((end - .05) * 48000).toInt())
+            }
+            val expected = mixed(false)
+            check(expected.any { abs(it) > .01f } && expected.contentEquals(mixed(true)))
         }
         test("AIFF metadata and big-endian stereo decode at 48 kHz") {
             val file = asset("sample.aiff")

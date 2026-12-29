@@ -4,28 +4,59 @@ import android.media.*
 import java.io.*
 import java.nio.*
 import java.security.MessageDigest
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import kotlin.math.*
 
 class AudioCache(internal val root: File) {
+    private val soundtracks = ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var decoding: Soundtrack? = null
+
+    // The writer only appends complete stereo frames. A reader opened before
+    // the rename keeps its descriptor when the complete file enters the cache.
+    internal class Soundtrack(val path: String, val partial: File) {
+        @Volatile var done = false
+        @Volatile var failed = false
+
+        fun open() = try { RandomAccessFile(partial, "r") } catch (_: FileNotFoundException) { null }
+
+        fun await(file: RandomAccessFile, frame: Long, cancelled: () -> Boolean) {
+            while (!done && file.length() / 8 < frame) {
+                if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
+                Thread.sleep(5)
+            }
+            if (failed) throw IOException("Cannot decode soundtrack")
+        }
+    }
+
+    internal fun decoding(path: String) = decoding?.takeIf { it.path == path }
+
     init {
         root.mkdirs()
     }
 
+    fun get(path: String, cancelled: () -> Boolean = { false }) = pcm(path, cancelled, null)
+
     @Synchronized
-    fun get(path: String, cancelled: () -> Boolean = { false }): File {
+    private fun pcm(path: String, cancelled: () -> Boolean, peaks: PeakOverview?): File {
         if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
         val source = File(path)
         val hash = SourceAudio.identity(source, cancelled) + "-pcm-v10"
         val file = File(root, "$hash.f32")
         if (PcmCache.valid(file,cancelled)) return file
-        val temp = File(root, "$hash.partial")
+        val temp = File(root, "$hash-${uid()}.partial")
         try {
-            decode(path, temp, cancelled = cancelled)
+            decode(path, temp, cancelled = cancelled, overview = peaks, stream = peaks != null)
             check(temp.renameTo(file))
             PcmCache.seal(file,cancelled)
         } catch (e: Exception) {
+            decoding?.failed = true
             temp.delete()
             throw e
+        } finally {
+            decoding?.done = true
+            decoding = null
         }
         return file
     }
@@ -97,7 +128,7 @@ class AudioCache(internal val root: File) {
 
     private fun decode(path: String, target: File, limit: Long = Long.MAX_VALUE,
                        cancelled: () -> Boolean = { false }, rawClock: Boolean = false, first: Long = 0,
-                       overview: PeakOverview? = null) {
+                       overview: PeakOverview? = null, stream: Boolean = false) {
         val file = File(path)
         RandomAccessFile(target,"rw").use { output ->
             output.setLength(0)
@@ -134,9 +165,10 @@ class AudioCache(internal val root: File) {
             } finally { extractor.release() }
             // Mixing stems needs the previous track, so keep the normal mixer for those files.
             if (overview != null && audio.size != 1) throw IOException("A mixed waveform is required")
+            if (stream && audio.size == 1) decoding = Soundtrack(path, target)
             for ((i,entry) in audio.withIndex()) {
                 val (track,info) = entry
-                val pcm = StereoPcm(output,first,end,i != 0,overview)
+                val pcm = StereoPcm(output,first,end,i != 0,overview,writePcm = overview == null || stream)
                 decodeTrack(path,track,pcm,first,info?.offset ?: 0.0,rawClock,cancelled)
             }
         }
@@ -277,8 +309,26 @@ class AudioCache(internal val root: File) {
         } finally { temp.delete() }
     }
 
-    fun waveform(path: String, bins: Int = 1000): FloatArray {
-        val file = get(path)
+    // MP3 windows count samples from the beginning. Keep the decode used
+    // for the waveform so each press of Play can seek directly to a sample.
+    internal fun soundtrack(path: String, duration: Double, update: (FloatArray) -> Unit = {},
+                            cancelled: () -> Boolean): FloatArray {
+        soundtracks.add(path)
+        try {
+            val peaks = PeakOverview(duration, update)
+            val file = pcm(path, cancelled, peaks)
+            return waveform(file, peaks.peaks.size, cancelled)
+        } catch (e: Exception) {
+            soundtracks.remove(path)
+            throw e
+        }
+    }
+
+    internal fun isSoundtrack(path: String) = path in soundtracks
+
+    fun waveform(path: String, bins: Int = 1000) = waveform(get(path), bins) { false }
+
+    private fun waveform(file: File, bins: Int, cancelled: () -> Boolean): FloatArray {
         val count = file.length() / 8
         if (count == 0L) return FloatArray(bins)
         val peaks = FloatArray(bins)
@@ -286,6 +336,7 @@ class AudioCache(internal val root: File) {
             val bytes = ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN)
             var position = 0L
             while (channel.read(bytes) > 0) {
+                if (cancelled()) throw InterruptedIOException("Audio preparation cancelled")
                 bytes.flip()
                 while (bytes.remaining() >= 8) {
                     val peak = max(abs(bytes.float), abs(bytes.float))
@@ -345,9 +396,15 @@ class AudioMixer(
     @Volatile private var matchListening: Boolean = false,
     private val finishing: Boolean = true,
     private val interval: ClosedFloatingPointRange<Double>? = null,
+    private val realtime: Boolean = false,
 ) : Closeable {
     private val files = mutableMapOf<String, RandomAccessFile>()
     private val offsets = mutableMapOf<String, Long>()
+    private val streaming = mutableMapOf<RandomAccessFile, AudioCache.Soundtrack>()
+    private var stopped: () -> Boolean = { false }
+    private val upcoming = mutableMapOf<String, CompletableFuture<RandomAccessFile>>()
+    private val ahead = if (realtime) Executors.newSingleThreadExecutor() else null
+    @Volatile private var closed = false
     private val states = mutableMapOf<String, Long>()
     private val stretched = mutableMapOf<Pair<String, Double>, RandomAccessFile>()
     private val studio = mutableMapOf<Pair<String, Double>, RandomAccessFile>()
@@ -366,20 +423,39 @@ class AudioMixer(
     }
 
     fun prepare(cancelled: () -> Boolean = { false }, progress: (Float) -> Unit = {}) {
+        stopped = cancelled
         backgrounds.prepare(project,cancelled,progress)
         val audible = project.clips.filter { it.audio && (interval == null ||
             it.start < interval.endInclusive && it.end > interval.start) }
-        for ((path,clips) in audible.groupBy { it.path }) {
+        val ordered = if (realtime) audible.sortedBy { it.start } else audible
+        for ((path,clips) in ordered.groupBy { it.path }) {
             // Pitch and neural processing depend on context outside the edit.
             if (clips.all { it.frozen == null && (it.rate == 1.0 || it.roundedCut) && it.pauses == null &&
                     it.playbackSpans.size == 1 && it.pcmRate == 1.0 && SpeedRamp.forClip(it) == null } &&
                 !Studio.has(Project(clips=clips.toMutableList()))) {
                 val from = clips.minOf { it.sourceIn + max(0.0,(interval?.start ?: 0.0)-it.start) }
                 val to = clips.maxOf { min(it.sourceOut, it.sourceIn + (interval?.endInclusive ?: it.end)-it.start) }
-                if (to > from && (from > 0 || to < 60 || interval != null && clips.any { it.end > interval.endInclusive })) {
+                val stream = if (realtime) cache.decoding(path) else null
+                val reader = stream?.open()
+                if (reader != null) {
+                    files[path] = reader
+                    streaming[reader] = stream
+                    stream.await(reader, (min(to, from + .25) * 48000).roundToLong(), cancelled)
+                    continue
+                }
+                if (!cache.isSoundtrack(path) && to > from &&
+                    (from > 0 || to < 60 || interval != null && clips.any { it.end > interval.endInclusive })) {
                     val first = floor(from*48000).toLong().coerceAtLeast(0)
+                    val end = ceil(to*48000).toLong()+2
                     offsets[path] = first
-                    files[path] = cache.window(path,first,ceil(to*48000).toLong()+2,cancelled)
+                    // Queue later cuts in playback order. Only the opening
+                    // quarter second needs to be ready before starting the clock.
+                    if (ahead != null && clips.first().start > (interval?.start ?: 0.0) + .25) {
+                        upcoming[path] = CompletableFuture.supplyAsync({
+                            if (closed || cancelled()) throw InterruptedIOException("Audio preparation cancelled")
+                            cache.window(path, first, end) { closed || cancelled() }
+                        }, ahead)
+                    } else files[path] = cache.window(path,first,end,cancelled)
                     continue
                 }
             }
@@ -408,6 +484,8 @@ class AudioMixer(
         this.matchListening = matchListening
     }
 
+    private fun source(path: String) = files[path] ?: upcoming.remove(path)?.join()?.also { files[path] = it }
+
     private fun readSource(
         file: RandomAccessFile,
         startSource: Double,
@@ -415,6 +493,10 @@ class AudioMixer(
     ): FloatArray {
         val firstSource = floor(startSource).toLong()
         val sourceFrames = frames + 2
+        streaming[file]?.let {
+            it.await(file, firstSource + sourceFrames, stopped)
+            if (it.done) streaming.remove(file)
+        }
         val bytes = ByteArray(sourceFrames * 8)
         file.seek(firstSource * 8)
         var count = 0
@@ -511,7 +593,7 @@ class AudioMixer(
             val ramp=ramps[clip.id]
             val speed = clip.pcmRate
             val prepared = ramp?.wet ?: studio[clip.id to speed]
-            val drySource = ramp?.dry ?: if (speed == 1.0) files[clip.path]
+            val drySource = ramp?.dry ?: if (speed == 1.0) source(clip.path)
                 else stretched[clip.path to speed] ?: error("Pitch-preserved audio has not been prepared")
             val file = prepared ?: drySource ?: continue
             val sourceTime=if (clip.frozen==null) clip.sourceTime(time+first/48000.0)
@@ -616,6 +698,11 @@ class AudioMixer(
     }
 
     override fun close() {
+        closed = true
+        upcoming.values.forEach { it.thenAccept { file -> file.close() } }
+        upcoming.clear()
+        ahead?.shutdownNow()
+        streaming.clear()
         backgrounds.close()
         studio.values.forEach { it.close() }
         studio.clear()

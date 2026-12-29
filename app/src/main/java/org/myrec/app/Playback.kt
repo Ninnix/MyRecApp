@@ -325,7 +325,7 @@ class Playback(
             if (ticket != generation || !playing) return@execute
             var output: AudioTrack? = null
             try {
-                AudioMixer(snapshot, cache, editor.matchLoudness && previewProject != null, interval=start..limit).use {
+                AudioMixer(snapshot, cache, editor.matchLoudness && previewProject != null, interval=start..limit, realtime=true).use {
                     mixer ->
                     mixer.prepare({ ticket != generation || !playing }) { progress ->
                         ui.post { if (ticket == generation) onAnalysis(progress) }

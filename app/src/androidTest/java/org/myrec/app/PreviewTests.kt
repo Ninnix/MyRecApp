@@ -137,27 +137,56 @@ object PreviewTests {
             touch(view, MotionEvent.ACTION_MOVE, x, r.centerY())
             touch(view, MotionEvent.ACTION_UP, x, r.centerY())
         }
+        fun pinch(bounds: RectF, liftFirst: Int, initialSpan: Float = .2f) {
+            val t = SystemClock.uptimeMillis()
+            fun send(action: Int, delay: Long, span: Float, vararg fingers: Int) {
+                val props = Array(fingers.size) { i -> MotionEvent.PointerProperties().apply {
+                    id = fingers[i]; toolType = MotionEvent.TOOL_TYPE_FINGER
+                } }
+                val coords = Array(fingers.size) { i -> MotionEvent.PointerCoords().apply {
+                    x = bounds.centerX() + if (fingers[i] == 0) -span / 2 else span / 2
+                    y = bounds.centerY(); pressure = 1f; size = 1f
+                } }
+                val e = MotionEvent.obtain(t, t + delay, action, fingers.size, props, coords, 0, 0, 1f, 1f, 0, 0,
+                    InputDevice.SOURCE_TOUCHSCREEN, 0)
+                try { check(a.editorView.dispatchTouchEvent(e)) } finally { e.recycle() }
+            }
+            val start = bounds.width() * initialSpan
+            send(MotionEvent.ACTION_DOWN, 0, start, 0)
+            send(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 10, start, 0, 1)
+            repeat(12) { i -> send(MotionEvent.ACTION_MOVE, 30L + i * 20, start * (1 + (i + 1) * .07f), 0, 1) }
+            send(MotionEvent.ACTION_POINTER_UP or (liftFirst shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 300, start * 1.84f, 0, 1)
+            send(MotionEvent.ACTION_MOVE, 310, start * 1.85f, 1 - liftFirst)
+            send(MotionEvent.ACTION_UP, 320, start * 1.85f, 1 - liftFirst)
+        }
+        test("a timeline pinch keeps the playhead when either finger lifts first") {
+            val view = a.editorView
+            val editor = a.editor
+            val oldScale = editor.scale
+            val oldCursor = editor.cursor
+            for (lift in 0..1) {
+                onMain {
+                    editor.cursor = 1.25
+                    editor.wholeProject = lift == 0
+                    editor.scale = editor.project.duration
+                    val screen = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                    try { view.draw(Canvas(screen)) } finally { screen.recycle() }
+                    val bounds = checkNotNull(view.clipBounds(editor.project.clips.first().id))
+                    pinch(RectF(0f, bounds.top, view.width.toFloat(), bounds.bottom), lift, if (lift == 0) .38f else .2f)
+                    check(abs(editor.scale - editor.project.duration / 1.84) < .001 && !editor.wholeProject) {
+                        "Pinch $lift left scale=${editor.scale} whole=${editor.wholeProject} bounds=$bounds"
+                    }
+                    check(editor.cursor == 1.25 && !a.playback.playing) { "Pinch moved to ${editor.cursor}" }
+                    unchanged()
+                }
+            }
+            onMain { editor.scale = oldScale; a.playback.seek(oldCursor) }
+        }
         test("editor preview accepts continuous pinch without changing the edit or toggling playback") {
             onMain {
                 val view = a.editorView
                 val bounds = view.controlBounds("preview") ?: error("Preview has no bounds")
-                val t = SystemClock.uptimeMillis()
-                val props = Array(2) { i -> MotionEvent.PointerProperties().apply { id = i; toolType = MotionEvent.TOOL_TYPE_FINGER } }
-                fun send(action: Int, count: Int, span: Float, delay: Long) {
-                    val coords = Array(count) { i -> MotionEvent.PointerCoords().apply {
-                        x = bounds.centerX() + if (i == 0) -span / 2 else span / 2
-                        y = bounds.centerY(); pressure = 1f; size = 1f
-                    } }
-                    val e = MotionEvent.obtain(t, t + delay, action, count, props, coords, 0, 0, 1f, 1f, 0, 0,
-                        android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
-                    try { check(view.dispatchTouchEvent(e)) } finally { e.recycle() }
-                }
-                val start = bounds.width() * .2f
-                send(MotionEvent.ACTION_DOWN, 1, start, 0)
-                send(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2, start, 10)
-                repeat(12) { i -> send(MotionEvent.ACTION_MOVE, 2, start * (1 + (i + 1) * .07f), 30L + i * 20) }
-                send(MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2, start * 1.84f, 300)
-                send(MotionEvent.ACTION_UP, 1, start * 1.84f, 320)
+                pinch(bounds, 1)
                 check(view.inspection.zoom > 1.05f && view.inspection.zoom < 3f) { "Pinch zoom is ${view.inspection.zoom}; bounds=$bounds" }
                 val info = view.createAccessibilityNodeInfo()
                 check((if (android.os.Build.VERSION.SDK_INT >= 30) info.stateDescription else info.text).toString().contains("preview"))
