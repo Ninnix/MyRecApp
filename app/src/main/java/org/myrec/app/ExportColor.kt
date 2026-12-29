@@ -24,14 +24,18 @@ data class MovieSettings(val resolution: ExportResolution = ExportResolution.Pro
     companion object { val frameRates = listOf(24, 25, 30, 50, 60) }
 }
 
-object HlgEncoder {
-    fun name(width: Int, height: Int, fps: Int): String? = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull { codec ->
-        if (!codec.isEncoder || codec.supportedTypes.none { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, true) }) false
-        else try {
-            val caps = codec.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-            caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) &&
-                caps.profileLevels.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 } &&
-                caps.videoCapabilities?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
-        } catch (_: Exception) { false }
-    }?.name
+internal object CaptureEncoder {
+    private val codecs by lazy { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { it.isEncoder } }
+
+    fun name(width: Int, height: Int, fps: Int, hdr: Boolean): String? {
+        val mime=if (hdr) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        return codecs.firstOrNull { codec ->
+            codec.supportedTypes.any { it.equals(mime,true) } && runCatching {
+                val caps=codec.getCapabilitiesForType(mime)
+                caps.colorFormats.contains(MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface) &&
+                    (!hdr || caps.profileLevels.any { it.profile==MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }) &&
+                    caps.videoCapabilities?.areSizeAndRateSupported(width,height,fps.toDouble())==true
+            }.getOrDefault(false)
+        }?.name
+    }
 }

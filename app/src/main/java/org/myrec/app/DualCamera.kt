@@ -104,6 +104,7 @@ class DualCamera(
             for (size in candidates) {
                 if (closed) return
                 if (!supported.all { size in it }) continue
+                if (CaptureEncoder.name(size.width,size.height,30,hdr)==null) continue
                 renderer.clearInputs()
                 val inputs =
                     characteristics.mapIndexed { index, chars ->

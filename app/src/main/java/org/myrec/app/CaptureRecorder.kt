@@ -27,9 +27,8 @@ class CaptureRecorder internal constructor(
         val surface: Surface
         init {
             val (width,height,fps,hdr)=format
-            video=if (hdr) MediaCodec.createByCodecName(HlgEncoder.name(width,height,fps)
-                ?: error("No ten-bit HEVC encoder supports this size and frame rate"))
-                else MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            video=MediaCodec.createByCodecName(CaptureEncoder.name(width,height,fps,hdr)
+                ?: error("No video encoder supports this size and frame rate"))
             try {
                 val mime=if (hdr) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
                 val limits=video.codecInfo.getCapabilitiesForType(mime).videoCapabilities?.bitrateRange

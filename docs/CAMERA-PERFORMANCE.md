@@ -4,6 +4,37 @@ These short runs used a OnePlus 15 (CPH2747, Android 17) and an isolated
 debug installation. Exposure, driver scheduling, refresh rate and temperature
 can change the results.
 
+## Recording quality and preview on 29 December 2026
+
+The `--camera-start` test switches between Fit and Fill, starts recording,
+and inspects the texture separately from the controls. Before the fix,
+the top 10 rows and rightmost 10 columns of a 64 × 64 sample were black
+at 1080p. The same bands persisted after pressing Record. Android had reset
+the texture buffer to the view size while the renderer still used 1080 × 1920.
+
+After the fix all four edges contained picture in 32 checks across 14
+recordings in two runs. No black frames appeared in 1,967 samples of the
+window center. The first eight decoded frames of each movie contained picture. Run
+this check with the camera pointed at a lit scene.
+
+The `--camera-quality` test reads dimensions, color tags and video timestamps
+from each saved file. The table shows one run, using about 2.5 seconds per
+mode after startup. Single-camera timings also use Camera2 sensor timestamps.
+
+| Selected mode | Sensor fps (SDR / HLG) | Saved SDR fps | Saved HLG fps |
+|---|---:|---:|---:|
+| Rear 1080p30 | 30.01 / 30.01 | 30.01 | 30.01 |
+| Rear 1080p60 | 60.01 / 60.01 | 60.01 | 60.01 |
+| Rear 4K30 | 30.01 / 30.01 | 30.01 | 30.01 |
+| Front 1080p60 | 58.54 / 58.54 | 58.53 | 58.53 |
+| Dual 1080p30 | — | 29.36 | 29.61 |
+
+The front camera's longest saved interval was 17.18 ms. The two-camera
+composite had intervals up to 47 ms. An earlier run reached 30.01 fps in
+both dual modes. All HLG files reported HEVC Main10, BT.2020, HLG transfer
+and limited range. SDR used H.264 and BT.709. The regular camera sessions
+offered 4K at 30 fps on the rear camera. No 4K60 option was available.
+
 ## Retest on 20 December 2026
 
 At 1080p30 SDR, ordinary switching now keeps the outgoing sensor live while

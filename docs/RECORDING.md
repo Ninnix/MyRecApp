@@ -29,14 +29,27 @@ The top bar has the microphone on the left, the clock in the center, and live
 video effects and Camera settings on the right. Camera settings opens a bottom
 panel in portrait and a side panel in landscape. It contains stabilization,
 horizon leveling, face following, the light, Use two cameras, and the SDR/HDR
-recording-color selector. More settings opens resolution, frame rate, microphone
-priority, separate selfie preview/save mirror switches, Max angle and Reset
-framing. Stop the take to change color, resolution or frame rate. Pause it to
-change the camera setup or horizon settings. A frame rate change applies to the
-live sensor as well as the next recording. At 60 fps MyRec requests twice the
+recording-color selector. More settings includes microphone priority, recording
+quality, separate selfie preview/save mirror switches and framing controls.
+
+## Choose recording quality
+
+Open **More settings → Recording quality** to choose a resolution and frame
+rate together. The picker shows the active setting. Choices depend on the
+lens, color mode and video encoder. For example, a camera may support 60 fps
+at 1080p and only 30 fps at 4K. In 4K the camera menu marks lenses limited
+to 1080p. Choose 1080p before switching to one of them.
+
+Stop the take to change quality or color. Pause to change the camera setup
+or horizon settings. If a setup needs a lower frame rate, MyRec keeps your
+preference for when you switch back. At 60 fps MyRec requests twice the
 30 fps encoder bit rate, subject to the encoder limit. The first take sets a
 new project's timeline rate. Later takes leave that rate unchanged.
 
+**Fit entire recorded frame** is on by default. Turn it off to fill the
+display. The recording still includes the edges hidden by the display crop.
+Two-camera layouts, landscape selfies and optical zoom effects keep the full
+frame visible.
 
 ## Choose a camera
 
@@ -150,8 +163,11 @@ enabled. Done hides the layout guides.
 These gestures work during recording. More settings → Reset framing restores
 the positions and crops while keeping both cameras and the take active. Pause
 before enabling or disabling two-camera capture or changing its camera pair.
-Inputs negotiate up to 1080p per camera and fall back together if needed. Output
-keeps the chosen recording size.
+Inputs negotiate up to 1080p per camera and fall back together if needed.
+New two-camera recordings use that common size at 30 fps. A take already in
+progress keeps its file format. Stop a 4K or 60 fps take before switching to
+two cameras. Your single-camera quality and color choices return when you
+switch back between takes.
 
 See [camera and playback measurements](CAMERA-PERFORMANCE.md) for the tested
 frame rates, switching delays and recording controls.
@@ -159,7 +175,8 @@ frame rates, switching delays and recording controls.
 ## Record HDR
 
 Choose SDR, HDR, or Software HDR under Camera settings → Recording color
-before recording. Native HDR needs Android 13, an HLG camera output, HEVC Main10 encoding, and a compatible
+before recording. MyRec remembers your single-camera HDR choice. Native HDR
+needs Android 13, an HLG camera output, HEVC Main10 encoding, and a compatible
 10-bit EGL surface with `EGL_EXT_gl_colorspace_bt2020_hlg`. When the driver cannot
 sample HDR camera textures directly, the compositor uses the camera's ten-bit
 P010 buffers. This path retains framing, rotation, mirroring and camera layouts;

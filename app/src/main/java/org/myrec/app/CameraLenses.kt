@@ -15,6 +15,10 @@ internal class CameraInventory(private val manager: CameraManager) {
     val facing = info.mapValues { it.value.get(CameraCharacteristics.LENS_FACING) }
     val lenses by lazy { CameraLenses.available(manager, info) }
     val pairs by lazy { CameraPairs(manager, info) }
+    private val qualities=mutableMapOf<Pair<String,Boolean>, List<CaptureQuality>>()
+    fun qualities(id: String,hdr: Boolean)=qualities.getOrPut(id to hdr) {
+        info[id]?.let { CaptureQuality.available(it,hdr) }.orEmpty()
+    }
 
     companion object {
         fun read(manager: CameraManager): Map<String, CameraCharacteristics> {

@@ -67,7 +67,7 @@ class DeviceTests : Instrumentation() {
             } finally { activity?.let { onMain { it.finish() } } }
             return
         }
-        if (suite == "hdr-playback" || suite == "capture-rates" || suite == "capture-motion" || suite == "capture-cadence" || suite == "transition-parity" || suite == "zoom-cadence" || suite == "reliability" || suite == "background-hexagon" || suite == "background-performance" || suite == "recorded-backgrounds" || suite == "remaining-parity" || suite == "hdr-color-parity" || suite == "text" || suite == "existing-effects" || suite == "effect-audit" || suite == "background-effects" || suite == "camera-assistance" || suite == "microphone" || suite == "responsive-layout" || suite == "stabilization" || suite == "hdr-full" || suite == "scene" || suite == "audio-performance" || suite == "restoration" || suite == "time-effects" || suite == "hdr-pipeline" || suite == "storage-ui" || suite == "effect-contracts" || suite == "preview" || suite == "audio-editing" || suite == "movie-exports" || suite == "covers" || suite == "originals") {
+        if (suite == "hdr-playback" || suite == "camera-quality" || suite == "capture-rates" || suite == "capture-motion" || suite == "capture-cadence" || suite == "transition-parity" || suite == "zoom-cadence" || suite == "reliability" || suite == "background-hexagon" || suite == "background-performance" || suite == "recorded-backgrounds" || suite == "remaining-parity" || suite == "hdr-color-parity" || suite == "text" || suite == "existing-effects" || suite == "effect-audit" || suite == "background-effects" || suite == "camera-assistance" || suite == "microphone" || suite == "responsive-layout" || suite == "stabilization" || suite == "hdr-full" || suite == "scene" || suite == "audio-performance" || suite == "restoration" || suite == "time-effects" || suite == "hdr-pipeline" || suite == "storage-ui" || suite == "effect-contracts" || suite == "preview" || suite == "audio-editing" || suite == "movie-exports" || suite == "covers" || suite == "originals") {
             var activity: MainActivity? = null
             try {
                 val a = startActivitySync(Intent(targetContext, MainActivity::class.java)
@@ -76,6 +76,7 @@ class DeviceTests : Instrumentation() {
                 activity = a
                 if (suite=="hdr-playback") HdrPlaybackTest.run(a,::onMain,::test)
                 else if (suite=="capture-rates") CaptureCadenceTests.rates(a,::onMain,::test)
+                else if (suite=="camera-quality") CaptureCadenceTests.quality(a,::onMain,::test)
                 else if (suite=="capture-motion") CaptureCadenceTests.motion(a,::onMain,::test)
                 else if (suite=="capture-cadence") CaptureCadenceTests.run(a,::onMain,::test)
                 else if (suite=="transition-parity") TransitionParityTests.run(this,a,::onMain,::test)
@@ -167,6 +168,7 @@ class DeviceTests : Instrumentation() {
                 suite == "capture-focus" ||
                 suite == "showcase" ||
                 suite == "camera-recovery" ||
+                suite == "camera-start" ||
                 suite == "camera-preview" ||
                 suite == "playback" ||
                 suite == "capture-controls" ||
@@ -2578,6 +2580,7 @@ class DeviceTests : Instrumentation() {
             else if (suite == "playback")
                 PlaybackTest.run(this, a, currentProject, ::onMain, ::test)
             else if (suite == "camera-recovery") CameraPreviewTest.recovery(a, ::onMain, ::test)
+            else if (suite == "camera-start") CameraStartupTest.run(a,::onMain,::test)
             else if (suite == "camera-preview") CameraPreviewTest.run(this, a, ::onMain, ::test)
             else ReferenceTests.run(this, a, ::onMain, ::test)
             finish(Activity.RESULT_OK, Bundle().apply { putString("stream", report.toString()) })

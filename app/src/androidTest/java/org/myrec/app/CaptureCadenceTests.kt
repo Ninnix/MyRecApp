@@ -29,6 +29,165 @@ object CaptureCadenceTests {
         }
     }
 
+    fun quality(a: MainActivity, main: (() -> Unit) -> Unit, test: (String, () -> Unit) -> Unit) {
+        val manager=a.getSystemService(CameraManager::class.java)
+        val front=manager.cameraIdList.firstOrNull {
+            manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT
+        }
+        val report=JSONObject()
+        val output=File(a.getExternalFilesDir(null),"camera-quality.json")
+        val sensor=mutableListOf<Long>()
+        val observe: (String,Long)->Unit={ _,ns -> synchronized(sensor) { sensor.add(ns/1000) } }
+        lateinit var c: Capture
+        fun waitFor(condition: () -> Boolean) {
+            val end=SystemClock.uptimeMillis()+15000
+            while (SystemClock.uptimeMillis()<end) {
+                var ready=false
+                main { ready=condition() }
+                if (ready) return
+                Thread.sleep(25)
+            }
+            error("Camera timed out. ${a.lastMessage}")
+        }
+        fun record(label: String,hdr: Boolean) {
+            val quality=c.quality
+            test("$label ${quality.title} matches the recorded stream") {
+                check(c.hdr==hdr && !c.softwareHdr) { a.lastMessage }
+                Thread.sleep(650)
+                main {
+                    a.editor.load(Project(name=label))
+                    c.recordButton()
+                }
+                waitFor { c.recording && c.elapsedSeconds()>.2 }
+                synchronized(sensor) { sensor.clear() }
+                main {
+                    c.selectQuality(quality.copy(fps=if (quality.fps==30) 60 else 30))
+                    check(c.quality==quality)
+                }
+                waitFor { c.elapsedSeconds()>2.9 }
+                val samples=synchronized(sensor) { sensor.toList() }
+                main { c.recordButton() }
+                waitFor { !c.finalizing && a.editor.project.clips.size==1 }
+                val clip=a.editor.project.clips.single()
+                check(clip.video && clip.audio)
+                val extractor=MediaExtractor()
+                try {
+                    extractor.setDataSource(clip.path)
+                    val video=(0 until extractor.trackCount).first {
+                        extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("video/")==true
+                    }
+                    val format=extractor.getTrackFormat(video)
+                    extractor.selectTrack(video)
+                    val times=mutableListOf<Long>()
+                    while (extractor.sampleTrackIndex>=0) {
+                        if (extractor.sampleTime>400000L) times.add(extractor.sampleTime)
+                        if (!extractor.advance()) break
+                    }
+                    val data=cadence(times,quality.fps)
+                    if (samples.size>1) data.put("sensor",cadence(samples,quality.fps))
+                    for (key in listOf("width","height","color-transfer","color-standard","color-range","profile"))
+                        if (format.containsKey(key)) data.put(key,format.getInteger(key))
+                    data.put("mime",format.getString(MediaFormat.KEY_MIME))
+                    report.put("$label ${quality.title}",data)
+                    output.writeText(report.toString(2))
+                    check(data.getInt("width")==quality.size.width && data.getInt("height")==quality.size.height) { data }
+                    check(data.getString("mime")==if (hdr) "video/hevc" else "video/avc")
+                    check(data.getInt("color-standard")==if (hdr) MediaFormat.COLOR_STANDARD_BT2020 else MediaFormat.COLOR_STANDARD_BT709)
+                    check(data.getInt("color-transfer")==if (hdr) MediaFormat.COLOR_TRANSFER_HLG else MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                    check(data.getInt("color-range")==MediaFormat.COLOR_RANGE_LIMITED)
+                    if (hdr && data.has("profile"))
+                        check(data.getInt("profile")==android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                    check(data.getDouble("fps")>=quality.fps*.94) { data }
+                    data.optJSONObject("sensor")?.let {
+                        check(data.getInt("shortfall")<=it.getInt("shortfall")+2) { data }
+                    }
+                } finally { extractor.release() }
+                if (hdr) VideoDecoder(clip.path,linear=true,tenBit=true).use { decoder ->
+                    val frame=checkNotNull(decoder.frame(.5,160,90))
+                    check(frame.config==android.graphics.Bitmap.Config.RGBA_F16)
+                    frame.recycle()
+                }
+            }
+        }
+        main {
+            a.captureSettings.edit().putString("quality","1080p").putInt("fps",30).putBoolean("captureHdr",false).apply()
+            a.editor.load(Project(name="Camera quality"))
+            a.showCapture()
+            c=(0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<Capture>().single()
+            c.sensorTimeObserver=observe
+        }
+        try {
+            waitFor { c.readyToRecord && c.latestResult!=null }
+            test("Fill covers the display and Fit shows the full recording without changing its aspect") {
+                val texture=(0 until c.childCount).map(c::getChildAt).filterIsInstance<android.view.TextureView>().single()
+                val size=c.quality.size
+                fun aspect()=maxOf(texture.width,texture.height).toDouble()/minOf(texture.width,texture.height)
+                main { c.setFitRecordedFrame(false) }
+                waitFor { texture.width>=c.width && texture.height>=c.height }
+                check(kotlin.math.abs(aspect()-size.width.toDouble()/size.height)<.005)
+                main { c.setFitRecordedFrame(true) }
+                waitFor { texture.width<=c.width && texture.height<=c.height }
+                check(kotlin.math.abs(aspect()-size.width.toDouble()/size.height)<.005)
+                check(c.quality.size==size && c.readyToRecord)
+            }
+            for (hdr in listOf(false,true)) {
+                if (hdr) {
+                    main { c.setHdr(true) }
+                    waitFor { c.readyToRecord && c.latestResult!=null }
+                    if (!c.hdr) { main { c.setHdr(false) }; break }
+                }
+                val mode=if (hdr) "HLG" else "SDR"
+                for (quality in c.qualities().filter { it.fps>=30 }) {
+                    main { c.selectQuality(quality) }
+                    waitFor { c.readyToRecord && c.latestResult!=null }
+                    check(c.quality==quality)
+                    record("Rear $mode",hdr)
+                }
+                val single=c.quality
+                main { c.sensorTimeObserver=null; c.setDualLayout(0) }
+                waitFor { c.readyToRecord }
+                if (c.concurrentInputSizes().isNotEmpty()) {
+                    test("Two cameras use the negotiated size and keep single-camera quality in $mode") {
+                        check(c.concurrentInputSizes().all { it==c.quality.size } && c.quality.fps==30)
+                        check(a.captureSettings.getInt("fps",0)==single.fps)
+                        check(a.captureSettings.getString("quality",null)==single.resolution)
+                    }
+                    record("Dual $mode",hdr)
+                    main { c.setDualLayout(4) }
+                    waitFor { c.readyToRecord && c.latestResult!=null }
+                    check(c.quality==single && c.hdr==hdr)
+                }
+                main { c.sensorTimeObserver=observe }
+            }
+            if (front!=null) {
+                val chars=manager.getCameraCharacteristics(front)
+                val options=CaptureQuality.available(chars,c.hdr)
+                if (c.quality.size==CaptureQuality.uhd && options.none { it.size==CaptureQuality.uhd }) {
+                    test("An incompatible lens leaves 4K capture running") {
+                        main { c.switchCamera(front); check(c.readyToRecord && !c.front && c.quality.size==CaptureQuality.uhd) }
+                    }
+                }
+                if (options.isEmpty()) {
+                    main { c.setHdr(false) }
+                    waitFor { c.readyToRecord && c.latestResult!=null }
+                }
+                val hd=c.qualities().lastOrNull { it.size==CaptureQuality.hd } ?: return
+                main { c.selectQuality(hd) }
+                waitFor { c.readyToRecord && c.latestResult!=null }
+                val fps=a.captureSettings.getInt("fps",30)
+                main { c.switchCamera(front) }
+                waitFor { c.front && c.readyToRecord && c.latestResult!=null }
+                check(a.captureSettings.getInt("fps",30)==fps)
+                if (c.hdr) record("Front HLG",true)
+                main { c.setHdr(false) }
+                waitFor { c.readyToRecord && c.latestResult!=null }
+                record("Front SDR",false)
+            }
+        } finally {
+            main { c.sensorTimeObserver=null; if (c.recording) c.stop(); c.suspendCamera(); a.showEditor() }
+        }
+    }
+
     fun rates(a: MainActivity, main: (() -> Unit) -> Unit, test: (String, () -> Unit) -> Unit) {
         lateinit var c: Capture
         val report=JSONObject()

@@ -31,6 +31,7 @@ class Capture(
 ) : FrameLayout(activity) {
     private val texture = TextureView(activity)
     private var previewBuffer: Size?=null
+    private var firstPreviewPending=true
     private data class HeldPreview(val frame: Bitmap, val rotation: Int)
     private var heldPreview: HeldPreview? = null
     private var previewRotation = -1
@@ -123,11 +124,13 @@ class Capture(
     }
     internal val mirrorPreview get() = prefs.getBoolean("mirrorFrontPreview", true)
     internal val mirrorRecording get() = prefs.getBoolean("mirrorFrontRecording", false)
+    private val fitRecordedFrame get()=prefs.getBoolean("fitRecordedFrame",true)
     private var device: CameraDevice? = null
     @Volatile private var session: CameraCaptureSession? = null
     @Volatile private var request: CaptureRequest.Builder? = null
     @Volatile private var recorder: CaptureRecorder? = null
-    private var hdr = false
+    internal var hdr = prefs.getBoolean("captureHdr",false)
+        private set
     @Volatile internal var softwareHdr = false
         private set
     private fun highlightStep(chars: CameraCharacteristics) = SoftwareHdr.exposureSteps(chars,.67)
@@ -178,7 +181,13 @@ class Capture(
     private var outgoing: CameraDevice?=null
     private val switchTimeout=Runnable { retrySwitch() }
     @Volatile private var closed = false
-    private var videoSize = Size(1920, 1080)
+    internal var quality = CaptureQuality(CaptureQuality.hd,30)
+        private set(value) {
+            if (field.size!=value.size) requestLayout()
+            field=value
+        }
+    private val videoSize get()=quality.size
+    private val captureFps get()=quality.fps
     private var captureSize = videoSize
     internal var front = false
         private set
@@ -396,6 +405,7 @@ class Capture(
         texture.surfaceTextureListener =
             object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) {
+                    firstPreviewPending=true
                     openDefault()
                 }
 
@@ -404,6 +414,9 @@ class Capture(
                         holdPreview()
                         invalidateLivePreview()
                     }
+                    // TextureView resets the buffer to the view size on every resize,
+                    // even when the compositor's capped resolution stays the same.
+                    previewBuffer=null
                     transform()
                 }
 
@@ -413,6 +426,10 @@ class Capture(
                 }
 
                 override fun onSurfaceTextureUpdated(s: SurfaceTexture) {
+                    if (firstPreviewPending && s.timestamp>0) {
+                        firstPreviewPending=false
+                        overlay.invalidate()
+                    }
                     if (holdingPreview && s.timestamp >= previewAfter) releaseHeldPreview()
                     previewTimeObserver?.invoke(System.nanoTime())
                     if (!rendering && failedEffectGeneration!=effectGeneration.toLong() &&
@@ -432,8 +449,18 @@ class Capture(
         val w = measuredWidth
         val h = measuredHeight
         val unit = min(w / 640f, h / 294f)
-        val previewWidth = if (w > h) (498 * unit).roundToInt() else w
-        val previewHeight = if (w > h) (280 * unit).roundToInt() else min(h, w * 16 / 9)
+        val fit=fitRecordedFrame || dualLayout!=4 || front && w>h ||
+            liveEffects.any { it.enabled && (it.kind=="Dolly Zoom" || it.kind=="Crash Zoom") }
+        val frameW=if (w>h) videoSize.width else videoSize.height
+        val frameH=if (w>h) videoSize.height else videoSize.width
+        // Crop the view at its parent so the compositor and focus points stay in recorded coordinates.
+        val factor=when {
+            !fit -> max(w.toFloat()/frameW,h.toFloat()/frameH)
+            w>h -> min(498*unit/frameW,280*unit/frameH)
+            else -> min(w.toFloat()/frameW,h.toFloat()/frameH)
+        }
+        val previewWidth=(frameW*factor).roundToInt()
+        val previewHeight=(frameH*factor).roundToInt()
         texture.measure(
             MeasureSpec.makeMeasureSpec(previewWidth, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(previewHeight, MeasureSpec.EXACTLY),
@@ -441,8 +468,8 @@ class Capture(
         if (teleprompter.visibility == VISIBLE) {
             val scale = min(w / (if (w > h) 640f else 294f), h / (if (w > h) 294f else 640f))
             val top = if (w > h) 52f * scale else max(78f * scale, (h - previewHeight) / 2f + 32f * scale)
-            val bottom = if (w > h) 227f * scale else (h + previewHeight) / 2f - 104f * scale
-            teleprompter.place((previewWidth - 20f * scale).roundToInt().coerceAtLeast(0), top.roundToInt(), bottom.roundToInt())
+            val bottom = if (w > h) 227f * scale else (h + min(h,previewHeight)) / 2f - 104f * scale
+            teleprompter.place((min(w,previewWidth) - 20f * scale).roundToInt().coerceAtLeast(0), top.roundToInt(), bottom.roundToInt())
             measureChildWithMargins(teleprompter, widthMeasureSpec, 0, heightMeasureSpec, 0)
         }
     }
@@ -576,6 +603,7 @@ class Capture(
         assistBaseZoom=trackingBase()
         assistInputZoom=if (faceFollowEnabled) assistBaseZoom else null
         if (dualLayout != 4) { zoom = 1f; focusLocked = false; manualFocus = false }
+        if (!fitRecordedFrame) requestLayout()
         updateLight()
     }
 
@@ -770,43 +798,23 @@ class Capture(
             cameraId = id
             return
         }
-        if (recording && hdr && !HdrRecorder.supported(chars)) {
-            ui.post { activity.message("This camera cannot record HDR") }
-            return
-        }
         opening = true
         cameraId = id
         try {
             if (softwareHdr && SoftwareHdr.exposureSteps(chars)==0) softwareHdr=false
             lensState(chars)
-            if (hdr && !HdrRecorder.supported(chars)) {
+            if (hdr && inventory.qualities(id,true).isEmpty() && !recording) {
                 colorGeneration++
                 composition?.close()
                 composition=null
                 hdr=false
                 softwareHdr=SoftwareHdr.exposureSteps(chars)<0
+                activity.message(if (softwareHdr) "This camera uses Software HDR and records SDR." else "This camera records SDR.")
             }
-            val sizes =
-                chars
-                    .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                    ?.getOutputSizes(MediaRecorder::class.java)
-                    ?.toList() ?: listOf(Size(1920, 1080))
-            val desired =
-                if (prefs.getString("quality", "1080p") == "4K") Size(3840, 2160)
-                else Size(1920, 1080)
-            if (!recording)
-                videoSize =
-                    sizes.firstOrNull { it == desired }
-                        ?: sizes.filter { it.width <= 1920 }.maxByOrNull { it.width * it.height }
-                        ?: sizes.first()
-            captureSize =
-                sizes.firstOrNull { it == videoSize }
-                    ?: sizes
-                        .filter { it.width <= videoSize.width }
-                        .maxByOrNull { it.width * it.height }
-                    ?: sizes.first()
-            if (!recording && captureFps==60 && supportedRate(chars,60)==null)
-                prefs.edit().putInt("fps",30).apply()
+            val requested=if (recording) quality else preferredQuality()
+            val input=requested.closest(qualities()) ?: error("No supported recording quality for this camera")
+            captureSize=input.size
+            if (!recording) quality=input
             val generation=++colorGeneration
             val callback=object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
@@ -884,7 +892,7 @@ class Capture(
             if (galaxyA54 && !front && !hdr && captureFps<=30 &&
                 chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)?.contains(CaptureRequest.EDGE_MODE_HIGH_QUALITY)==true)
                 builder.set(CaptureRequest.EDGE_MODE,CaptureRequest.EDGE_MODE_HIGH_QUALITY)
-            val rate = cameraFrameRate(chars) ?: builder.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
+            val rate = CaptureQuality.range(chars,captureFps) ?: builder.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE)
             val surfaces=mutableListOf(composition!!.input(captureSize.width,captureSize.height,
                 chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,front,hdrColor.profile(cameraId),cameraId,
                 Build.VERSION.SDK_INT<33 && chars.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)==CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME,
@@ -1007,37 +1015,33 @@ class Capture(
         }
     }
 
-    private val captureFps get()=if (dualLayout==4) prefs.getInt("fps",30) else 30
     private val galaxyA54=Build.MODEL.startsWith("SM-A546")
 
-    private fun supportedRate(chars: CameraCharacteristics,fps: Int): Range<Int>? {
-        val rate=cameraFrameRate(chars,fps) ?: return null
-        val duration=runCatching {
-            chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                ?.getOutputMinFrameDuration(SurfaceTexture::class.java,captureSize)
-        }.getOrNull() ?: 0L
-        return rate.takeIf { duration<=1_020_000_000L/fps }
-    }
+    internal fun qualities()=inventory.qualities(cameraId,hdr)
+    private fun preferredQuality()=CaptureQuality(
+        if (prefs.getString("quality","1080p")=="4K") CaptureQuality.uhd else CaptureQuality.hd,
+        prefs.getInt("fps",30))
 
-    internal fun setFrameRate(fps: Int) {
-        if (recording || dualLayout!=4 || cameraId.isEmpty() || fps !in listOf(24,30,60)) return
-        val chars=cameraInfo.getValue(cameraId)
-        val rate=supportedRate(chars,fps)
-        if (rate==null) {
-            activity.message("This camera cannot record $fps fps at this resolution")
+    internal fun setFrameRate(fps: Int)=selectQuality(quality.copy(fps=fps))
+
+    internal fun selectQuality(next: CaptureQuality) {
+        if (recording || finalizing || dualLayout!=4 || !readyToRecord) return
+        if (next !in qualities()) {
+            activity.message("This camera cannot record ${next.fps} fps at this resolution")
             return
         }
-        prefs.edit().putInt("fps",fps).apply()
-        composition?.frameRate(rate.upper)
+        prefs.edit().putString("quality",next.resolution).putInt("fps",next.fps).apply()
+        if (next==quality) return
+        if (next.size!=videoSize) {
+            closeCamera(keepPreview=true)
+            openDefault()
+            return
+        }
+        quality=next
+        CaptureQuality.range(cameraInfo.getValue(cameraId),captureFps)?.let { composition?.frameRate(it.upper) }
         transform()
         prepareEncoders()
         updateRequest()
-    }
-
-    private fun cameraFrameRate(chars: CameraCharacteristics, fps: Int=captureFps): Range<Int>? {
-        val ranges=chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return null
-        return ranges.filter { it.contains(fps) }.minByOrNull { it.upper-it.lower }
-            ?: ranges.filter { it.lower>=fps }.minByOrNull { it.upper }
     }
 
     private fun updateRequest() {
@@ -1054,7 +1058,7 @@ class Capture(
         try {
             r.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             val characteristics=cameraInfo[cameraId] ?: return
-            cameraFrameRate(characteristics)?.let { r.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            CaptureQuality.range(characteristics,captureFps)?.let { r.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
             val inputZoom=assistInputZoom ?: zoom
             val previous = previewFocus
             val focus = previous?.takeIf { it.session === session && !focusLocked && abs(it.zoom - inputZoom) < .005f }
@@ -1239,6 +1243,12 @@ class Capture(
         }
         if (front && !mirrorPreview) matrix.postScale(-1f, 1f, w / 2, h / 2)
         texture.setTransform(matrix)
+    }
+
+    internal fun setFitRecordedFrame(enabled: Boolean) {
+        prefs.edit().putBoolean("fitRecordedFrame",enabled).apply()
+        previewFocus=null
+        requestLayout()
     }
 
     internal fun setMirrorPreview(enabled: Boolean) {
@@ -1835,12 +1845,11 @@ class Capture(
         if (ids.isEmpty() || ids.any { !HdrRecorder.supported(cameraInfo[it]) })
             return "HDR recording is unavailable for this camera setup"
         HdrGraphics.support.reason?.let { return it }
-        val fps=if (dualLayout==4) prefs.getInt("fps",30) else 30
-        if (HlgEncoder.name(videoSize.width,videoSize.height,fps)==null)
+        if (dualLayout==4) {
+            if (inventory.qualities(ids.single(),true).isEmpty())
+                return "This camera has no compatible ten-bit recording format"
+        } else if (CaptureEncoder.name(videoSize.width,videoSize.height,30,true)==null)
             return "No ten-bit HEVC encoder supports this size and frame rate"
-        if (HdrGraphics.support.planar && dualLayout==4 &&
-            !HdrRecorder.planarSupported(cameraInfo.getValue(cameraId),captureSize.width,captureSize.height))
-            return "This camera does not expose ten-bit P010 at the selected size"
         return null
     }
 
@@ -1870,6 +1879,7 @@ class Capture(
             activity.message(reason)
             return
         }
+        if (dualLayout==4) prefs.edit().putBoolean("captureHdr",enabled).apply()
         if (!hdr && (softwareHdr || reason!=null)) {
             softwareHdr=enabled
             composition?.softwareHdr=softwareHdrStrength(ids)
@@ -2088,6 +2098,8 @@ class Capture(
         softwareStabilization=null
         recording = false
         paused = false
+        // A paused switch can change the inputs. The file format stays fixed through Stop.
+        if (dualLayout!=4) concurrentInputSizes().firstOrNull()?.let { quality=CaptureQuality(it,30) }
         // Let the microphone deliver its last in-flight block. The stopped
         // clock clips it to the take even if the driver delivers it late.
         val detached=if (!direct) composition?.detachRecording() else null
@@ -2185,7 +2197,8 @@ class Capture(
             }
         } else { publish(seal(),prepareClip()); prepareEncoders() }
         activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-        if (dualLayout == 4 && dualCamera != null) {
+        if (dualLayout==4 && (dualCamera!=null || readyToRecord &&
+            (captureSize!=videoSize || preferredQuality().closest(qualities())!=quality))) {
             closeCamera()
             openDefault()
         } else if (direct) createSession()
@@ -2194,13 +2207,24 @@ class Capture(
         overlay.invalidate()
     }
 
+    private fun cameraLimit(id: String): String? {
+        if (dualLayout!=4 || id==cameraId) return null
+        val options=inventory.qualities(id,hdr)
+        if (options.isEmpty()) return if (hdr) "SDR only" else "Unavailable"
+        if (videoSize==CaptureQuality.uhd && options.none { it.size==videoSize })
+            return "${options.first().resolution} only"
+        if (recording && quality !in options) return "${quality.title} unavailable"
+        return null
+    }
+
     internal fun switchCamera(id: String, preset: Float? = null) {
         if (id !in cameraInfo) {
             activity.message("This camera is unavailable")
             return
         }
-        if (recording && hdr && !HdrRecorder.supported(cameraInfo[id])) {
-            activity.message("This camera cannot record HDR"); return
+        cameraLimit(id)?.let {
+            activity.message("${cameraName(id)} · $it. Change recording quality or color before switching.")
+            return
         }
         if (recording && softwareHdr && !softwareHdrAvailable(listOf(id))) {
             activity.message("This camera cannot protect highlights in Software HDR"); return
@@ -2281,18 +2305,6 @@ class Capture(
         if (cameraId !in pair) cameraId = pair[0]
         val chars = cameraInfo.getValue(cameraId)
         lensState(chars)
-        val sizes =
-            chars
-                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                ?.getOutputSizes(MediaRecorder::class.java)
-                ?.toList()
-                .orEmpty()
-        val desired =
-            if (prefs.getString("quality", "1080p") == "4K") Size(3840, 2160) else Size(1920, 1080)
-        if (!recording) videoSize =
-            sizes.firstOrNull { it == desired }
-                ?: sizes.filter { it.width <= 1920 }.maxByOrNull { it.width * it.height }
-                ?: Size(1280, 720)
         if (composition==null) composition=newComposition()
         composition!!.softwareHdr=softwareHdrStrength(pair)
         transform()
@@ -2313,6 +2325,7 @@ class Capture(
                     ui.post {
                         if (closed || generation != colorGeneration) return@post
                         cameraPairs.observe(pair)
+                        if (!recording) quality=CaptureQuality(concurrentInputSizes().first(),30)
                         dualReady = true
                         prepareEncoders()
                         updateRequest()
@@ -2344,6 +2357,10 @@ class Capture(
             activity.message("Try this camera pair before starting a take")
             return
         }
+        if (recording && dualLayout==4 && mode!=4 && (videoSize==CaptureQuality.uhd || captureFps>30)) {
+            activity.message("Two cameras support up to 1080p · 30 fps. Stop recording before switching.")
+            return
+        }
         if (recording && mode!=4 && softwareHdr && !softwareHdrAvailable(selectedPair().orEmpty())) {
             activity.message("This camera pair cannot protect highlights in Software HDR"); return
         }
@@ -2353,7 +2370,13 @@ class Capture(
                 return
             }
             if (mode != 4) dualSwapped = cameraId==selectedPair()?.getOrNull(1)
-            closeCamera(keepPreview=true)
+            val restore=mode==4 && !recording
+            val native=if (restore) prefs.getBoolean("captureHdr",false) else hdr
+            closeCamera(keepPreview=native==hdr)
+            if (restore) {
+                hdr=native
+                softwareHdr=false
+            }
             dualLayout = mode
             openDefault()
             updateLight()
@@ -2440,10 +2463,12 @@ class Capture(
             activity.message("Camera unavailable. Tap Record to retry.")
             return
         }
+        val limits=choices.map { cameraLimit(it.id) }
         activity.choose(
             "Camera",
-            choices.map { it.name },
+            choices.mapIndexed { i,lens -> limits[i]?.let { "${lens.name} · $it" } ?: lens.name },
             CameraLenses.selected(choices, cameraId, zoom),
+            disabled=limits.indices.filter { limits[it]!=null }.toSet(),
         ) { i ->
             val lens = choices[i]
             if (lens.id == cameraId && readyToRecord) setZoom(lens.zoom, true)
@@ -2728,7 +2753,7 @@ class Capture(
             u.add(assistsColumn, u.text(when {
                 recording -> "Stop recording to change color or the camera setup."
                 !ready -> "Recording color is available when the camera is ready."
-                hdr -> "HDR keeps more highlight and color detail."
+                hdr -> "${quality.title} · 10-bit HLG"
                 softwareOption -> "Software HDR protects highlights and saves SDR video."
                 hdrReason!=null -> hdrReason
                 else -> "SDR is ready to share on any display."
@@ -2792,23 +2817,31 @@ class Capture(
         u.add(body,u.text("Keep music and other audio apps playing while you use the camera. Your video records the selected microphone.",10f,Color.LTGRAY))
         setting("Microphone priority") { priority(microphoneDevices()) }
         u.divider(body)
-        u.add(body,u.text("Video",10f,Color.LTGRAY,true))
-        setting("Resolution · ${prefs.getString("quality","1080p")}", !recording) {
-            activity.choose("Resolution", listOf("1080p", "4K")) {
-                prefs.edit().putString("quality", if (it == 0) "1080p" else "4K").apply()
-                closeCamera(keepPreview=true)
-                openDefault()
+        u.add(body,u.text("Recording quality",10f,Color.LTGRAY,true))
+        val options=if (dualLayout==4 && readyToRecord) qualities() else emptyList()
+        val title=if (readyToRecord || recording) quality.title else "Starting camera…"
+        setting("Quality · $title", !recording && !finalizing && options.size>1) {
+            activity.choose("Recording quality",options.map { it.title },options.indexOf(quality)) {
+                selectQuality(options[it])
             }
         }
-        setting("Frame rate · $captureFps fps", !recording && dualLayout==4 && cameraId.isNotEmpty()) {
-            val chars=cameraInfo.getValue(cameraId)
-            val rates=listOf(24,30,60).filter { supportedRate(chars,it)!=null }
-            if (rates.isNotEmpty())
-                activity.choose("Frame rate",rates.map { "$it fps" }) { setFrameRate(rates[it]) }
-        }
+        u.add(body,u.text(when {
+            recording -> "Quality stays fixed until Stop."
+            dualLayout!=4 -> "Both cameras record one video. Your single-camera quality is kept."
+            !readyToRecord -> "Quality is available when the camera is ready."
+            quality!=preferredQuality() -> "${preferredQuality().title} is unavailable with this setup. Your preference is kept."
+            options.none { it.size==CaptureQuality.uhd } -> "4K is unavailable with this setup. Quality stays fixed until Stop."
+            else -> "4K uses more storage and power. Quality stays fixed until Stop."
+        },10f,Color.LTGRAY))
+        u.divider(body)
+        u.add(body,u.text("Picture",10f,Color.LTGRAY,true))
         u.toggle(body,"Mirror selfie preview",mirrorPreview) { setMirrorPreview(it) }
         u.toggle(body,"Save mirrored selfies",mirrorRecording) { setMirrorRecording(it) }
         body.getChildAt(body.childCount-1).isEnabled = !recording
+        u.divider(body)
+        u.add(body,u.text("Framing",10f,Color.LTGRAY,true))
+        u.toggle(body,"Fit entire recorded frame",fitRecordedFrame) { setFitRecordedFrame(it) }
+        u.add(body,u.text("Fit shows the complete recorded frame. Turn it off to fill the display. Two cameras always show the full frame.",10f,Color.LTGRAY))
         setting("Max angle · %.1f°".format(horizonDegrees)) { horizonSettings() }
         setting("Reset framing") { composition?.reset(); rememberLayout(); overlay.invalidate() }
         moreDialog = dialog
@@ -3239,6 +3272,7 @@ class Capture(
             if (recording) bindRecordedBackground(next)
             if (next != liveEffects) effectGeneration++
             liveEffects = next
+            if (!fitRecordedFrame) requestLayout()
             updateRequest()
             checkpointReceipt()
             if (it.none { fx -> fx.enabled }) {
@@ -3579,6 +3613,11 @@ class Capture(
             s = if (width > height) height / 294f else width / 294f
             w = width / s
             h = height / s
+            val starting=firstPreviewPending && !closed && (opening || device!=null || dualCamera!=null)
+            if (starting) {
+                paint.color=Color.rgb(29,29,31)
+                c.drawRect(texture.left.toFloat(),texture.top.toFloat(),texture.right.toFloat(),texture.bottom.toFloat(),paint)
+            }
             heldPreview?.let {
                 val angle = (displayRotation - it.rotation) * 90
                 val turn = angle % 180 != 0
@@ -3702,7 +3741,8 @@ class Capture(
                 "settings",
                 if (dualLayout != 4) Color.CYAN else Color.WHITE,
             )
-            val bottom = if (portrait) texture.bottom / s - 94f else 242f
+            val pictureBottom=min(texture.bottom/s,h-26f)
+            val bottom = if (portrait) pictureBottom - 94f else 242f
             val twoCameras = dualCamera != null || dualLayout != 4
             if (dualMenu && twoCameras) {
                 val left=(w-268)/2
@@ -3739,14 +3779,21 @@ class Capture(
                 }
             }
             val cx = if (portrait) w / 2 else 549f
-            val cy = if (portrait) texture.bottom / s - 12f else 139f
+            val cy = if (portrait) pictureBottom - 12f else 139f
             paint.color = Color.WHITE
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 1.5f
             c.drawCircle(cx, cy, 28f, paint)
             paint.style = Paint.Style.FILL
             paint.color = Color.rgb(255, 47, 64)
-            if (recording || startRequested) c.drawRoundRect(cx - 13, cy - 13, cx + 13, cy + 13, 4f, 4f, paint)
+            if (starting && !recording) {
+                paint.style=Paint.Style.STROKE
+                paint.color=Color.WHITE
+                paint.strokeWidth=2f
+                c.drawArc(cx-9,cy-9,cx+9,cy+9,(SystemClock.uptimeMillis()%900)*.4f,250f,false,paint)
+                paint.style=Paint.Style.FILL
+                postInvalidateOnAnimation()
+            } else if (recording || startRequested) c.drawRoundRect(cx - 13, cy - 13, cx + 13, cy + 13, 4f, 4f, paint)
             else c.drawCircle(cx, cy, 24f, paint)
             if (startRequested || finalizing) {
                 paint.style=Paint.Style.STROKE
