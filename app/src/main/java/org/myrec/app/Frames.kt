@@ -247,6 +247,35 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
             MediaMetadataRetriever().apply { setDataSource(path) }
         }
 
+    private fun decoded(path: String, time: Double, width: Int, height: Int, stream: String, rawColor: Boolean): Bitmap? {
+        val key = "$stream:$rawColor:$extended:$tenBit"
+        val failure = "$path:$rawColor:$extended:$tenBit"
+        if (failure !in failed)
+            try {
+                val decoder =
+                    decoders.getOrPut(key) {
+                        if (decoders.size >= 4) decoders.remove(decoders.keys.first())?.close()
+                        VideoDecoder(path, rawColor, extended, tenBit, preview = previewImages)
+                    }
+                return decoder.borrowFrame(time, width, height, cancelled)
+            } catch (e: Exception) {
+                android.util.Log.w("MyRec", "Video decoder failed", e)
+                decoders.remove(key)?.close()
+                failed.add(failure)
+            }
+        return null
+    }
+
+    // Only the encoder can use a decoder-owned bitmap. A mismatch in size
+    // needs the normal canvas pass for fit, letterboxing and placement.
+    internal fun directFrame(project: Project, at: Double, width: Int, height: Int): Bitmap? {
+        val time = project.pictureTime(at)
+        val clip = project.active(time).singleOrNull() ?: return null
+        val stream = "${clip.path}:${clip.sourceIn}:${clip.start}"
+        val image = decoded(clip.path, clip.sourceTime(time), width, height, stream, false)
+        return image?.takeIf { it.width == width && it.height == height }
+    }
+
     fun frame(path: String, time: Double, width: Int, height: Int, stream: String = path, rawColor: Boolean = false): Bitmap? {
         if (photoPaths.getOrPut(path) { PhotoSource.shape(path) != null }) {
             val key = "$path:$width:$height"
@@ -263,24 +292,10 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
         val sample=if (retainPreviewFrames && simplePreview && !rawColor && !extended && max(width,height)<=768)
             SourceFrame(path,(time*1e6).toLong(),width,height) else null
         if (sample!=null) recent.get(sample)?.let { return it.copy(it.config!!,true) }
-        val key = "$stream:$rawColor:$extended:$tenBit"
-        val failure = "$path:$rawColor:$extended:$tenBit"
-        if (failure !in failed)
-            try {
-                val decoder =
-                    decoders.getOrPut(key) {
-                        if (decoders.size >= 4) decoders.remove(decoders.keys.first())?.close()
-                        VideoDecoder(path, rawColor, extended, tenBit, preview = previewImages)
-                    }
-                decoder.frame(time, width, height, cancelled)?.let {
-                    if (sample!=null && !cancelled()) recent.put(sample,it.copy(it.config!!,false))
-                    return it
-                }
-            } catch (e: Exception) {
-                android.util.Log.w("MyRec", "Video decoder failed", e)
-                decoders.remove(key)?.close()
-                failed.add(failure)
-            }
+        decoded(path, time, width, height, stream, rawColor)?.let {
+            if (sample!=null && !cancelled()) recent.put(sample,it.copy(it.config!!,false))
+            return it.copy(it.config!!, true)
+        }
         if (cancelled()) throw InterruptedIOException("Frame render cancelled")
         check(!rawColor) { "Cannot read unmanaged Log values from this source" }
         if (extended && WorkingColor.hdr(path)) {

@@ -29,6 +29,36 @@ object HdrPipelineTests {
     }
     fun run(instrumentation: Instrumentation, a: MainActivity, onMain: (() -> Unit) -> Unit,
         test: (String, () -> Unit) -> Unit, requireFull: Boolean = false) {
+        test("SDR conversion preserves cropped chroma across rotations, scaling and padded strides") {
+            fun plane(size: Int, step: Int) = ByteBuffer.allocateDirect(size).apply {
+                for (i in 0 until size) put(i, (i * step).toByte())
+            }
+            val y = plane(48 * 24, 37)
+            val u = plane(44 * 12, 73)
+            val v = plane(45 * 12, 53)
+            val image = Bitmap.createBitmap(53, 37, Bitmap.Config.ARGB_8888)
+            fun channel(value: Int) = ((value + 128) shr 8).coerceIn(0, 255)
+            try {
+                for (angle in listOf(0, 90, 180, 270)) for (step in 1..2) for (full in listOf(false, true)) {
+                    Native.yuv(y, u, v, 48, 44, 45, step, step, 3, 1, 38, 22, angle,
+                        MediaFormat.COLOR_STANDARD_BT709, full, image)
+                    for (row in 0 until image.height) for (col in 0 until image.width) {
+                        val sideways = angle % 180 != 0
+                        val dx = if (sideways) row * 38 / image.height else col * 38 / image.width
+                        val dy = if (sideways) col * 22 / image.width else row * 22 / image.height
+                        val x = 3 + if (angle >= 180) 37 - dx else dx
+                        val line = 1 + if (angle == 90 || angle == 180) 21 - dy else dy
+                        val luma = y[line * 48 + x].toInt() and 255
+                        val cb = (u[line / 2 * 44 + x / 2 * step].toInt() and 255) - 128
+                        val cr = (v[line / 2 * 45 + x / 2 * step].toInt() and 255) - 128
+                        val l = if (full) luma * 256 else max(0, luma - 16) * 298
+                        val rgb = if (full) Color.rgb(channel(l + 403*cr), channel(l - 48*cb - 120*cr), channel(l + 475*cb))
+                            else Color.rgb(channel(l + 459*cr), channel(l - 55*cb - 136*cr), channel(l + 541*cb))
+                        check(image.getPixel(col, row) == rgb) { "Rotation $angle, stride $step at $col,$row" }
+                    }
+                }
+            } finally { image.recycle() }
+        }
         test("half float grading preserves extended identity and technical exposure without 8 bit quantization") {
             val bitmap = image(1024, 1) { x, _ -> val v = .2f + x / 1024f * 3; floatArrayOf(v, v, v, 1f) }
             val original = bitmap.copy(Bitmap.Config.RGBA_F16, true)

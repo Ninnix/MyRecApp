@@ -210,16 +210,21 @@ class Export(private val cache: AudioCache) {
             }
         }
         try {
+            val direct = !hdr && project.transitions.isEmpty() && project.subtitleCues().isEmpty() &&
+                project.clips.none { it.video && (it.photo || it.frozen != null ||
+                    it.effects.any { fx -> fx.enabled } || WorkingColor.hdr(it.path)) }
             for (i in range) {
                 checkCancelled()
                 drain(false)
-                val bitmap = frames.render(project, startTime + i.toDouble() / fps, width, height, keepLinear = hdr, frameRate = fps)
+                val time = startTime + i.toDouble() / fps
+                val source = if (direct) frames.directFrame(project, time, width, height) else null
+                val bitmap = source ?: frames.render(project, time, width, height, keepLinear = hdr, frameRate = fps)
                 try { egl.draw(bitmap, (i - range.first) * 1_000_000_000L / fps) }
                 catch (e: IllegalStateException) {
                     if (hdr) throw HdrUnavailable("Cannot submit a ten-bit HDR frame", e)
                     throw e
                 }
-                finally { bitmap.recycle() }
+                finally { if (source == null) bitmap.recycle() }
                 progress(i + 1)
             }
             codec.signalEndOfInputStream()

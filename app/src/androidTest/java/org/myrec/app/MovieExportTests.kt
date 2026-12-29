@@ -19,6 +19,19 @@ object MovieExportTests {
             val project=Project(width=640,height=360,clips=MutableList(3) {
                 Clip(path=source.path,sourceOut=5.1,start=it*5.1)
             })
+            test("Direct export matches the compositor at cuts and repeated frames and defers letterboxing") {
+                Frames().use { direct ->
+                    Frames().use { reference ->
+                        for (time in listOf(0.0, .016, .033, 5.066, 5.1, 5.133, .2)) {
+                            val image = checkNotNull(direct.directFrame(project, time, 640, 360))
+                            val rendered = reference.render(project, time, 640, 360)
+                            try { check(rendered.sameAs(image)) { "Different export pixels at $time" } }
+                            finally { rendered.recycle() }
+                        }
+                        check(direct.directFrame(project, .25, 640, 480) == null)
+                    }
+                }
+            }
             fun measure(width: Int): Long {
                 val parts=File(folder,uid()).apply { mkdirs() }
                 val file=File(parts,"movie.mp4")

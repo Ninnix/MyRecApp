@@ -277,6 +277,22 @@ static float hdr_linear(float value, int transfer) {
     return powf(fmaxf(p-.8359375f,0)/(18.8515625f-18.6875f*p),1/.1593017578125f)*49.261084f;
 }
 
+static inline uint8_t rgb8(int value) {
+    value = (value + 128) >> 8;
+    return value < 0 ? 0 : value > 255 ? 255 : value;
+}
+
+static inline void sdr_pixel(uint8_t *p, int y, int u, int v, int full,
+                             int rc, int guc, int gvc, int bc) {
+    int l = full ? y * 256 : (y > 16 ? y - 16 : 0) * 298;
+    u -= 128;
+    v -= 128;
+    p[0] = rgb8(l + rc*v);
+    p[1] = rgb8(l - guc*u - gvc*v);
+    p[2] = rgb8(l + bc*u);
+    p[3] = 255;
+}
+
 JNIEXPORT void JNICALL Java_org_myrec_app_Native_yuv(JNIEnv *env, jobject self, jobject ybuf,
                                                       jobject ubuf, jobject vbuf, jint ys,
                                                       jint us, jint vs, jint up, jint vp,
@@ -303,6 +319,44 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_yuv(JNIEnv *env, jobject self, 
         guc = standard == 1 ? 48 : 88;
         gvc = standard == 1 ? 120 : 183;
         bc = standard == 1 ? 475 : 454;
+    }
+    // Validate the entire 8-bit crop once. A quarter turn exchanges the
+    // row and column strides, including those of the subsampled planes.
+    uint16_t columns[4096];
+    int64_t right = (int64_t)left + width - 1, bottom = (int64_t)top + height - 1;
+    if (depth == 8 && info.format == ANDROID_BITMAP_FORMAT_RGBA_8888 &&
+        transfer != 6 && transfer != 7 && standard != 6 &&
+        rotation >= 0 && rotation <= 270 && rotation % 90 == 0 &&
+        info.width <= sizeof(columns)/sizeof(*columns) &&
+        left >= 0 && top >= 0 && right <= UINT16_MAX && bottom <= UINT16_MAX &&
+        ys > 0 && us > 0 && vs > 0 && up > 0 && vp > 0 &&
+        bottom*ys + right < yn && bottom/2*us + right/2*up < un && bottom/2*vs + right/2*vp < vn) {
+        int xs = rotated ? ys : 1, xu = rotated ? us : up, xv = rotated ? vs : vp;
+        if (rotated) { ys = 1; us = up; vs = vp; }
+        for (unsigned x = 0; x < info.width; x++) {
+            int dx = (uint64_t)x * rw / info.width;
+            columns[x] = (rotated ? top : left) + (rotation == 90 || rotation == 180 ? rw-1-dx : dx);
+        }
+        // A portrait column touches many source rows. Work in strips so
+        // adjacent output rows can reuse the same cache lines.
+        unsigned strip = rotated ? 32 : info.width;
+        for (unsigned x0 = 0; x0 < info.width; x0 += strip) {
+            unsigned end = x0 + strip < info.width ? x0 + strip : info.width;
+            for (unsigned y = 0; y < info.height; y++) {
+                int dy = (uint64_t)y * rh / info.height;
+                int row = (rotated ? left : top) + (rotation >= 180 ? rh-1-dy : dy);
+                const uint8_t *luma = yp + (size_t)row*ys;
+                const uint8_t *cb = ub + (size_t)(row/2)*us, *cr = vb + (size_t)(row/2)*vs;
+                uint8_t *p = pixels + (size_t)y * info.stride + x0*4;
+                for (unsigned x = x0; x < end; x++, p += 4) {
+                    unsigned col = columns[x];
+                    sdr_pixel(p, luma[(size_t)col*xs], cb[(size_t)(col/2)*xu], cr[(size_t)(col/2)*xv],
+                              full, rc, guc, gvc, bc);
+                }
+            }
+        }
+        AndroidBitmap_unlockPixels(env, bitmap);
+        return;
     }
     for (unsigned y = 0; y < info.height; y++)
         for (unsigned x = 0; x < info.width; x++) {
@@ -374,12 +428,7 @@ JNIEXPORT void JNICALL Java_org_myrec_app_Native_yuv(JNIEnv *env, jobject self, 
                 p[0] = byte(r*255); p[1] = byte(g*255); p[2] = byte(b*255); p[3] = 255;
                 continue;
             }
-            int l = full ? yp[yi] * 256 : (yp[yi] > 16 ? yp[yi] - 16 : 0) * 298;
-            int u = ub[ui] - 128, v = vb[vi] - 128;
-            p[0] = byte((float)((l + rc * v + 128) >> 8));
-            p[1] = byte((float)((l - guc * u - gvc * v + 128) >> 8));
-            p[2] = byte((float)((l + bc * u + 128) >> 8));
-            p[3] = 255;
+            sdr_pixel(p, yp[yi], ub[ui], vb[vi], full, rc, guc, gvc, bc);
         }
     AndroidBitmap_unlockPixels(env, bitmap);
 }

@@ -188,14 +188,18 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
         return disposablePicture(buffer, previewMime)
     }
 
-    fun frame(time: Double, width: Int, height: Int, cancelled: () -> Boolean = { false }): Bitmap? {
+    fun frame(time: Double, width: Int, height: Int, cancelled: () -> Boolean = { false }): Bitmap? =
+        borrowFrame(time, width, height, cancelled)?.let { it.copy(it.config!!, true) }
+
+    // Read-only until the next decode or seek. The encoder uploads it synchronously.
+    internal fun borrowFrame(time: Double, width: Int, height: Int, cancelled: () -> Boolean): Bitmap? {
         if (cancelled()) return null
         val target = (time.coerceAtLeast(0.0) * 1_000_000).toLong()
         // A 60 fps timeline can request the same 30 fps source frame twice.
         // We decoded the first frame at or after lastRequest. Every target
         // between that request and its timestamp selects the same picture.
         if (last != null && lastRequest >= 0 && target in min(lastRequest, lastTime - 2)..(lastTime + 1000)) {
-            if (width == lastWidth && height == lastHeight) return last!!.copy(last!!.config!!, true)
+            if (width == lastWidth && height == lastHeight) return last
             seek(target)
         }
         if (surfaceTime != 0L && target in lastTime - 100000..(lastTime + 1000)) return null
@@ -285,8 +289,11 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                             val bitDepth = if (image.format == android.graphics.ImageFormat.YCBCR_P010) 10 else 8
                             if (tenBit && sourceHdr)
                                 check(bitDepth == 10 && transfer in listOf(MediaFormat.COLOR_TRANSFER_HLG, MediaFormat.COLOR_TRANSFER_ST2084)) { "This decoder does not expose 10-bit HDR samples" }
-                            val bitmap = if (linear) WorkingColor.bitmap(max(2, (sourceW * scale).toInt()), max(2, (sourceH * scale).toInt()))
-                                else Bitmap.createBitmap(max(2, (sourceW * scale).toInt()), max(2, (sourceH * scale).toInt()), Bitmap.Config.ARGB_8888)
+                            val w = max(2, (sourceW * scale).toInt())
+                            val h = max(2, (sourceH * scale).toInt())
+                            val bitmap = last?.takeIf { !mirrored && it.width == w && it.height == h }
+                                ?: if (linear) WorkingColor.bitmap(w, h)
+                                else Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                             val planes = image.planes
                             Native.yuv(
                                 planes[0].buffer.slice(),
@@ -309,7 +316,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                                 if (rawColor) -1 else transfer,
                                 primaries,
                             )
-                            last?.recycle()
+                            if (last !== bitmap) last?.recycle()
                             last = if (mirrored) SourceMirror.flip(bitmap) else bitmap
                             lastTime = info.presentationTimeUs
                             lastRequest = target
@@ -321,7 +328,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                     }
                 }
                 codec.releaseOutputBuffer(index, false)
-                if (wanted) return last?.let { it.copy(it.config!!, true) }
+                if (wanted) return last
             }
         }
         // The extractor may have advanced past a new request during a cancelled seek.
@@ -330,7 +337,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
             return null
         }
         if (surface != null && !outputDone) surfaceTime = 0L
-        return last?.let { it.copy(it.config!!, true) }
+        return last
     }
 
     override fun close() {
