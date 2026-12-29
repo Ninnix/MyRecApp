@@ -13,8 +13,9 @@ import kotlin.math.abs
 import kotlin.math.max
 
 class MovieExports(private val root: File) {
-    data class Movie(val file: File, val reused: Boolean, val editedAudioPeak: Double? = null)
-    internal data class Status(val movie: Movie? = null, val current: Boolean = false, val savedSeconds: Double = 0.0)
+    data class Movie(val file: File, val reused: Boolean, val editedAudioPeak: Double? = null, val hdrFallback: Boolean = false)
+    internal data class Status(val movie: Movie? = null, val current: Boolean = false, val savedSeconds: Double = 0.0,
+                               val resumingSdr: Boolean = false)
     internal data class Ticket(val project: String, val key: String, val inputs: JSONObject)
 
     private fun checkCancelled(cancelled: () -> Boolean) {
@@ -129,7 +130,8 @@ class MovieExports(private val root: File) {
                 info.getString("project") != receipt.parentFile!!.name) return null
             val file = receipt.resolveSibling("$key.mp4")
             if (!file.isFile || file.length() != info.getLong("bytes") || hash(file, cancelled) != info.getString("sha256")) return null
-            return Movie(file,true,info.optDouble("editedAudioPeak").takeIf { it.isFinite() && it>=1.0592537 })
+            return Movie(file,true,info.optDouble("editedAudioPeak").takeIf { it.isFinite() && it>=1.0592537 },
+                info.optJSONObject("inputs")?.has("fallbackFor") == true)
         } catch (e: InterruptedIOException) { throw e }
         catch (_: Exception) { return null }
     }
@@ -143,7 +145,37 @@ class MovieExports(private val root: File) {
                            fps: Int, cancelled: () -> Boolean, progress: (Float) -> Unit,
                            editedAudioPeak: () -> Double? = { null },
                            render: (File, MovieCheckpoint?, (Float) -> Unit) -> Unit): Movie =
-        movie(store, project, width, height, color, fps, true, cancelled, progress, editedAudioPeak, render)
+        movie(store, project, width, height, color, fps, true, cancelled, progress, editedAudioPeak, render = render)
+
+    // Keep an SDR retry distinct from both the requested HDR movie and an explicit SDR export.
+    private fun Ticket.sdr(): Ticket {
+        val actual = JSONObject(inputs.toString()).put("color", ExportColor.SDR.name).put("fallbackFor", key)
+        return Ticket(project, hash(canonical(actual)), actual)
+    }
+
+    internal fun export(store: ProjectStore, project: Project, width: Int, height: Int, color: ExportColor,
+                        fps: Int?, cancelled: () -> Boolean, progress: (Float) -> Unit, editedAudioPeak: () -> Double?,
+                        retry: (String) -> Unit,
+                        render: (File, MovieCheckpoint?, ExportColor, (Float) -> Unit) -> Unit): Movie = synchronized(publishing) {
+        val rate = fps ?: project.fps
+        checkCancelled(cancelled)
+        val request = ticket(store, project, width, height, color, cancelled, rate)
+        fun attempt(output: ExportColor, key: Ticket) =
+            movie(store, project, width, height, output, rate, fps != null, cancelled, progress, editedAudioPeak, key) {
+                file, parts, report -> render(file, parts, output, report)
+            }
+        if (color != ExportColor.HLG) return@synchronized attempt(color, request)
+        val sdr = request.sdr()
+        val paused = fps != null && File(root, "${project.id}/${sdr.key}.resume").isDirectory
+        if (!paused) try {
+            return@synchronized attempt(color, request)
+        } catch (_: HdrUnavailable) {
+            checkCancelled(cancelled)
+        }
+        retry(if (paused) "Resuming in SDR" else "HDR unavailable. Retrying in SDR.")
+        progress(0f)
+        attempt(ExportColor.SDR, sdr)
+    }
 
     private fun checkpoints(project: String) = File(root, project).listFiles().orEmpty().filter {
         it.isDirectory && it.name.matches(Regex("[a-f0-9]{64}\\.resume"))
@@ -163,24 +195,29 @@ class MovieExports(private val root: File) {
         val paused = checkpoints(project.id)
         if (receipts.isEmpty() && paused.isEmpty()) return Status()
         // A missing original prevents resuming, but the last finished movie can still be shared.
-        val key = try { ticket(store, project, width, height, color, cancelled, fps).key }
+        val request = try { ticket(store, project, width, height, color, cancelled, fps) }
             catch (e: InterruptedIOException) { throw e }
             catch (_: Exception) { null }
+        val key = request?.key
         val movie = receipts.sortedByDescending { it.nameWithoutExtension == key }
             .firstNotNullOfOrNull { readMovie(it, cancelled) }
         if (movie != null && movie.file.nameWithoutExtension == key) return Status(movie, current = true)
-        val checkpoint = paused.firstOrNull { it.nameWithoutExtension == key } ?: return Status(movie)
+        val sdr = if (color == ExportColor.HLG && paused.isNotEmpty()) request?.sdr()?.key else null
+        val checkpoint = paused.firstOrNull { it.nameWithoutExtension == key || it.nameWithoutExtension == sdr } ?: return Status(movie)
+        val fallback = checkpoint.nameWithoutExtension == sdr
         val frames = kotlin.math.ceil(project.duration * fps - 1e-7).toInt().coerceAtLeast(1)
-        val saved = MovieCheckpoint(checkpoint, width, height, color).savedFrames(frames, fps) { checkCancelled(cancelled) }
-        return Status(movie, savedSeconds = minOf(project.duration, saved.toDouble() / fps))
+        val output = if (fallback) ExportColor.SDR else color
+        val saved = MovieCheckpoint(checkpoint, width, height, output).savedFrames(frames, fps) { checkCancelled(cancelled) }
+        return Status(movie, savedSeconds = minOf(project.duration, saved.toDouble() / fps), resumingSdr = fallback)
     }
 
     private fun movie(store: ProjectStore, project: Project, width: Int, height: Int, color: ExportColor,
                       fps: Int, resume: Boolean, cancelled: () -> Boolean, progress: (Float) -> Unit,
-                      editedAudioPeak: () -> Double?,
+                      editedAudioPeak: () -> Double?, prepared: Ticket? = null,
                       render: (File, MovieCheckpoint?, (Float) -> Unit) -> Unit): Movie = synchronized(publishing) {
         checkCancelled(cancelled)
-        val ticket = ticket(store, project, width, height, color, cancelled, fps)
+        val ticket = prepared ?: ticket(store, project, width, height, color, cancelled, fps)
+        val fallback = ticket.inputs.has("fallbackFor")
         val folder = directory(ticket.project)
         for (file in folder.listFiles().orEmpty()) if (file.isFile && abandoned.matches(file.name)) file.delete()
         val published = File(folder, "${ticket.key}.json")
@@ -208,7 +245,10 @@ class MovieExports(private val root: File) {
             } else null
             render(partial, checkpoint) { progress(it * .9f) }
             verify(partial, project, width, height, color, fps, cancelled)
-            check(ticket.key == ticket(store, project, width, height, color, cancelled, fps).key) { "A source changed while the movie was rendering; export again" }
+            val requested = if (fallback) ExportColor.HLG else color
+            check(ticket.inputs.optString("fallbackFor", ticket.key) == ticket(store, project, width, height, requested, cancelled, fps).key) {
+                "A source changed while the movie was rendering; export again"
+            }
             val checksum = hash(partial, cancelled)
             progress(.95f)
             FileOutputStream(partial, true).use { it.fd.sync() }
@@ -224,7 +264,7 @@ class MovieExports(private val root: File) {
             retire(folder, ticket.key)
             if (resume) discard(project.id)
             progress(1f)
-            Movie(file,false,peak)
+            Movie(file,false,peak,fallback)
         } finally { partial.delete(); receipt.delete() }
     }
 

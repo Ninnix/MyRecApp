@@ -27,6 +27,10 @@ changing the edit or export. Tools with draggable content offer Inspect/Edit;
 Crop uses its Frame/Preview tabs. Playback controls return to Play when a preview
 finishes, including a draft that changes the timeline length.
 
+When you tap **Record** in Projects, the project list stays visible while the
+camera starts. The preview fades in with the first live picture. Back cancels
+the switch while the camera is opening.
+
 ## Work on the timeline
 
 Drag to scrub; pinch to zoom. The scale control offers fixed spans and Whole
@@ -524,8 +528,11 @@ can produce larger files. HDR and explicit Log use linear half-float working
 images. SDR output maps HDR highlights once per source layer; ordinary SDR
 layers retain their brightness. Bounded creative effects use the reference's
 working highlight shoulder. HDR output requires Main10 encoding, a ten-bit EGL
-recording surface and actual ten-bit HDR decoder samples. Unsupported hardware
-reports the missing capability. Source files stay unchanged. Broader HDR
+recording surface and actual ten-bit HDR decoder samples. If the device cannot
+produce HDR, export tries once more in H.264 SDR at the selected size and frame
+rate. The app identifies the SDR movie and leaves the project's HDR choice
+unchanged. Paused SDR retries resume in SDR. Storage errors, cancellation and
+missing originals do not trigger this retry. Source files stay unchanged. Broader HDR
 material and numerical comparisons with iOS remain open.
 
 An unchanged completed movie is reused after checking the edit, output settings,

@@ -23,15 +23,17 @@ import java.util.concurrent.Executors
 import kotlin.math.*
 
 @SuppressLint("MissingPermission")
-class Capture(
+class Capture internal constructor(
     private val activity: MainActivity,
     private val store: ProjectStore,
     private val onClip: (Clip, CaptureReceipt?, Int) -> Unit,
     private val onEdit: () -> Unit,
+    cameras: CameraInventory? = null,
 ) : FrameLayout(activity) {
     private val texture = TextureView(activity)
     private var previewBuffer: Size?=null
     private var firstPreviewPending=true
+    private var previewSince = 0L
     private data class HeldPreview(val frame: Bitmap, val rotation: Int)
     private var heldPreview: HeldPreview? = null
     private var previewRotation = -1
@@ -41,7 +43,7 @@ class Capture(
     internal val holdingPreview get() = heldPreview != null
     private val overlay = CaptureOverlay()
     private val manager = activity.getSystemService(CameraManager::class.java)
-    @Volatile private var inventory = CameraInventory(manager)
+    @Volatile private var inventory = cameras ?: CameraInventory(manager)
     private val cameraInfo get() = inventory.info
     private val cameraPairs get() = inventory.pairs
     private val lenses get() = inventory.lenses
@@ -426,9 +428,11 @@ class Capture(
                 }
 
                 override fun onSurfaceTextureUpdated(s: SurfaceTexture) {
-                    if (firstPreviewPending && s.timestamp>0) {
+                    // A reused TextureView can report the previous session's last buffer on attach.
+                    if (firstPreviewPending && !closed && readyToRecord && s.timestamp >= previewSince) {
                         firstPreviewPending=false
                         overlay.invalidate()
+                        activity.cameraPreviewReady()
                     }
                     if (holdingPreview && s.timestamp >= previewAfter) releaseHeldPreview()
                     previewTimeObserver?.invoke(System.nanoTime())
@@ -440,8 +444,6 @@ class Capture(
         audioManager.registerAudioDeviceCallback(audioDevices, ui)
         audioManager.registerAudioRecordingCallback(recordingCallback, ui)
         displays.registerDisplayListener(displayListener, ui)
-        choosePriority()
-        ui.post(ticker)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -490,20 +492,30 @@ class Capture(
 
     internal fun relayoutTeleprompter() = teleprompter.relayoutSettings()
 
-    fun resumeCamera() {
-        if (closed) refreshCameras()
+    private val resumeAudio = Runnable {
+        if (!closed) {
+            updatePlaybackFocus()
+            val now = System.nanoTime()
+            nextMicrophoneRecovery = now + 1_000_000_000L
+            microphoneRetries = 0
+            checkAudioMode(now)
+            microphoneRoute.retry()
+            startMeter()
+        }
+    }
+
+    internal fun resumeCamera(cameras: CameraInventory? = null) {
+        if (closed) refreshCameras(cameras)
+        if (closed || firstPreviewPending) {
+            firstPreviewPending = true
+            previewSince = System.nanoTime()
+        }
         closed = false
-        updatePlaybackFocus()
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
         updateLight()
-        val now = System.nanoTime()
-        nextAudioModeCheck = now
-        nextMicrophoneRecovery = now + 1_000_000_000L
-        microphoneRetries = 0
-        checkAudioMode(now)
-        microphoneRoute.retry()
-        startMeter()
         if (texture.isAvailable) openDefault()
+        ui.removeCallbacks(resumeAudio)
+        ui.post(resumeAudio)
         ui.removeCallbacks(ticker)
         ui.post(ticker)
     }
@@ -529,9 +541,9 @@ class Capture(
         if (next != null) open(next) else recoverCamera("", 0)
     }
 
-    private fun refreshCameras() {
+    private fun refreshCameras(prepared: CameraInventory? = null) {
         if (opening || outgoing != null || dualCamera != null) return
-        val next = CameraInventory(manager)
+        val next = prepared ?: CameraInventory(manager)
         if (device != null && (cameraId !in next.info || next.info.keys == cameraInfo.keys)) return
         inventory = next
         if (cameraId !in cameraInfo) cameraId = ""
@@ -3352,6 +3364,7 @@ class Capture(
     }
 
     fun suspendCamera() {
+        ui.removeCallbacks(resumeAudio)
         orientationListener.disable()
         physicalRotation=null
         teleprompter.dismissSettings()
@@ -3372,6 +3385,7 @@ class Capture(
     }
 
     fun destroy() {
+        ui.removeCallbacks(resumeAudio)
         orientationListener.disable()
         teleprompter.dismissSettings()
         lightColorPicker?.dismiss()

@@ -59,6 +59,8 @@ class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     internal val remoteEditor by lazy { RemoteEditor(this) }
     private var capture: Capture? = null
+    private var cameraCover: FrameLayout? = null
+    private val cameraTimeout = Runnable { clearCameraCover() }
     @Volatile private var captureMode = false
     @Volatile private var focused = false
     @Volatile internal var lastInteraction=0L
@@ -512,10 +514,26 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun clearCameraCover() {
+        ui.removeCallbacks(cameraTimeout)
+        cameraCover?.let {
+            cameraCover = null
+            it.animate().cancel()
+            root.removeView(it)
+        }
+    }
+
+    internal fun cameraPreviewReady() {
+        val cover = cameraCover ?: return
+        ui.removeCallbacks(cameraTimeout)
+        cover.animate().alpha(0f).setDuration(140).withEndAction {
+            if (cameraCover === cover) clearCameraCover()
+        }.start()
+    }
+
     fun showCapture() {
         remoteEditor.stop()
         playback.pause()
-        panels.close()
         val missing =
             listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO).filter {
                 checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
@@ -524,8 +542,22 @@ class MainActivity : Activity() {
             requestPermissions(missing.toTypedArray(), 10)
             return
         }
+        val cameras = panels.preparedCameras
+        clearCameraCover()
+        val cover = panels.cameraCover()
+        cameraCover = cover
         captureMode = true
         editorView.visibility = View.GONE
+        if (cover == null) startCamera(cameras)
+        else {
+            // Present the tap response before creating the preview surface and starting audio.
+            cover.postOnAnimation {
+                ui.post { if (cameraCover === cover) startCamera(cameras) }
+            }
+        }
+    }
+
+    private fun startCamera(cameras: CameraInventory?) {
         if (capture == null)
             capture =
                 Capture(
@@ -542,14 +574,21 @@ class MainActivity : Activity() {
                         }
                     },
                     ::showEditor,
+                    cameras,
                 )
         if (capture!!.parent == null) root.addView(capture, FrameLayout.LayoutParams(-1, -1))
         capture!!.visibility = View.VISIBLE
-        capture!!.resumeCamera()
+        cameraCover?.let {
+            it.bringToFront()
+            // Uncover recovery controls even if a disconnected camera never returns a frame.
+            ui.postDelayed(cameraTimeout, 2500)
+        }
+        capture!!.resumeCamera(cameras)
         updateBars()
     }
 
     fun showEditor() {
+        clearCameraCover()
         if (capture?.recording != true) recordingAt = null
         captureMode = false
         capture?.visibility = View.GONE
@@ -669,29 +708,32 @@ class MainActivity : Activity() {
         return Project(name = "$date · $time")
     }
 
-    fun newProject() {
+    fun newProject(): Boolean {
         remoteEditor.stop()
         playback.pause()
         if (capture?.recording == true) capture?.stop()
-        if (!saveProject()) return
+        if (!saveProject()) return false
         editor.load(datedProject())
         editorView.bitmap = null
         editorView.invalidate()
+        return true
     }
 
-    fun openProject(project: Project, remote: Boolean = false) {
+    fun openProject(project: Project, remote: Boolean = false): Boolean {
         if (!remote) remoteEditor.stop()
         playback.pause()
-        if (project.id == editor.project.id) { showEditor(); return }
-        if (!saveProject()) return
+        if (project.id == editor.project.id) { showEditor(); return true }
+        if (!saveProject()) return false
         try {
             val saved = store.open(project.id)
             editor.load(saved.project, saved)
             indexOriginals(saved.project.id)
             showEditor()
+            return true
         } catch (e: Exception) {
             android.util.Log.w("MyRec","Cannot open project",e)
             message(e.message ?: "Cannot open project")
+            return false
         }
     }
 
@@ -1766,11 +1808,12 @@ class MainActivity : Activity() {
     private fun movieFinished(uri: Uri, movie: MovieExports.Movie) {
         val file=movie.file
         panels.close(); message("Saved to Movies/MyRec")
+        val title = if (movie.hdrFallback) "Video exported in SDR · H.264" else "Video exported"
         val warning=movie.editedAudioPeak?.let { peak ->
             val db=20*kotlin.math.log10(peak)
-            "Video exported\nEdited audio peaks %.1f dB above full scale".format(db)
+            "$title\nEdited audio peaks %.1f dB above full scale".format(db)
         }
-        choose(warning ?: "Video exported",listOf("Play video","Share video","Save to file","Done")) { action ->
+        choose(warning ?: title,listOf("Play video","Share video","Save to file","Done")) { action ->
             try {
                 when (action) {
                     0 -> startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"video/mp4")
@@ -1867,14 +1910,11 @@ class MainActivity : Activity() {
         if (!canSaveMovie { export(width, height, color, fps) }) return
         val snapshot = editor.project.duplicate()
         exportJob("Exporting", resumable = fps != null) { job ->
-            if (fps == null) movieExports.movie(store,snapshot,width,height,color,cancelled = { job.cancelled },
-                progress = { progress -> ui.post { panels.updateProgress(progress) } },editedAudioPeak={ job.editedAudioPeak }) { target,progress ->
-                job.run(snapshot,target,width,height,color,progress)
-            } else movieExports.resumable(store, snapshot, width, height, color, fps,
+            movieExports.export(store, snapshot, width, height, color, fps,
                 cancelled = { job.cancelled || job.paused }, progress = { value -> ui.post { panels.updateProgress(value) } },
-                editedAudioPeak={ job.editedAudioPeak }
-            ) { target, checkpoint, progress ->
-                job.render(snapshot, target, width, height, color, fps, checkpoint, progress)
+                editedAudioPeak = { job.editedAudioPeak }, retry = ::message
+            ) { target, checkpoint, output, progress ->
+                job.render(snapshot, target, width, height, output, fps ?: snapshot.fps, checkpoint, progress)
             }
         }
     }
@@ -1987,6 +2027,11 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        if (cameraCover != null && capture?.isShown != true) {
+            showEditor()
+            panels.projects()
+        }
+        clearCameraCover()
         remoteEditor.stop()
         voiceDraft?.pause()
         originalReview?.pause()
@@ -2017,15 +2062,18 @@ class MainActivity : Activity() {
                 editorView.invalidate()
             }
             captureMode -> {
+                val opening = cameraCover != null
                 if (capture?.recording == true) capture?.stop()
                 capture?.suspendCamera()
                 showEditor()
+                if (opening) panels.projects()
             }
             else -> panels.projects()
         }
     }
 
     override fun onDestroy() {
+        clearCameraCover()
         remoteEditor.stop()
         voiceDraft?.close()
         originalReview?.dismiss()

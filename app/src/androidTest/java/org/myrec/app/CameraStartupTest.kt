@@ -11,6 +11,130 @@ import org.json.JSONObject
 import java.io.File
 
 object CameraStartupTest {
+    fun entry(a: MainActivity, main: (() -> Unit) -> Unit, test: (String, () -> Unit) -> Unit) {
+        fun record(view: android.view.View): android.view.View? {
+            if (view.contentDescription == "Record" && view.isClickable) return view
+            if (view is android.view.ViewGroup) for (i in 0 until view.childCount)
+                record(view.getChildAt(i))?.let { return it }
+            return null
+        }
+        val trials = org.json.JSONArray()
+        val file = File(a.getExternalFilesDir(null), "camera-entry.json")
+        repeat(4) { trial ->
+            test("Projects to Record opens a live preview, pass ${trial + 1}") {
+                main { a.panels.projects() }
+                Thread.sleep(450)
+                lateinit var camera: Capture
+                val done = java.util.concurrent.CountDownLatch(1)
+                var previous = 0L
+                var gap = 0L
+                var start = 0L
+                var click = 0L
+                var first = 0L
+                var frames = 0
+                var covered = true
+                lateinit var tab: android.view.View
+                var since = 0L
+                var listening = false
+                fun observe(current: Capture) {
+                    camera = current
+                    listening = true
+                    camera.previewTimeObserver = {
+                        val stamp = (camera.getChildAt(0) as TextureView).surfaceTexture?.timestamp ?: 0L
+                        if (camera.readyToRecord && stamp >= since) {
+                            if (first == 0L) first = SystemClock.uptimeMillis() - start
+                            if (++frames >= 7 && !tab.isAttachedToWindow) done.countDown()
+                        }
+                    }
+                }
+                val tick = object : Runnable {
+                    override fun run() {
+                        val now = SystemClock.uptimeMillis()
+                        gap = maxOf(gap, now - previous)
+                        previous = now
+                        if (first == 0L && !tab.isAttachedToWindow) covered = false
+                        if (!listening) (0 until a.root.childCount).map(a.root::getChildAt)
+                            .filterIsInstance<Capture>().firstOrNull { it.isShown }?.let(::observe)
+                        if (done.count != 0L) a.root.postOnAnimation(this)
+                    }
+                }
+                main {
+                    tab = checkNotNull(record(a.root))
+                    since = System.nanoTime()
+                    start = SystemClock.uptimeMillis()
+                    previous = start
+                    a.root.postOnAnimation(tick)
+                    check(tab.performClick())
+                    click = SystemClock.uptimeMillis() - start
+                }
+                try {
+                    check(done.await(10, java.util.concurrent.TimeUnit.SECONDS)) { "Preview timeout: ${a.lastMessage}" }
+                    main {
+                        check(!camera.recording && camera.readyToRecord && covered)
+                        trials.put(JSONObject().put("click_ms", click).put("first_ms", first).put("max_ui_gap_ms", gap))
+                    }
+                    file.writeText(trials.toString())
+                } finally {
+                    main {
+                        a.root.removeCallbacks(tick)
+                        if (listening) {
+                            camera.previewTimeObserver = null
+                            camera.suspendCamera()
+                        }
+                        a.showEditor()
+                    }
+                }
+            }
+        }
+        test("Back during camera startup returns to Projects and ignores late preview callbacks") {
+            main { a.panels.projects() }
+            Thread.sleep(100)
+            main {
+                check(checkNotNull(record(a.root)).performClick())
+                @Suppress("DEPRECATION")
+                a.onBackPressed()
+            }
+            Thread.sleep(750)
+            main {
+                check(record(a.root)?.isShown == true)
+                val camera = (0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<Capture>().single()
+                check(!camera.readyToRecord && !camera.isShown)
+                a.panels.close()
+            }
+        }
+        test("Projects stays opaque until a new camera frame and Back cancels a pending open") {
+            main { a.panels.projects() }
+            Thread.sleep(150)
+            val opening = java.util.concurrent.CountDownLatch(1)
+            main {
+                val camera = (0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<Capture>().single()
+                camera.openDevice = { _, _, _ -> opening.countDown() }
+                check(checkNotNull(record(a.root)).performClick())
+            }
+            check(opening.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            main {
+                val cover = a.root.getChildAt(a.root.childCount - 1) as android.widget.FrameLayout
+                check(cover.alpha == 1f && record(cover) != null)
+                val shade = cover.getChildAt(cover.childCount - 1)
+                check(shade.isShown && shade.isClickable && shade.contentDescription == "Opening camera…")
+                val image = Bitmap.createBitmap(cover.width, cover.height, Bitmap.Config.ARGB_8888)
+                try {
+                    cover.draw(android.graphics.Canvas(image))
+                    File(a.getExternalFilesDir(null), "camera-entry.png").outputStream().use {
+                        image.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                } finally { image.recycle() }
+                @Suppress("DEPRECATION")
+                a.onBackPressed()
+            }
+            Thread.sleep(650)
+            main {
+                check(record(a.root)?.isShown == true)
+                a.panels.close()
+            }
+        }
+    }
+
     // Sample the texture itself so toolbar icons cannot conceal an empty strip.
     private fun edges(texture: TextureView): List<Int> {
         val image=checkNotNull(texture.getBitmap(64,64))

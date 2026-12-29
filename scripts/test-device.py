@@ -26,6 +26,7 @@ suite.add_argument('--hdr-pipeline',action='store_true')
 suite.add_argument('--audio-editing',action='store_true')
 suite.add_argument('--movie-exports',action='store_true')
 suite.add_argument('--export-timing',action='store_true')
+suite.add_argument('--camera-entry',action='store_true')
 suite.add_argument('--transition-parity',action='store_true')
 suite.add_argument('--covers',action='store_true')
 suite.add_argument('--originals',action='store_true')
@@ -133,7 +134,7 @@ if args.tool_workspaces:command+=['-e','suite','tool-workspaces']
 if args.capture_controls:command+=['-e','suite','capture-controls']
 if args.capture_compatibility:command+=['-e','suite','capture-compatibility']
 if args.capture_endurance:command+=['-e','suite','capture-endurance']
-timing=next((name for name in ('export-timing','camera-quality','camera-start','capture-motion','capture-rates','capture-cadence')
+timing=next((name for name in ('export-timing','camera-entry','camera-quality','camera-start','capture-motion','capture-rates','capture-cadence')
              if getattr(args,name.replace('-','_'))),None)
 if timing:command+=['-e','suite',timing]
 if args.zoom_cadence:command+=['-e','suite','zoom-cadence']

@@ -209,6 +209,55 @@ object MovieExportTests {
             val reopened = MovieExports(directory).movie(a.store, project, 160, 90, ExportColor.SDR) { _, _ -> error("An unchanged movie was encoded again") }
             check(reopened.reused && reopened.file == completed.file && reopened.file.readBytes().contentEquals(good.readBytes()))
         }
+        test("an HDR encoder refusal retries once in SDR and resumes only SDR picture sections") {
+            val edit = project.duplicate().apply {
+                clips.first().sourceOut = 5.1
+                movieSettings = MovieSettings(color = ExportColor.HLG)
+            }
+            val owner = MovieExports(File(root, "hdr-retry"))
+            val old = owner.movie(a.store, project, 160, 90, ExportColor.SDR) { file, _ -> good.copyTo(file) }
+            val attempts = mutableListOf<ExportColor>()
+            val notices = mutableListOf<String>()
+            fun export(job: Export, pause: Boolean) = owner.export(a.store, edit, 160, 90, ExportColor.HLG, 30,
+                { job.paused }, { if (pause && it > .62f) job.paused = true }, { job.editedAudioPeak }, { notices.add(it) }
+            ) { file, parts, color, report ->
+                attempts.add(color)
+                if (color == ExportColor.HLG) throw HdrUnavailable("No Main10 encoder")
+                job.render(edit, file, 160, 90, color, 30, parts, report)
+            }
+            check(runCatching { export(Export(a.audioCache), true) }.exceptionOrNull() is InterruptedIOException)
+            val saved = owner.status(a.store, edit, 160, 90, ExportColor.HLG, 30)
+            check(saved.resumingSdr && saved.savedSeconds == 3.0 && saved.movie?.file == old.file)
+            val result = export(Export(a.audioCache), false)
+            check(result.hdrFallback && !old.file.exists() && edit.movieColor() == ExportColor.HLG)
+            check(attempts == listOf(ExportColor.HLG, ExportColor.SDR, ExportColor.SDR))
+            check(notices.size == 2 && notices.all { it.contains("SDR") })
+            val status = owner.status(a.store, edit, 160, 90, ExportColor.HLG, 30)
+            check(!status.current && status.movie?.hdrFallback == true && status.savedSeconds == 0.0)
+            check(export(Export(a.audioCache), false).reused && attempts.last() == ExportColor.HLG)
+        }
+        test("HDR retry handles mislabeled output but respects cancellation, storage failures and explicit SDR") {
+            val owner = MovieExports(File(root, "hdr-verification"))
+            fun attempt(request: ExportColor, fail: () -> Unit): List<ExportColor> {
+                val attempts = mutableListOf<ExportColor>()
+                val movie = owner.export(a.store, project, 160, 90, request, null, { false }, {}, { null }, {}) {
+                    file, _, color, _ ->
+                    attempts.add(color)
+                    fail()
+                    good.copyTo(file)
+                }
+                check(movie.hdrFallback)
+                return attempts
+            }
+            check(attempt(ExportColor.HLG) {} == listOf(ExportColor.HLG, ExportColor.SDR))
+            for (cause in listOf(InterruptedIOException("paused"), java.io.IOException("storage"), IllegalStateException("source"))) {
+                var calls = 0
+                val failed = runCatching { attempt(ExportColor.HLG) { calls++; throw cause } }
+                check(failed.exceptionOrNull() === cause && calls == 1)
+            }
+            var calls = 0
+            check(runCatching { attempt(ExportColor.SDR) { calls++; throw HdrUnavailable("SDR") } }.isFailure && calls == 1)
+        }
         test("pending movie timer counts only complete contiguous pictures with a valid clock") {
             val parts = File(root, "bad-pictures").apply { mkdirs() }
             val saved = MovieCheckpoint(parts, 160, 90, ExportColor.SDR)

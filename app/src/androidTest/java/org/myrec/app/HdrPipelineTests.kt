@@ -281,10 +281,11 @@ object HdrPipelineTests {
                 val clip = ProjectStore.inspect(source).apply { audio = false }
                 val project = Project(width = 640, height = 360, clips = MutableList(
                     kotlin.math.ceil(3.2 / clip.duration).toInt()) { clip.copy(id = uid(), start = it * clip.duration) })
-                val output = MovieExports(File(folder,"exports")).resumable(a.store, project, 640, 360, ExportColor.HLG,
-                    24, { false }, {}) { file, checkpoint, report ->
-                    Export(a.audioCache).render(project, file, 640, 360, ExportColor.HLG, 24, checkpoint, report)
+                val output = MovieExports(File(folder,"exports")).export(a.store, project, 640, 360, ExportColor.HLG,
+                    24, { false }, {}, { null }, { error("Unexpected SDR retry") }) { file, checkpoint, color, report ->
+                    Export(a.audioCache).render(project, file, 640, 360, color, 24, checkpoint, report)
                 }
+                check(!output.hdrFallback)
                 VideoDecoder(output.file.path, linear = true, tenBit = true).use { decoder ->
                     for (time in listOf(0.0, 3.05)) {
                         val bitmap = checkNotNull(decoder.frame(time, 640, 360))

@@ -170,6 +170,7 @@ class DeviceTests : Instrumentation() {
                 suite == "showcase" ||
                 suite == "camera-recovery" ||
                 suite == "camera-start" ||
+                suite == "camera-entry" ||
                 suite == "camera-preview" ||
                 suite == "playback" ||
                 suite == "capture-controls" ||
@@ -2582,6 +2583,7 @@ class DeviceTests : Instrumentation() {
                 PlaybackTest.run(this, a, currentProject, ::onMain, ::test)
             else if (suite == "camera-recovery") CameraPreviewTest.recovery(a, ::onMain, ::test)
             else if (suite == "camera-start") CameraStartupTest.run(a,::onMain,::test)
+            else if (suite == "camera-entry") CameraStartupTest.entry(a,::onMain,::test)
             else if (suite == "camera-preview") CameraPreviewTest.run(this, a, ::onMain, ::test)
             else ReferenceTests.run(this, a, ::onMain, ::test)
             finish(Activity.RESULT_OK, Bundle().apply { putString("stream", report.toString()) })

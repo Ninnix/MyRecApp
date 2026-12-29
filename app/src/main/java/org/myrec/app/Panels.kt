@@ -92,6 +92,8 @@ class Panels(private val a: MainActivity) {
     private var transitionSummary: ((Project, Transition) -> Unit)? = null
     private var refreshTransitionControls: (() -> Unit)? = null
     private var panelClosed: (() -> Unit)? = null
+    internal var preparedCameras: CameraInventory? = null
+        private set
     private var cancelPanel: (() -> Unit)? = null
     private var headerDone: TextView? = null
     private var scopeHeader: TextView? = null
@@ -532,6 +534,7 @@ class Panels(private val a: MainActivity) {
         gradeActions = null; scopeHeader = null
         val cleanup = panelClosed
         panelClosed = null
+        preparedCameras = null
         cancelPanel = null
         headerDone = null
         cleanup?.invoke()
@@ -1297,6 +1300,30 @@ class Panels(private val a: MainActivity) {
         menu.showAsDropDown(anchor,0,px(3f),Gravity.END)
     }
 
+    internal fun cameraCover(): FrameLayout? {
+        val cover = panel?.takeIf { title == "Projects" || title == "Recently deleted" }
+        if (cover != null) panel = null
+        close(false)
+        if (cover == null) return null
+        cover.getChildAt(0).importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        val label = "Opening camera…"
+        val shade = FrameLayout(a).apply {
+            isClickable = true
+            setBackgroundColor(0x66000000)
+            contentDescription = label
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        val progress = row().apply {
+            background = shape(Color.rgb(29,29,31), 14f)
+            pad(this, 12f)
+            add(this, ProgressBar(a, null, android.R.attr.progressBarStyleSmall), 16f, px(16f))
+            add(this, text(label).apply { setPadding(px(8f),0,0,0) }, -2f, -2)
+        }
+        shade.addView(progress, FrameLayout.LayoutParams(-2,-2,Gravity.CENTER))
+        cover.addView(shade, FrameLayout.LayoutParams(-1,-1))
+        return cover
+    }
+
     fun projects(deleted: Boolean = false) {
         a.remoteEditor.stop()
         close(false)
@@ -1388,9 +1415,7 @@ class Panels(private val a: MainActivity) {
         val actions = row()
         actions.addView(
             pill("+ New project", Color.rgb(50, 18, 24), RED) {
-                a.newProject()
-                close(false)
-                a.showCapture()
+                if (a.newProject()) a.showCapture()
             },
             LinearLayout.LayoutParams(px(105f), px(28f)),
         )
@@ -1446,6 +1471,17 @@ class Panels(private val a: MainActivity) {
         val worker=java.util.concurrent.ThreadPoolExecutor(1,1,0L,java.util.concurrent.TimeUnit.MILLISECONDS,
             java.util.concurrent.ArrayBlockingQueue<Runnable>(16),java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy())
         panelClosed={ review?.dismiss(); worker.shutdownNow() }
+        // Read capabilities while the catalogue is visible. Camera and audio stay closed until Record.
+        if (a.checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            worker.execute {
+                val cameras = CameraInventory(a.getSystemService(android.hardware.camera2.CameraManager::class.java))
+                val rear = cameras.facing.entries.firstOrNull {
+                    it.value == android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
+                }
+                if (rear != null) runCatching { cameras.qualities(rear.key, a.captureSettings.getBoolean("captureHdr", false)) }
+                ui.post { if (panel === root && cameras.info.isNotEmpty()) preparedCameras = cameras }
+            }
+        }
         fun card(summary: ProjectCard): View {
             val project=summary.project
             val card =
@@ -1566,9 +1602,7 @@ class Panels(private val a: MainActivity) {
             val buttons = row()
             buttons.addView(
                 pill("Continue recording", Color.rgb(250, 49, 67), Color.WHITE) {
-                    close(false)
-                    a.openProject(project)
-                    a.showCapture()
+                    if (a.openProject(project)) a.showCapture()
                 },
                 LinearLayout.LayoutParams(px(125f), px(42f)),
             )
@@ -1664,10 +1698,8 @@ class Panels(private val a: MainActivity) {
                 LinearLayout.LayoutParams(-1, px(19f)),
             )
             tab.setOnClickListener {
-                if (name != "Projects") {
-                    close(false)
-                    if (name == "Record") a.showCapture() else a.showEditor()
-                }
+                if (name == "Record") a.showCapture()
+                else if (name == "Edit") { close(false); a.showEditor() }
             }
             tabs.addView(tab, LinearLayout.LayoutParams(0, px(59f), 1f))
         }
@@ -5262,10 +5294,11 @@ class Panels(private val a: MainActivity) {
                 format = summary(color)
                 displayOptions()
                 actions.removeAllViews()
-                val paused = status.savedSeconds > 0
+                val paused = status.savedSeconds > 0 || status.resumingSdr
                 status.movie?.let { movie ->
                     add(actions, text(if (status.current) "Exported" else "Previous export", 11f, if (status.current) TEAL else Color.WHITE, true))
-                    if (!status.current) hint(actions, "This movie uses earlier edits or settings. It stays available until the new movie is ready.")
+                    if (movie.hdrFallback) hint(actions, "HDR was unavailable. This movie was exported in SDR · H.264.")
+                    else if (!status.current) hint(actions, "This movie uses earlier edits or settings. It stays available until the new movie is ready.")
                     movie.editedAudioPeak?.let { peak ->
                         hint(actions, "Edited audio peaks %.1f dB above full scale".format(20 * kotlin.math.log10(peak)))
                     }
@@ -5275,13 +5308,14 @@ class Panels(private val a: MainActivity) {
                 }
                 if (paused) {
                     hint(options, "Changing settings starts a fresh export.")
-                    add(footer, text("Export paused", 11f, Color.WHITE, true))
-                    hint(footer, "Video saved through ${timeLabel(status.savedSeconds)}")
+                    add(footer, text(if (status.resumingSdr) "SDR export paused" else "Export paused", 11f, Color.WHITE, true))
+                    if (status.savedSeconds > 0) hint(footer, "Video saved through ${timeLabel(status.savedSeconds)}")
                 }
                 if (!status.current) {
                     footer.visibility = View.VISIBLE
                     footer.setPadding(px(10f), px(6f), px(10f), px(10f))
-                    button(footer, if (paused) "Resume export" else "Export video", Color.WHITE) {
+                    val action = if (paused) "Resume export" else "Export video"
+                    button(footer, action, Color.WHITE) {
                         close()
                         a.export(width, height, color, fps)
                     }.apply {

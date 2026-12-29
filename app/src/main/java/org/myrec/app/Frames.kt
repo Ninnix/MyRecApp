@@ -283,7 +283,10 @@ class Frames(private val cancelled: () -> Boolean = { false }, private val onAna
             }
         if (cancelled()) throw InterruptedIOException("Frame render cancelled")
         check(!rawColor) { "Cannot read unmanaged Log values from this source" }
-        check(!extended || !WorkingColor.hdr(path)) { "Cannot preserve this source's HDR samples with the available decoder" }
+        if (extended && WorkingColor.hdr(path)) {
+            if (tenBit) throw HdrUnavailable("Cannot preserve this source's HDR samples with the available decoder")
+            error("Cannot read this HDR source with the available decoder")
+        }
         return stillFrame(path, time, width, height)?.let { input ->
             if (!extended) input else WorkingColor.bitmap(input.width, input.height).also {
                 Canvas(it).drawBitmap(input, 0f, 0f, null); input.recycle()

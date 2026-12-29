@@ -354,11 +354,12 @@ internal class RemoteEditorApi(private val activity: MainActivity, original: Pro
                 val fps = settings.fps ?: p.fps
                 startJob("export", { export.cancelled = true }) { running ->
                     val color = p.movieColor { closed || export.cancelled }
-                    activity.movieExports.resumable(activity.store, p, w, h, color, fps,
+                    val movie = activity.movieExports.export(activity.store, p, w, h, color, fps,
                         cancelled = { closed || export.cancelled }, progress = { running.progress = it },
-                        editedAudioPeak = { export.editedAudioPeak }) { target, checkpoint, progress ->
-                        export.render(p, target, w, h, color, fps, checkpoint, progress)
+                        editedAudioPeak = { export.editedAudioPeak }, retry = { running.message = it }) { target, checkpoint, output, progress ->
+                        export.render(p, target, w, h, output, fps, checkpoint, progress)
                     }
+                    if (movie.hdrFallback) running.message = "Video exported in SDR · H.264"
                 }
             }
             else -> throw RemoteError(404, "Unknown route.")

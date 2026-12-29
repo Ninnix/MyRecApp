@@ -152,18 +152,22 @@ class Export(private val cache: AudioCache) {
         var origin = 0L
         var track = -1
         val info = MediaCodec.BufferInfo()
+        fun encoderFailure(message: String): Nothing {
+            if (hdr) throw HdrUnavailable(message)
+            error(message)
+        }
         fun write(output: ByteBuffer) {
-            check(written <= range.last) { "Too many encoded frames" }
+            if (written > range.last) encoderFailure("Too many encoded frames")
             if (checkpoint != null) {
                 if (written == range.first) origin = info.presentationTimeUs
                 val expected = (written - range.first) * 1_000_000L / fps
-                check(abs(info.presentationTimeUs - origin - expected) < 500) { "The video encoder skipped or reordered frames" }
+                if (abs(info.presentationTimeUs - origin - expected) >= 500) encoderFailure("The video encoder skipped or reordered frames")
                 info.presentationTimeUs = (written - start) * 1_000_000L / fps
             }
             if (written == start) {
                 if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME == 0) {
                     if (start != range.first) throw MissingSyncFrame()
-                    error("The encoder did not produce a seekable first frame")
+                    encoderFailure("The encoder did not produce a seekable first frame")
                 }
                 temporary = checkpoint?.temporary(start, min(start + step, range.last + 1))
                 val part = MediaMuxer((temporary ?: target).absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -183,10 +187,10 @@ class Export(private val cache: AudioCache) {
                 val index = codec.dequeueOutputBuffer(info, if (eos) 10000 else 0)
                 if (index == MediaCodec.INFO_TRY_AGAIN_LATER) {
                     if (!eos) return
-                    check(++idle < 3000) { "The video encoder timed out" }
+                    if (++idle >= 3000) encoderFailure("The video encoder timed out")
                     continue
                 }
-                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) check(muxer == null)
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED && muxer != null) encoderFailure("The video encoder changed format")
                 if (index >= 0) {
                     val done = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     try {
@@ -211,12 +215,19 @@ class Export(private val cache: AudioCache) {
                 drain(false)
                 val bitmap = frames.render(project, startTime + i.toDouble() / fps, width, height, keepLinear = hdr, frameRate = fps)
                 try { egl.draw(bitmap, (i - range.first) * 1_000_000_000L / fps) }
+                catch (e: IllegalStateException) {
+                    if (hdr) throw HdrUnavailable("Cannot submit a ten-bit HDR frame", e)
+                    throw e
+                }
                 finally { bitmap.recycle() }
                 progress(i + 1)
             }
             codec.signalEndOfInputStream()
             drain(true)
-            check(written == range.last + 1) { "The video encoder dropped frames" }
+            if (written != range.last + 1) encoderFailure("The video encoder dropped frames")
+        } catch (e: MediaCodec.CodecException) {
+            if (hdr) throw HdrUnavailable("The HDR video encoder stopped", e)
+            throw e
         } finally {
             try {
                 codec.stop()
@@ -267,8 +278,8 @@ class Export(private val cache: AudioCache) {
                 try { egl?.close() } finally { surface?.release(); codec?.release() }
             }
         }
-        error(if (hdr) "This device cannot start a HEVC Main10 HLG encoder for this size and frame rate: ${failure?.message.orEmpty()}"
-            else "This device cannot encode this size and frame rate: ${failure?.message.orEmpty()}")
+        if (hdr) throw HdrUnavailable("This device cannot start a HEVC Main10 HLG encoder for this size and frame rate: ${failure?.message.orEmpty()}", failure)
+        error("This device cannot encode this size and frame rate: ${failure?.message.orEmpty()}")
     }
 
     private fun encodeAudio(project: Project, target: File, start: Double, duration: Double, progress: (Float) -> Unit): Double? {
