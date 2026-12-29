@@ -3,12 +3,22 @@
 The first action row is Start, Split, Tools, Export. Start marks a range; after
 marking it becomes End, then Move end.
 
-Tap the preview or Play to start and pause. Double-tap Play to audition around
-the cursor. Tap the arrows next to Play to move between edits or hold one to
-skip plain cuts and go to the next or previous effect change. The outer
-buttons jump between bookmarks. Tap the speed at the lower left of the
+Tap the preview or Play to start and pause. Double-tap Play for Quick review.
+It plays one second on each side of the playhead at normal speed and returns
+to the first tap. With a marked range, it plays the proposed cut as if you had
+pressed Delete. Pausing also returns to the original position. The range,
+chosen playback speed and undo history stay intact.
+
+Tap the arrows next to Play to move between edits or hold one to skip plain
+cuts and go to the next or previous effect change. The outer buttons jump
+between bookmarks. Tap the speed at the lower left of the
 preview to review at 1×, 1.5×, 2×, 2.5× or 3×. You can change speed while
 playing. This leaves the edit and export speed unchanged.
+
+In full preview, drag the position slider to pause and seek. Tap the bookmark
+icon to add a mark or choose one from the list. The controls hide after 2.5
+seconds of playback. Tap the picture to pause and show them again. Tap Done
+to return to the timeline.
 
 Pinch the preview continuously from 1× to 8× to inspect it, then drag to pan.
 Tap the inward arrows at the lower right to fit the picture again at the
@@ -71,7 +81,8 @@ take. Done inserts independent sound at the original playhead as one undoable
 edit. Start over and Cancel confirm before discarding recorded audio. Backgrounding
 or losing the selected microphone pauses recording. Original takes remain in the
 project when either insertion is undone, and completed recordings can recover
-after interruption before saving the edit.
+after interruption before saving the edit. If the timeline changed before
+recovery, look in Originals for the recording. The newer edit stays intact.
 
 Yellow flags are recording marks. Use bookmark navigation to jump between them.
 They follow the source through splits, moves, copies, and speed changes.

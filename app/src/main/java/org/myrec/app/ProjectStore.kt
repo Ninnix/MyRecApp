@@ -343,6 +343,13 @@ class ProjectStore(val root: File) {
         return File(media, receipt.filename)
     }
 
+    private fun insertionRevision(project: Project): String {
+        val edit = encode(project)
+        edit.remove("name")
+        edit.remove("movieSettings")
+        return sha(edit.toString().toByteArray(Charsets.UTF_8))
+    }
+
     fun beginCapture(project: Project, file: File, effects: List<Effect>, insertion: Double? = null,
                      layer: Boolean = false, atSite: Boolean = false): CaptureReceipt {
         require(file.parentFile?.canonicalFile == media.canonicalFile)
@@ -351,7 +358,11 @@ class ProjectStore(val root: File) {
         val receipt = CaptureReceipt(uid(), project.id, file.name, insertion, layer, atSite)
         val o = JSONObject().apply {
             put("version", if (insertion == null) 1 else 2); put("id", receipt.id); put("project", receipt.project)
-            insertion?.let { put("insertion", it); put("layer", layer) }
+            insertion?.let {
+                put("insertion", it)
+                put("layer", layer)
+                put("revision", insertionRevision(project))
+            }
             if (atSite) put("atSite", true)
             put("filename", receipt.filename); put("complete", false)
             put("recipe", clips(listOf(Clip(id = receipt.id, path = file.absolutePath,
@@ -448,13 +459,23 @@ class ProjectStore(val root: File) {
                     source.effects.addAll(it.effects.map { fx -> fx.copyEffect() })
                     source.marks.addAll(it.marks.filter { mark -> mark < source.sourceOut })
                 }
-                val editor = Editor(saved.project).apply { load(saved.project, saved) }
-                if (receipt.insertion == null) editor.appendRecording(source)
-                else receipt.insert(editor, source)
-                save(editor, false)
+                // A recovered recording belongs to the revision that requested it.
+                // A later edit may have closed the gap or intentionally removed footage.
+                val changed = receipt.insertion != null && o.has("revision") &&
+                    o.optString("revision") != insertionRevision(saved.project)
+                if (changed) {
+                    save(saved.copy(originals = saved.originals + source), false)
+                } else {
+                    val editor = Editor(saved.project).apply { load(saved.project, saved) }
+                    if (receipt.insertion == null) editor.appendRecording(source)
+                    else receipt.insert(editor, source)
+                    save(editor, false)
+                }
                 if (acknowledgeCapture(receipt)) CaptureSamples.clean(file)
                 recovered++
-                problems[receipt.project] = "Recovered an interrupted take in ${editor.project.name}."
+                problems[receipt.project] = if (changed)
+                    "The timeline changed. Recovered an interrupted recording in Originals for ${saved.project.name}."
+                else "Recovered an interrupted take in ${saved.project.name}."
             } catch (e: Exception) {
                 problems["take:${entry.name}"] = "An unfinished recording was kept for recovery: ${e.message}"
             }

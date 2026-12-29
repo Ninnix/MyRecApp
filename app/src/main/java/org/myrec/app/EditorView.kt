@@ -36,13 +36,39 @@ class EditorView(
             if (value==field) return
             field=value
             updateFrameRate()
+            if (fullscreen) showFullControls()
         }
     var fullscreen = false
+        set(value) {
+            if (value == field) return
+            field = value
+            speedsOpen = false
+            lastPlayTap = 0L
+            fullScrub = null
+            showFullControls()
+        }
+    private var fullControls = true
+    private var fullScrub: RectF? = null
+    private val hideFullControls = Runnable {
+        if (fullscreen && playing && !speedsOpen && fullScrub == null) {
+            fullControls = false
+            invalidate()
+        }
+    }
+
+    private fun showFullControls() {
+        removeCallbacks(hideFullControls)
+        fullControls = true
+        if (fullscreen && playing && !context.getSystemService(android.view.accessibility.AccessibilityManager::class.java).isTouchExplorationEnabled)
+            postDelayed(hideFullControls, 2500)
+        invalidate()
+    }
     internal var remoteEditingConnected = false
         set(value) { field = value; invalidate() }
     val inspection = PreviewViewport()
     var onInspection: (Float) -> Unit = {}
     var onReviewSpeed: (Float) -> Unit = {}
+    var onQuickReview: (Double) -> Unit = {}
     private val reviewSpeeds = floatArrayOf(1f, 1.5f, 2f, 2.5f, 3f)
     private var speedsOpen = false
     private val openSpeeds = android.animation.ValueAnimator.ofFloat(0f, 1f).apply {
@@ -74,10 +100,10 @@ class EditorView(
     private var laneScrollMax = 0f
     private var downLaneScroll = 0f
     private var longPressed = false
-    private var heldArrow: String? = null
+    private var pressedTransport: Pair<RectF, String>? = null
     private val longPress = Runnable {
         val clip = gestureClip
-        val change = heldArrow
+        val change = pressedTransport?.second
         val chip = hits.lastOrNull { (r,id) -> id.startsWith("effect:") && r.contains(downX,downY) }
         if (!moved && change != null) {
             longPressed = true
@@ -171,6 +197,8 @@ class EditorView(
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(hideFullControls)
+        removeCallbacks(longPress)
         finishGain(false)
         super.onDetachedFromWindow()
     }
@@ -194,6 +222,7 @@ class EditorView(
     private var audioGesture = false
     private var rangeHandle = 0
     private var lastPlayTap = 0L
+    private var playTapAnchor = 0.0
     private var gestureClip: Clip? = null
     private val red = Color.rgb(255, 55, 74)
     private val grey = Color.rgb(130, 130, 134)
@@ -254,6 +283,7 @@ class EditorView(
     }
 
     private fun activate(id: String) {
+        lastPlayTap = 0L
         when {
             id.startsWith("insert:") -> {
                 val edge = id.substringAfter(':').toDouble()
@@ -586,7 +616,7 @@ class EditorView(
             oy = safe.top/unit-40f
         }
         previewBounds = when {
-            fullscreen -> RectF(0f, 0f, bw, bh - 38)
+            fullscreen -> RectF(-ox, -oy, width / unit - ox, height / unit - oy)
             landscape -> RectF(46f, 0f, 309f, 127f)
             else -> RectF(0f, 74f, 294f, 350f)
         }
@@ -617,11 +647,7 @@ class EditorView(
             index.beginFilmstrip()
             index.endFilmstrip()
             drawPreview(canvas, previewBounds, surface != null)
-            rect(canvas, RectF(0f, bh - 38, bw, bh), Color.rgb(15, 15, 16))
-            transport(canvas, RectF(12f, bh - 36, bw - 12, bh - 2))
-            text(canvas, "Done", bw - 10, 20f, 10f, Color.WHITE, Paint.Align.RIGHT)
-            hit(RectF(bw - 60, 0f, bw, 35f), "fullscreen")
-            remoteEditingBadge(canvas, RectF(12f, 6f, 102f, 36f))
+            if (fullControls) drawFullControls(canvas)
             canvas.restore()
             return
         }
@@ -754,9 +780,11 @@ class EditorView(
             c.drawBitmap(b, null, pictureBounds(b.width, b.height), p)
             c.restore()
         }
-        drawReviewSpeed(c, r)
-        if (inspection.zoom > 1.001f) {
-            val reset = RectF(r.right - 42, r.bottom - 42, r.right - 6, r.bottom - 6)
+        if (!fullscreen) drawReviewSpeed(c, r)
+        if (inspection.zoom > 1.001f && (!fullscreen || fullControls)) {
+            val right = if (fullscreen) bw - 6 else r.right - 6
+            val bottom = if (fullscreen) bh - 84 else r.bottom - 6
+            val reset = RectF(right - 36, bottom - 36, right, bottom)
             rect(c, reset, Color.argb(179, 0, 0, 0), 18f)
             icon(c, "resetPreviewZoom", reset.centerX(), reset.centerY(), 14f)
             hit(reset, "resetPreviewZoom")
@@ -789,9 +817,34 @@ class EditorView(
         }
     }
 
+    private fun drawFullControls(c: Canvas) {
+        val r = previewBounds
+        val safe = SafeArea.insets(this)
+        val left = max(0f, r.left + safe.left / unit)
+        val right = min(bw, r.right - safe.right / unit)
+        val top = max(0f, r.top + safe.top / unit)
+        val bottom = min(bh, r.bottom - safe.bottom / unit)
+        rect(c, RectF(r.left, r.top, r.right, top + 44), Color.argb(140, 0, 0, 0))
+        drawReviewSpeed(c, RectF(left + 6, top, right, top + 44))
+        text(c, "Done", right - 12, top + 26, 12f, Color.WHITE, Paint.Align.RIGHT, true)
+        hit(RectF(right - 60, top, right, top + 44), "fullscreen")
+        if (!speedsOpen) remoteEditingBadge(c, RectF(left + 56, top + 7, left + 146, top + 37))
+
+        rect(c, RectF(r.left, bottom - 74, r.right, r.bottom), Color.argb(179, 0, 0, 0))
+        val bar = RectF(left + 16, bottom - 74, right - 16, bottom - 42)
+        val y = bar.centerY()
+        val duration = editor.project.duration
+        val x = bar.left + bar.width() * (editor.cursor / max(.001, duration)).toFloat().coerceIn(0f, 1f)
+        rect(c, RectF(bar.left, y - 1.5f, bar.right, y + 1.5f), Color.argb(95, 255, 255, 255), 2f)
+        rect(c, RectF(bar.left, y - 1.5f, x, y + 1.5f), Color.WHITE, 2f)
+        c.drawCircle(x, y, if (fullScrub == null) 7f else 9f, p)
+        if (duration > 0) hit(bar, "fullPosition")
+        transport(c, RectF(left + 12, bottom - 42, right - 12, bottom - 8))
+    }
+
     private fun transport(c: Canvas, r: RectF) {
         val y = r.centerY()
-        var left = r.centerX() - 81.5f
+        var left = r.centerX() - if (fullscreen) 70f else 81.5f
         fun control(id: String, size: Float, width: Float = 32f) {
             icon(c, if (id == "play" && playing) "pause" else id, left + width / 2, y, size)
             hit(RectF(left, r.top, left + width, r.bottom), id)
@@ -803,7 +856,10 @@ class EditorView(
         control("next", 10.5f)
         control("forwardPoint", 12.5f)
         text(c, timeLabel(editor.cursor), r.left, y + 3f, 9f)
-        text(c, timeLabel(editor.project.duration), r.right, y + 3f, 9f, grey, Paint.Align.RIGHT)
+        if (fullscreen) {
+            icon(c, "bookmark", r.right - 12, y, 13f)
+            hit(RectF(r.right - 28, r.top, r.right + 4, r.bottom), "bookmarks")
+        } else text(c, timeLabel(editor.project.duration), r.right, y + 3f, 9f, grey, Paint.Align.RIGHT)
     }
 
     private fun controls(c: Canvas, x: Float, y: Float, w: Float) {
@@ -1368,9 +1424,29 @@ class EditorView(
         val x = event.x / unit - ox
         val y = event.y / unit - oy
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            previewGesture = previewBounds.contains(x, y)
-            previewControl = if (previewGesture)
-                hits.lastOrNull { (r, id) -> id != "preview" && r.contains(x, y) }?.second else null
+            val target = hits.lastOrNull { it.first.contains(x, y) }
+            pressedTransport = when (target?.second) {
+                "play", "previous", "next", "previousMark", "forwardPoint", "bookmarks" -> target
+                else -> null
+            }
+            if (target?.second != "play") lastPlayTap = 0L
+            // A tap on the picture must not release on a button that appeared beneath it.
+            if (fullscreen && fullControls) showFullControls()
+            fullScrub = target?.takeIf { it.second == "fullPosition" }?.first
+            previewGesture = pressedTransport == null && previewBounds.contains(x, y)
+            previewControl = if (previewGesture && target?.second != "preview") target?.second else null
+        }
+        fullScrub?.let { bar ->
+            val position = ((x - bar.left) / bar.width()).coerceIn(0f, 1f) * editor.project.duration
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> onScrub(position)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    fullScrub = null
+                    seek(if (event.actionMasked == MotionEvent.ACTION_UP) position else editor.cursor)
+                }
+            }
+            invalidate()
+            return true
         }
         // A finger resting on a button must never drag the zoomed picture.
         previewControl?.let { id ->
@@ -1383,7 +1459,7 @@ class EditorView(
             }
             return true
         }
-        if (previewGesture) previewPinch.event(event) else pinch.onTouchEvent(event)
+        if (previewGesture) previewPinch.event(event) else if (!fullscreen) pinch.onTouchEvent(event)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 panAnchored = true
@@ -1402,10 +1478,8 @@ class EditorView(
                 downLaneScroll = laneScroll
                 longPressed = false
                 removeCallbacks(longPress)
-                heldArrow = hits.lastOrNull { (rect, id) ->
-                    (id == "previous" || id == "next") && rect.contains(x, y)
-                }?.second
-                if (heldArrow != null) postDelayed(longPress, 450)
+                val control = pressedTransport?.second
+                if (control == "previous" || control == "next") postDelayed(longPress, 450)
                 else if (!moving && (chipBounds.contains(x,y) || timeline.contains(x,y) || previewGesture))
                     postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                 rangeHandle = 0
@@ -1419,6 +1493,10 @@ class EditorView(
             }
             MotionEvent.ACTION_MOVE -> {
                 if ((!previewGesture && pinch.isInProgress) || event.pointerCount > 1) return true
+                pressedTransport?.let { (button, _) ->
+                    if (!button.contains(x, y)) { moved = true; removeCallbacks(longPress) }
+                    return true
+                }
                 if (previewGesture && inspection.zoom > 1.001f) {
                     if (panAnchored) inspection.pan(x - panX, y - panY)
                     panAnchored = true; panX = x; panY = y
@@ -1491,15 +1569,19 @@ class EditorView(
                     return true
                 }
                 if (moved) return true
-                val hit = hits.lastOrNull { it.first.contains(x, y) }?.second
+                val hit = pressedTransport?.let { (button, id) ->
+                    if (!button.contains(x, y)) return true
+                    id
+                } ?: hits.lastOrNull { it.first.contains(x, y) }?.second
                 if (hit != null) {
-                    if (hit == "play") {
-                        if (event.eventTime - lastPlayTap < 300) {
-                            action("audition")
+                    if (hit == "play" && !fullscreen) {
+                        if (lastPlayTap != 0L && event.eventTime - lastPlayTap < 270) {
                             lastPlayTap = 0
+                            onQuickReview(playTapAnchor)
                         } else {
+                            lastPlayTap = if (playing) 0L else event.eventTime
+                            playTapAnchor = editor.cursor
                             action("play")
-                            lastPlayTap = event.eventTime
                         }
                     } else activate(hit)
                 } else if (timeline.contains(x, y)) {
@@ -1564,6 +1646,7 @@ class EditorView(
     }
 
     fun resetScroll() {
+        lastPlayTap = 0L
         speedsOpen = false
         slotProject = null
         invalidate()
@@ -1591,6 +1674,7 @@ class EditorView(
             "forwardPoint" -> "Next bookmark"
             "addMedia" -> "Add media at the playhead"
             "fullscreen" -> if (fullscreen) "Exit full preview" else "Full preview"
+            "bookmarks" -> "Bookmarks"
             "playbackSpeed" -> "Review speed"
             "resetPreviewZoom" -> "Reset preview zoom"
             "snap" -> "Snap to cuts"
@@ -1607,12 +1691,19 @@ class EditorView(
                 "preview" -> "${inspection.zoom}×"
                 else -> null
             }
-            if (id.startsWith("insert:")) {
+            if (id == "fullPosition") {
+                add(EditorAccessibility.Item(id, "Full preview position", box, timeLabel(editor.cursor),
+                    range = 0f..editor.project.duration.toFloat(), progress = editor.cursor.toFloat(),
+                    adjust = { onScrub(it.toDouble()); seek(it.toDouble()) }))
+            } else if (id.startsWith("insert:")) {
                 val time = id.substringAfter(':').toDouble()
                 add(EditorAccessibility.Item(id, "Insert video at ${timeLabel(time)}", box, click = { activate(id) }))
             } else if (id == "previous" || id == "next") {
                 add(EditorAccessibility.Item("control:$id", label(id), box, "Hold to skip cuts",
                     click = { activate(id) }, longClick = { activate("${id}Effect") }))
+            } else if (id == "play" && !fullscreen) {
+                add(EditorAccessibility.Item("control:$id", label(id), box, "Hold for Quick review",
+                    click = { activate(id) }, longClick = { action("audition") }))
             } else add(EditorAccessibility.Item("control:$id", label(id), box, value, click = { activate(id) }))
         }
         if (fullscreen || timeline.isEmpty) return@buildList

@@ -64,6 +64,10 @@ class Playback(
     private var baseTime = 0.0
     private var baseClock = 0L
     private var until = Double.MAX_VALUE
+    internal var review: QuickReview? = null
+        private set
+    private val currentProject get() = review?.cut ?: previewProject ?: editor.project
+    private val playbackRate get() = if (review != null) 1f else editor.playbackRate
     private var track: AudioTrack? = null
     @Volatile private var activeMixer: AudioMixer? = null
     var previewProject: Project? = null
@@ -106,23 +110,28 @@ class Playback(
     private val tick = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!playing) return
-            val project = previewProject ?: editor.project
+            val project = currentProject
             val elapsed = (frameTimeNanos - baseClock).coerceAtLeast(0)
-            editor.cursor = baseTime + elapsed / 1e9 * editor.playbackRate
+            val time = baseTime + elapsed / 1e9 * playbackRate
             val end = min(until, project.duration)
-            if (editor.cursor >= end) {
+            if (time >= end) {
+                if (review != null) {
+                    pause()
+                    return
+                }
                 editor.cursor = end
                 pause()
                 refresh()
                 return
             }
+            editor.cursor = review?.playhead(time) ?: time
             // Let the playhead follow the display. Decode once per project frame,
             // skipping expired slots when the renderer falls behind.
             val rate = project.fps.coerceIn(1,60)
             val slot = elapsed * rate / 1_000_000_000L
             if (slot >= nextVideoFrame) {
                 nextVideoFrame = slot + 1
-                val position=baseTime + slot.toDouble()/rate * editor.playbackRate
+                val position=baseTime + slot.toDouble()/rate * playbackRate
                 val ticket=generation
                 ui.post {
                     if (ticket==generation && playing && !closed) enqueue(project,position)
@@ -133,7 +142,7 @@ class Playback(
         }
     }
 
-    fun refresh(project: Project = previewProject ?: editor.project) {
+    fun refresh(project: Project = currentProject) {
         videoSnapshot = null
         enqueue(project, editor.cursor)
     }
@@ -153,7 +162,7 @@ class Playback(
             pendingRender = project to position
             return
         }
-        val snapshot = if ((playing || scrubbing) && project === (previewProject ?: editor.project))
+        val snapshot = if ((playing || scrubbing) && project === currentProject)
             videoSnapshot ?: project.duplicate().also { videoSnapshot = it }
         else project.duplicate()
         rendering = true
@@ -167,7 +176,7 @@ class Playback(
         val live=playing
         val dragging=scrubbing
         val ticket=generation
-        val clip=if (live && previewProject==null && project===editor.project &&
+        val clip=if (live && previewProject==null && project===currentProject &&
             snapshot.transitions.none { position>=it.begin && position<=it.end } && snapshot.subtitleCues(position).isEmpty())
             snapshot.active(position).singleOrNull()?.takeIf { !it.photo && it.frozen==null && it.rate==1.0 && it.pauses==null }
             else null
@@ -263,7 +272,7 @@ class Playback(
     fun setReviewSpeed(speed: Float) {
         if (speed == editor.playbackRate) return
         editor.playbackRate = speed
-        if (!playing) return
+        if (!playing || review != null) return
         val output = track
         if (output == null) {
             play(until)
@@ -281,15 +290,32 @@ class Playback(
 
     fun play(end: Double = editor.project.duration) {
         pause()
-        val snapshot = (previewProject ?: editor.project).duplicate()
+        startPlayback(end)
+    }
+
+    fun audition(at: Double = review?.anchor ?: editor.cursor) {
+        pause()
+        editor.cursor = at.coerceIn(0.0, editor.project.duration)
+        val plan = editor.quickReview(editor.cursor)
+        if (plan == null) {
+            refresh()
+            return
+        }
+        review = plan
+        editor.cursor = plan.start
+        startPlayback(plan.end)
+    }
+
+    private fun startPlayback(end: Double) {
+        val snapshot = currentProject.duplicate()
         if (snapshot.duration <= 0) return
         cancelPreparation()
         val limit = min(end, snapshot.duration)
-        if (editor.cursor >= limit - 0.01) editor.cursor = 0.0
+        if (review == null && editor.cursor >= limit - 0.01) editor.cursor = 0.0
         val ticket = ++generation
         playbackEdge=768; slowFrames=0
         val start = editor.cursor
-        val speed = editor.playbackRate
+        val speed = playbackRate
         until = limit
         baseTime = start
         nextVideoFrame = 0
@@ -375,13 +401,13 @@ class Playback(
         }
     }
 
-    fun audition() {
-        val point = editor.cursor
-        editor.cursor = max(0.0, point - 2)
-        play(min(editor.project.duration, point + 2))
-    }
-
     fun pause() {
+        val restore = review
+        if (restore != null) {
+            review = null
+            editor.cursor = restore.anchor.coerceAtMost(editor.project.duration)
+            cancelPreparation()
+        }
         val restoreDetail = playing && inspectionZoom > 1f
         ui.removeCallbacks(settle)
         scrubClip = null
@@ -400,7 +426,7 @@ class Playback(
             track?.flush()
         } catch (_: Exception) {}
         track = null
-        if ((directRequested || restoreDetail) && !closed) {
+        if ((directRequested || restoreDetail || restore != null) && !closed) {
             directRequested=false
             refresh()
         }
@@ -408,7 +434,7 @@ class Playback(
     }
 
     fun seek(t: Double) {
-        val resume = if (playing) until else resumeAfterScrub
+        val resume = if (playing && review == null) until else resumeAfterScrub
         pause()
         cancelPreparation()
         editor.cursor = t.coerceIn(0.0, editor.project.duration)
@@ -454,9 +480,9 @@ class Playback(
         return true
     }
 
-    fun scrub(t: Double) {
+    fun scrub(t: Double, resumePlayback: Boolean = true) {
         if (!scrubbing) {
-            val resume = until.takeIf { playing }
+            val resume = until.takeIf { resumePlayback && playing && review == null }
             pause()
             cancelPreparation()
             scrubbing = true

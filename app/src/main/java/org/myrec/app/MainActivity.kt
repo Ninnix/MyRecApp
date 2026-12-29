@@ -241,8 +241,9 @@ class MainActivity : Activity() {
                 mediaIndex = mediaIndex,
             )
         panels = Panels(this)
-        editorView.onScrub = playback::scrub
+        editorView.onScrub = { playback.scrub(it, resumePlayback = !editorView.fullscreen) }
         editorView.onReviewSpeed = playback::setReviewSpeed
+        editorView.onQuickReview = playback::audition
         editorView.onInsert = ::addMedia
         editorView.onGainPreview = { playback.previewProject = it }
         editorView.onInspection = { if (!panels.isOpen) playback.inspect(it) }
@@ -271,6 +272,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshEditor() {
+        if (playback.review != null) playback.pause()
         if (displayedProject != editor.project.id) {
             editorView.bitmap = null
             displayedProject = editor.project.id
@@ -327,17 +329,24 @@ class MainActivity : Activity() {
                 editor.jump(id.startsWith("next"), id.endsWith("Effect"))
                 playback.seek(editor.cursor)
             }
-            "backPoint", "previousMark" -> {
-                val t = (if (id == "previousMark")
-                    editor.project.markers().lastOrNull { it < editor.cursor - .01 } else null)
-                    ?: editorView.previousPosition ?: 0.0
+            "backPoint" -> {
+                val t = editorView.previousPosition ?: 0.0
                 editorView.previousPosition = editor.cursor
                 playback.seek(t)
             }
-            "forwardPoint" -> {
-                editorView.previousPosition = editor.cursor
-                playback.seek(editor.project.markers().firstOrNull { it > editor.cursor + .01 }
-                    ?: editor.project.duration)
+            "previousMark", "forwardPoint" -> {
+                val marks = editor.project.markers()
+                if (marks.isEmpty()) panels.bookmarks()
+                else {
+                    val at = playback.review?.anchor ?: editor.cursor
+                    val target = if (id == "previousMark") marks.lastOrNull { it < at - .02 }
+                        else marks.firstOrNull { it > at + .02 }
+                    if (target != null) {
+                        playback.pause()
+                        editorView.previousPosition = at
+                        playback.seek(target)
+                    }
+                }
             }
             "split" -> {
                 playback.pause()
@@ -435,6 +444,7 @@ class MainActivity : Activity() {
                     editorView.invalidate()
                 }
             "fullscreen" -> {
+                if (playback.review != null) playback.pause()
                 editorView.fullscreen = !editorView.fullscreen
                 editorView.invalidate()
             }

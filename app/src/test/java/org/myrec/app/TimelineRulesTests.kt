@@ -8,6 +8,62 @@ object TimelineRulesTests {
         fun sequence() = Editor(Project(clips = (0..3).map {
             Clip(path = "$it.mp4", sourceOut = 2.0, start = it * 2.0)
         }.toMutableList()))
+        test("quick review clamps its one-second handles to the edit and returns to the first tap") {
+            val editor = sequence()
+            check(editor.quickReview(.25) == QuickReview(.25, 0.0, 1.25))
+            check(editor.quickReview(8.0) == QuickReview(8.0, 7.0, 8.0))
+            check(Editor().quickReview(0.0) == null)
+            editor.range = 0.0..8.0
+            check(editor.quickReview(4.0) == null)
+            check(editor.range == 0.0..8.0 && !editor.canUndo)
+        }
+        test("cut preview joins the same frames as Delete without writing or consuming Redo") {
+            val e = sequence()
+            e.cursor = 3.0
+            e.split()
+            e.undo()
+            e.range = 1.25..4.5
+            e.cursor = 4.5
+            val before = e.project.duplicate()
+            e.onChange = { error("Preview saved the edit") }
+            val plan = e.quickReview(e.cursor)!!
+            val draft = plan.cut!!
+            near(plan.start, .25)
+            near(plan.end, 2.25)
+            near(plan.playhead(1.24), 1.24)
+            near(plan.playhead(1.25), 4.5)
+            check(e.canRedo && !e.canUndo && e.project == before && e.range == 1.25..4.5)
+            e.onChange = {}
+            e.deleteSelection()
+            for (at in listOf(.25, 1.24, 1.25, 1.3, 2.2, 4.0)) {
+                val a = draft.active(at).single()
+                val b = e.project.active(at).single()
+                check(a.path == b.path)
+                near(a.sourceTime(at), b.sourceTime(at))
+            }
+        }
+        test("cut preview with independent audio keeps the original clock when the edit does not shrink") {
+            val e = sequence()
+            e.project.clips.add(Clip(path = "voice", sourceOut = 9.0, video = false, linked = false))
+            e.range = 2.0..4.0
+            val plan = e.quickReview(3.0)!!
+            near(plan.cut!!.duration, 9.0)
+            near(plan.playhead(2.2), 2.2)
+            check(plan.cut.active(2.2).single().path == "2.mp4")
+        }
+        test("indexed recording groups match linked selection across manual and original links") {
+            val e = sequence()
+            val clips = e.project.clips
+            val sound = clips.first().copy(id = uid(), video = false, link = "pair")
+            clips.first().audio = false
+            clips[1].link = "pair"
+            clips.add(sound)
+            clips.add(sound.copy(id = uid(), link = null, linked = false))
+            clips.add(sound.copy(id = uid(), link = null, sourceOut = 1.0))
+            val groups = TimelineRules.groups(e.project)
+            check(groups.first().size == 3)
+            for (clip in clips) check(groups.single { clip.id in it } == TimelineMove.linked(e.project, setOf(clip.id)))
+        }
         test("playback timing follows in-place speed changes without rebuilding unchanged spans") {
             val clip = Clip(path = "clip", sourceOut = 4.0)
             val fx = Effect(kind = "Step Printing").apply { setNumber("speed", .5f) }

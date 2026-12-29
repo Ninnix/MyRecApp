@@ -328,12 +328,41 @@ object DurabilityTests {
                 check(recovery.recoverCaptures() == 0)
             }
         }
+        test("a stale insertion recovers into Originals once and keeps the newer edit and Redo") {
+            for (voice in listOf(false, true)) {
+                val first = source("before-change-$voice.mp4")
+                val e = Editor(Project(clips = mutableListOf(first)))
+                store.save(e)
+                val file = File(store.media, "stale-$voice.mp4")
+                val receipt = store.beginCapture(e.project, file, emptyList(), .5, voice)
+                File(first.path).copyTo(file)
+                val clip = ProjectStore.inspect(file).copy(id = receipt.id, video = !voice, linked = !voice)
+                store.finishCapture(receipt, clip)
+                e.setGain(-3f)
+                e.setGain(-9f)
+                e.undo()
+                store.save(e)
+                val before = e.project.duplicate()
+                val recovery = ProjectStore(root)
+                check(recovery.recoverCaptures() == 1)
+                val restored = recovery.editor(e.project)
+                check(restored.project == before && restored.canUndo && restored.canRedo)
+                val original = restored.session().originals.single { it.id == receipt.id }
+                check(original.video == !voice && original.path == file.absolutePath && file.isFile)
+                check(recovery.problems[e.project.id]?.contains("Originals") == true)
+                restored.redo()
+                check(restored.project.clips.single().gainDb == -9f)
+                check(ProjectStore(root).recoverCaptures() == 0)
+            }
+        }
         test("a recovered start recording still meets the first picture") {
             val first = source("opening.mp4").apply { start = duration + 2.0 }
             val e = Editor(Project(clips = mutableListOf(first)))
             store.save(e)
             val file = File(store.media, "before-opening.mp4")
             val receipt = store.beginCapture(e.project, file, emptyList(), 0.0, atSite = true)
+            e.project.name = "Renamed during recording"
+            store.save(e)
             File(first.path).copyTo(file)
             store.finishCapture(receipt, ProjectStore.inspect(file).copy(id = receipt.id))
             val recovery = ProjectStore(root)

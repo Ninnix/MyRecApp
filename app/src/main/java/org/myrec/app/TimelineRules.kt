@@ -56,21 +56,40 @@ object TimelineRules {
     }
 
     fun groups(project: Project): List<Set<String>> {
-        val remaining = project.clips.map { it.id }.toMutableSet()
+        // A manually linked clip can bring its original sound along with it.
+        // Walk both kinds of link without rescanning the timeline for every clip.
+        val links = project.clips.filter { it.link != null }.groupBy { it.link }.toMutableMap()
+        val sources = project.clips.filter { it.linked }.groupBy { it.occurrence to TimelineMove.time(it.start) }
+        val seen = hashSetOf<String>()
+        val pending = ArrayDeque<Clip>()
         val result = mutableListOf<Set<String>>()
-        while (remaining.isNotEmpty()) {
-            val group = TimelineMove.linked(project, setOf(remaining.first()))
-            remaining.removeAll(group)
+        for (first in project.clips) {
+            if (!seen.add(first.id)) continue
+            val group = linkedSetOf<String>()
+            pending.add(first)
+            while (pending.isNotEmpty()) {
+                val part = pending.removeFirst()
+                group.add(part.id)
+                for (other in links.remove(part.link).orEmpty())
+                    if (seen.add(other.id)) pending.add(other)
+                if (!part.linked) continue
+                for (other in sources[part.occurrence to TimelineMove.time(part.start)].orEmpty())
+                    if (other.id !in seen && TimelineMove.sameRecording(part, other)) {
+                        seen.add(other.id)
+                        pending.add(other)
+                    }
+            }
             result.add(group)
         }
         return result
     }
 
-    fun productionGroup(project: Project, members: Set<String>): Boolean {
-        val parts = project.clips.filter { it.id in members }
-        return parts.any { it.video } && parts.any { it.audio } &&
+    fun productionGroup(project: Project, members: Set<String>) =
+        productionGroup(project.clips.filter { it.id in members })
+
+    fun productionGroup(parts: List<Clip>) =
+        parts.any { it.video } && parts.any { it.audio } &&
             (parts.size > 1 || parts.singleOrNull()?.linked == true)
-    }
 
     fun linkPlan(project: Project, selected: Set<String>): LinkPlan {
         val members = TimelineMove.linked(project, selected)

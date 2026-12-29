@@ -46,6 +46,11 @@ class TimelineMove(val base: Project, val picked: Set<String>, val cursor: Doubl
         // This is the reference edit clock, separate from original source PTS.
         fun time(seconds: Double): Double = sign(seconds) * floor(abs(seconds) * 240000 + .5) / 240000
 
+        internal fun sameRecording(a: Clip, b: Clip) =
+            a.linked && b.linked && a.path == b.path && a.occurrence == b.occurrence &&
+                time(a.start) == time(b.start) && a.sourceIn == b.sourceIn && a.sourceOut == b.sourceOut &&
+                a.frozen == b.frozen && a.playbackSpans == b.playbackSpans && time(a.duration) == time(b.duration)
+
         fun linked(project: Project, ids: Set<String>): Set<String> {
             val result = ids.toMutableSet()
             val pending = ArrayDeque(ids)
@@ -53,12 +58,7 @@ class TimelineMove(val base: Project, val picked: Set<String>, val cursor: Doubl
                 val id = pending.removeFirst()
                 val clip = project.clips.firstOrNull { it.id == id } ?: continue
                 for (other in project.clips) if (other.id !in result &&
-                    (clip.link != null && clip.link == other.link ||
-                        clip.linked && other.linked && clip.path == other.path &&
-                        clip.occurrence == other.occurrence && time(clip.start) == time(other.start) &&
-                        clip.sourceIn == other.sourceIn && clip.sourceOut == other.sourceOut &&
-                        clip.frozen == other.frozen && clip.playbackSpans == other.playbackSpans &&
-                        time(clip.duration) == time(other.duration))) {
+                    (clip.link != null && clip.link == other.link || sameRecording(clip, other))) {
                     result.add(other.id); pending.addLast(other.id)
                 }
             }

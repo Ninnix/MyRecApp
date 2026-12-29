@@ -133,8 +133,9 @@ object PreviewTests {
             val view = a.editorView
             val r = view.controlBounds(id) ?: error("Missing $id")
             touch(view, MotionEvent.ACTION_DOWN, r.centerX(), r.centerY())
-            touch(view, MotionEvent.ACTION_MOVE, r.centerX() + r.width() / 8, r.centerY())
-            touch(view, MotionEvent.ACTION_UP, r.centerX() + r.width() / 8, r.centerY())
+            val x = r.centerX() + r.width() / 8
+            touch(view, MotionEvent.ACTION_MOVE, x, r.centerY())
+            touch(view, MotionEvent.ACTION_UP, x, r.centerY())
         }
         test("editor preview accepts continuous pinch without changing the edit or toggling playback") {
             onMain {
@@ -286,6 +287,85 @@ object PreviewTests {
             }
             onMain { a.playback.seek(0.0) }
             unchanged()
+        }
+        test("quick review previews a cut at 1× and restores the first tap, range and chosen speed") {
+            val audio = Playback::class.java.getDeclaredField("track").apply { isAccessible = true }
+            onMain {
+                a.playback.setReviewSpeed(3f)
+                a.editor.range = 2.0..4.0
+                a.editor.cursor = 4.0
+                tap("play")
+                tap("play")
+                check(a.playback.review?.anchor == 4.0 && a.editor.cursor == 1.0)
+                check(a.playback.review?.cut?.duration == a.editor.project.duration - 2)
+            }
+            awaitPreview("Review did not cross the proposed cut") { a.editor.cursor >= 4.0 }
+            onMain {
+                check(a.playback.playing && a.editor.cursor < 5.0)
+                check((audio.get(a.playback) as android.media.AudioTrack).playbackParams.speed == 1f)
+                check(a.editor.playbackRate == 3f)
+            }
+            awaitPreview("Review did not finish") { !a.playback.playing }
+            onMain {
+                check(a.playback.review == null && a.editor.cursor == 4.0 && a.editor.range == 2.0..4.0)
+                check(!a.editor.canUndo && !a.editor.canRedo)
+                a.editor.clearSelection()
+                a.playback.setReviewSpeed(1f)
+                unchanged()
+            }
+        }
+        test("stopping quick review restores the anchor and a fast Pause then Play resumes normally") {
+            onMain {
+                a.editor.cursor = 3.0
+                tap("play")
+                tap("play")
+                check(a.editor.cursor == 2.0 && a.playback.review != null)
+                tap("play")
+                check(!a.playback.playing && a.editor.cursor == 3.0)
+                a.playback.play()
+                tap("play")
+                tap("play")
+                check(a.playback.playing && a.playback.review == null && a.editor.cursor == 3.0)
+                a.playback.pause()
+                a.playback.seek(0.0)
+                unchanged()
+            }
+        }
+        test("full preview hides controls during playback and seeks with a paused slider") {
+            onMain { tap("fullscreen") }
+            val view = a.editorView
+            awaitPreview("Full preview slider missing") { view.controlBounds("fullPosition") != null }
+            val hiddenMenu = RectF()
+            onMain {
+                snapshot("full-preview")
+                hiddenMenu.set(view.controlBounds("bookmarks")!!)
+                check(view.accessibilityNodeProvider.findAccessibilityNodeInfosByText("Full preview position", -1).orEmpty()
+                    .single().rangeInfo != null)
+                tap("play")
+            }
+            Thread.sleep(2600)
+            awaitPreview("Controls did not hide") { view.controlBounds("fullPosition") == null }
+            onMain {
+                check(a.playback.playing && view.controlBounds("play") == null)
+                touch(view, MotionEvent.ACTION_DOWN, hiddenMenu.centerX(), hiddenMenu.centerY())
+            }
+            Thread.sleep(100)
+            onMain {
+                touch(view, MotionEvent.ACTION_UP, hiddenMenu.centerX(), hiddenMenu.centerY())
+                check(!a.playback.playing && !a.panels.isOpen)
+            }
+            awaitPreview("Full preview controls did not return") { view.controlBounds("fullPosition") != null }
+            onMain {
+                val r = view.controlBounds("fullPosition")!!
+                tap("play")
+                touch(view, MotionEvent.ACTION_DOWN, r.centerX(), r.centerY())
+                touch(view, MotionEvent.ACTION_MOVE, r.left + r.width() / 4, r.centerY())
+                touch(view, MotionEvent.ACTION_UP, r.left + r.width() / 4, r.centerY())
+                check(!a.playback.playing && abs(a.editor.cursor - a.editor.project.duration / 4) < .001)
+                tap("fullscreen")
+                a.playback.seek(0.0)
+                unchanged()
+            }
         }
         test("tool inspection zoom stays separate from export settings including Crop Inspect") {
             onMain { a.panels.videoEffects(Effect(kind = "RGB Offset")) }
@@ -481,6 +561,31 @@ object PreviewTests {
                     touch(view, MotionEvent.ACTION_UP, prev.centerX(), prev.centerY())
                     check(abs(a.editor.cursor - 2.0) < .001 && !a.editor.canUndo)
                 }
+            }
+        }
+        test("landscape full preview navigates bookmarks without substituting project boundaries") {
+            val view = a.editorView
+            onMain {
+                val project = Project(clips = mutableListOf(ProjectStore.inspect(source)))
+                project.bookmarks.addAll(listOf(SourceBookmark(time = 1.0), SourceBookmark(time = 3.0)))
+                a.editor.load(project)
+                a.playback.seek(2.0)
+                tap("fullscreen")
+            }
+            awaitPreview("Landscape controls missing") { view.controlBounds("fullPosition") != null && view.bitmap != null }
+            onMain {
+                snapshot("full-preview-wide")
+                val menu = view.controlBounds("bookmarks")!!
+                check(menu.left >= view.controlBounds("forwardPoint")!!.right)
+                tap("forwardPoint")
+                check(a.editor.cursor == 3.0)
+                tap("forwardPoint")
+                check(a.editor.cursor == 3.0)
+                tap("previousMark")
+                check(a.editor.cursor == 1.0)
+                tap("bookmarks")
+                check(a.panels.isOpen && find(a.root, "Bookmarks") != null)
+                a.panels.close()
             }
         }
     }

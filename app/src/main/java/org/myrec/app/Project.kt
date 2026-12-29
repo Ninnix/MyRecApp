@@ -381,6 +381,11 @@ data class EditSession(
     val originals: List<Clip> = emptyList(),
 )
 
+internal data class QuickReview(val anchor: Double, val start: Double, val end: Double,
+                                val cut: Project? = null, val skipped: TimelineSpan? = null) {
+    fun playhead(time: Double) = if (skipped != null && time >= skipped.start) time + skipped.duration else time
+}
+
 class Editor(var project: Project = Project()) {
     var cursor = 0.0
     var mark: Double? = null
@@ -1466,6 +1471,26 @@ class Editor(var project: Project = Project()) {
         return position
     }
 
+    internal fun quickReview(at: Double): QuickReview? {
+        val duration = project.duration
+        if (duration <= 0.0) return null
+        val anchor = at.coerceIn(0.0, duration)
+        val selection = range
+        if (selection == null || move != null)
+            return QuickReview(anchor, max(0.0, anchor - 1), min(duration, anchor + 1))
+
+        // Review the same ripple edit that Delete would commit, preserving the live history.
+        val draft = Editor(project.duplicate())
+        draft.range = selection
+        draft.deleteSelection()
+        val start = max(0.0, selection.start - 1)
+        val end = min(draft.project.duration, selection.start + 1)
+        if (end <= start) return null
+        val skipped = if (draft.project.duration < duration - .001)
+            TimelineSpan(selection.start, selection.endInclusive) else null
+        return QuickReview(anchor, start, end, draft.project, skipped)
+    }
+
     fun deleteSelection(ripple: Boolean = true) {
         if (range == null && selected.isEmpty()) return
         change {
@@ -1476,11 +1501,13 @@ class Editor(var project: Project = Project()) {
             val before = project.duplicate()
             val parts = targets()
             val ids = parts.map { it.id }.toSet()
-            val groups = TimelineRules.groups(before)
-            val removed = groups.filter { it.all(ids::contains) && TimelineRules.productionGroup(before, it) }.flatten().toSet()
-            val closing = TimelineRules.union(before.clips.filter { it.video && it.id in removed }.map { TimelineSpan(it.start, it.end) })
-            val downstream = groups.filter { it.none(ids::contains) && TimelineRules.productionGroup(before, it) }
-            val remaining = before.clips.filter { it.video && it.id in downstream.flatten() }
+            val byId = project.clips.associateBy { it.id }
+            val groups = TimelineRules.groups(project).map { it.map(byId::getValue) }
+                .filter(TimelineRules::productionGroup)
+            val removed = groups.filter { group -> group.all { it.id in ids } }
+            val closing = TimelineRules.union(removed.flatten().filter { it.video }.map { TimelineSpan(it.start, it.end) })
+            val downstream = groups.filter { group -> group.none { it.id in ids } }
+            val remaining = downstream.flatten().filter { it.video }
             val gaps = if (!ripple) emptyList() else closing.mapNotNull { r ->
                 val left = remaining.filter { it.start < r.start }.maxOfOrNull { it.end } ?: r.start
                 val right = remaining.filter { it.start >= r.start }.minOfOrNull { it.start } ?: r.end
@@ -1495,9 +1522,9 @@ class Editor(var project: Project = Project()) {
             project.clips.removeAll { it.id in ids }
             project.transitions.removeAll { it.leftId in ids || it.rightId in ids }
             for (group in downstream) {
-                val anchor = before.clips.filter { it.video && it.id in group }.minOfOrNull { it.start } ?: continue
+                val anchor = group.filter { it.video }.minOf { it.start }
                 val amount = gaps.filter { it.start <= anchor }.sumOf { it.duration }
-                for (clip in project.clips.filter { it.id in group }) clip.start -= amount
+                for (clip in group) clip.start -= amount
             }
             for (transition in project.transitions) {
                 val id = transition.leftId ?: transition.rightId
