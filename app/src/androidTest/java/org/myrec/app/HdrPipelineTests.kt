@@ -114,7 +114,9 @@ object HdrPipelineTests {
                 val project = Project(width = 160, height = 90, clips = mutableListOf(clip))
                 Frames().use { frames ->
                     val expected = frames.render(project, .1, 160, 90)
+                    check(project.movieColor() == ExportColor.SDR)
                     project.clips.add(ProjectStore.inspect(hdr).apply { start = 2.0 })
+                    check(project.movieColor() == ExportColor.HLG)
                     val actual = frames.render(project, .1, 160, 90)
                     try {
                         for (x in 10 until 150 step 20) {
@@ -246,6 +248,56 @@ object HdrPipelineTests {
                     .put("sdr_max_code_error", displayError).put("highlight_under_alpha", expectedLinear[0]).toString(2))
             } finally { source.delete(); photo.delete() }
         }
+        test("automatic export reads timeline HDR headers and preserves an explicit SDR choice") {
+            val source = File(a.cacheDir, "source-hdr-${uid()}.mp4")
+            try {
+                instrumentation.context.assets.open("hdr-ramp.mp4").use { input -> source.outputStream().use { input.copyTo(it) } }
+                val clip = ProjectStore.inspect(source)
+                val project = Project(width = 640, height = 360, clips = mutableListOf(clip))
+                check(project.movieColor() == ExportColor.HLG)
+                check(project.copy(clips = mutableListOf(clip.copy(video = false))).movieColor() == ExportColor.SDR)
+                onMain { a.editor.load(project.duplicate()); a.panels.export() }
+                var detected = false
+                val deadline = android.os.SystemClock.uptimeMillis() + 10000
+                while (!detected && android.os.SystemClock.uptimeMillis() < deadline) {
+                    onMain {
+                        val summary = a.root.findViewWithTag<android.widget.TextView>("export.settings")
+                        detected = summary.text.contains(ExportColor.HLG.label)
+                    }
+                    if (!detected) Thread.sleep(30)
+                }
+                check(detected) { "Missing HDR export summary" }
+                project.movieSettings = MovieSettings(ExportResolution.HD, 50)
+                check(a.store.decode(a.store.encode(project)).movieColor() == ExportColor.HLG)
+                project.movieSettings = MovieSettings(color = ExportColor.SDR, matchSource = false)
+                check(a.store.decode(a.store.encode(project)).movieColor() == ExportColor.SDR)
+            } finally { onMain { a.panels.close() }; source.delete() }
+        }
+        if (requireFull) test("checkpointed HLG movie retains ten-bit highlights after the first section") {
+            val folder = File(a.cacheDir, "hdr-parts-${uid()}").apply { mkdirs() }
+            try {
+                val source = File(folder, "ramp.mp4")
+                instrumentation.context.assets.open("hdr-ramp.mp4").use { input -> source.outputStream().use { input.copyTo(it) } }
+                val clip = ProjectStore.inspect(source).apply { audio = false }
+                val project = Project(width = 640, height = 360, clips = MutableList(
+                    kotlin.math.ceil(3.2 / clip.duration).toInt()) { clip.copy(id = uid(), start = it * clip.duration) })
+                val output = MovieExports(File(folder,"exports")).resumable(a.store, project, 640, 360, ExportColor.HLG,
+                    24, { false }, {}) { file, checkpoint, report ->
+                    Export(a.audioCache).render(project, file, 640, 360, ExportColor.HLG, 24, checkpoint, report)
+                }
+                VideoDecoder(output.file.path, linear = true, tenBit = true).use { decoder ->
+                    for (time in listOf(0.0, 3.05)) {
+                        val bitmap = checkNotNull(decoder.frame(time, 640, 360))
+                        try {
+                            val data = ByteBuffer.allocateDirect(bitmap.byteCount).order(ByteOrder.nativeOrder())
+                            bitmap.copyPixelsToBuffer(data)
+                            val row = (0 until bitmap.width).map { x -> Half.toFloat(data.getShort(bitmap.rowBytes * 180 + x * 8)) }
+                            check(row.max() > 4.7f && row.distinct().size > 400)
+                        } finally { bitmap.recycle() }
+                    }
+                }
+            } finally { folder.deleteRecursively() }
+        }
         if (requireFull) for ((width, height) in listOf(1280 to 720, 1920 to 1080, 3840 to 2160))
         test("real ${width}x${height} Main10 HLG export retains extended highlights and more than 8 bit code levels") {
             val source = File(a.cacheDir, "hdr-ramp-${uid()}.mp4")
@@ -296,13 +348,14 @@ object HdrPipelineTests {
             onMain {
                 a.editor.load(Project(clips = mutableListOf(Clip(path = "test", sourceOut = 1.0))))
                 a.panels.export()
+                check(a.root.findViewWithTag<android.view.View>("export.settings").performClick())
                 fun find(v: android.view.View, title: String): android.view.View? {
                     if (v.contentDescription == title || v is android.widget.TextView && v.text == title) return v
                     if (v is android.view.ViewGroup) for (index in 0 until v.childCount)
                         find(v.getChildAt(index), title)?.let { return it }
                     return null
                 }
-                check(checkNotNull(find(a.root, "Codec and color, SDR · H.264")).performClick())
+                check(checkNotNull(find(a.root, "Codec and color, Match source")).performClick())
                 check(find(checkNotNull(a.choices).contentView, "HDR · HEVC 10-bit HLG") != null)
                 a.choices?.dismiss()
                 a.panels.close()

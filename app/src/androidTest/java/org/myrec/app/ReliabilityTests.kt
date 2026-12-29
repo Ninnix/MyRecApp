@@ -181,7 +181,7 @@ object ReliabilityTests {
         return File(exportFolder(a, project), "${ticket.key}.resume/frames-0-72.mp4")
     }
 
-    private fun exportPressure(i: Instrumentation, a: MainActivity) {
+    internal fun exportPressure(i: Instrumentation, a: MainActivity) {
         val project = projectForExport(i, a, "export-pressure")
         val old = previous(a, project)
         val oldHash = SourceAudio.hash(old)
@@ -212,7 +212,7 @@ object ReliabilityTests {
         val first = section(a, project)
         if (phase == "publish-arm") {
             check(first.isFile && first.parentFile!!.listFiles().orEmpty().any { it.name.startsWith(".frames-72-144-") })
-            check(a.movieExports.hasCheckpoint(a.store, project, 160, 90, ExportColor.SDR, 24))
+            check(a.movieExports.status(a.store, project, 160, 90, ExportColor.SDR, 24).savedSeconds == 3.0)
         }
         render(a, project, Export(a.audioCache)) { progress ->
             val nextSection = phase == "export-arm" && first.isFile &&

@@ -29,7 +29,13 @@ class Export(private val cache: AudioCache) {
 
     internal fun render(project: Project, target: File, width: Int, height: Int, color: ExportColor,
                         fps: Int, checkpoint: MovieCheckpoint?, progress: (Float) -> Unit) {
-        renderWindow(project, target, width, height, color, fps, checkpoint, 0.0, project.duration, progress)
+        try {
+            renderWindow(project, target, width, height, color, fps, checkpoint, 0.0, project.duration, progress = progress)
+        } catch (_: IncompatibleSections) {
+            // A different encoder may be available after a restart. Rebuild the picture once and keep the mix.
+            renderWindow(project, target, width, height, color, fps, checkpoint, 0.0, project.duration,
+                reusePicture = false, progress = progress)
+        }
     }
 
     internal fun audition(project: Project, target: File, width: Int, height: Int, start: Double, end: Double) {
@@ -39,7 +45,7 @@ class Export(private val cache: AudioCache) {
 
     private fun renderWindow(project: Project, target: File, width: Int, height: Int, color: ExportColor,
                              fps: Int, checkpoint: MovieCheckpoint?, startTime: Double, duration: Double,
-                             progress: (Float) -> Unit) {
+                             reusePicture: Boolean = true, progress: (Float) -> Unit) {
         require(duration > 0) { "The project is empty" }
         editedAudioPeak=null
         val folder = target.parentFile!!
@@ -50,26 +56,43 @@ class Export(private val cache: AudioCache) {
             checkCancelled()
             requireSpace()
             val count = ceil(duration * fps - 1e-7).toInt().coerceAtLeast(1)
-            val videos = Frames(cancelled = { interrupted }).use { frames ->
-                if (checkpoint == null) {
-                    encodeVideo(project, frames, video, width, height, color, fps, 0 until count, false, startTime) {
-                        if (it % fps == 0) requireSpace()
-                        progress(it * .8f / count)
+            val step = if (checkpoint == null) count else fps * MovieCheckpoint.SECTION_SECONDS
+            val parts = (0 until count step step).map { start ->
+                if (reusePicture) checkpoint?.picture(start, min(start + step, count), fps, ::checkCancelled) else null
+            }.toMutableList()
+            Frames(cancelled = { interrupted }).use { frames ->
+                var batch = true
+                var i = 0
+                var reported = 0
+                fun report(end: Int) {
+                    if (end > reported) {
+                        reported = end
+                        progress(end * .8f / count)
                     }
-                    listOf(video to 0L)
-                } else (0 until count step fps * 3).map { start ->
+                }
+                while (i < parts.size) {
                     checkCancelled()
-                    val end = min(count, start + fps * 3)
-                    val file = checkpoint.segment(start, end, ::checkCancelled) { output ->
-                        requireSpace()
-                        encodeVideo(project, frames, output, width, height, color, fps, start until end, true, startTime) {
-                            progress(it * .8f / count)
-                        }
+                    if (parts[i] != null) {
+                        i++
+                        report(min(i * step, count))
+                        continue
                     }
-                    progress(end * .8f / count)
-                    file to start * 1_000_000L / fps
+                    var end = i + 1
+                    if (batch) while (end < parts.size && parts[end] == null) end++
+                    requireSpace()
+                    try {
+                        encodeVideo(project, frames, video, width, height, color, fps, i * step until min(end * step, count),
+                            startTime, checkpoint, step, { start, file -> parts[start / step] = file }) {
+                            if (it % fps == 0) requireSpace()
+                            report(it)
+                        }
+                    } catch (_: MissingSyncFrame) {
+                        // Some encoders ignore the keyframe interval. Restart only for unfinished parts.
+                        batch = false
+                    }
                 }
             }
+            val videos = parts.mapIndexed { i, file -> checkNotNull(file) to i * step * 1_000_000L / fps }
             checkCancelled()
             val encodeSound: (File) -> Double? = { file ->
                 requireSpace()
@@ -92,6 +115,9 @@ class Export(private val cache: AudioCache) {
         }
     }
 
+    private class MissingSyncFrame : Exception()
+    private class IncompatibleSections : Exception("The encoder changed configuration between export sections")
+
     private fun encodeVideo(
         project: Project,
         frames: Frames,
@@ -101,8 +127,10 @@ class Export(private val cache: AudioCache) {
         color: ExportColor,
         fps: Int,
         range: IntRange,
-        segmented: Boolean,
         startTime: Double,
+        checkpoint: MovieCheckpoint?,
+        step: Int,
+        complete: (Int, File) -> Unit,
         progress: (Int) -> Unit,
     ) {
         val hdr = color == ExportColor.HLG
@@ -112,20 +140,42 @@ class Export(private val cache: AudioCache) {
         format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, if (hdr) MediaFormat.COLOR_TRANSFER_HLG else MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
         if (hdr) format.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
-        format.setInteger(MediaFormat.KEY_BIT_RATE, max(2_000_000, width * height * 6))
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
         format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        if (segmented && android.os.Build.VERSION.SDK_INT >= 29) format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+        if (checkpoint != null && android.os.Build.VERSION.SDK_INT >= 29) format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
         val input = videoInput(format, hdr, width, height, fps)
         val codec = input.first; val surface = input.second; val egl = input.third
-        val muxer = try { MediaMuxer(target.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) }
-        catch (error: Exception) {
-            try { codec.release() } finally { try { egl.close() } finally { surface.release() } }
-            throw error
-        }
-        var started = false
+        var muxer: MediaMuxer? = null
+        var temporary: File? = null
+        var start = range.first
+        var written = start
+        var origin = 0L
         var track = -1
         val info = MediaCodec.BufferInfo()
+        fun write(output: ByteBuffer) {
+            check(written <= range.last) { "Too many encoded frames" }
+            if (checkpoint != null) {
+                if (written == range.first) origin = info.presentationTimeUs
+                val expected = (written - range.first) * 1_000_000L / fps
+                check(abs(info.presentationTimeUs - origin - expected) < 500) { "The video encoder skipped or reordered frames" }
+                info.presentationTimeUs = (written - start) * 1_000_000L / fps
+            }
+            if (written == start) {
+                if (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME == 0) {
+                    if (start != range.first) throw MissingSyncFrame()
+                    error("The encoder did not produce a seekable first frame")
+                }
+                temporary = checkpoint?.temporary(start, min(start + step, range.last + 1))
+                val part = MediaMuxer((temporary ?: target).absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                muxer = part
+                track = part.addTrack(codec.outputFormat)
+                part.start()
+            }
+            output.position(info.offset)
+            output.limit(info.offset + info.size)
+            muxer!!.writeSampleData(track, output, info)
+            written++
+        }
         fun drain(eos: Boolean) {
             var idle = 0
             while (true) {
@@ -136,22 +186,21 @@ class Export(private val cache: AudioCache) {
                     check(++idle < 3000) { "The video encoder timed out" }
                     continue
                 }
-                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    check(!started)
-                    track = muxer.addTrack(codec.outputFormat)
-                    muxer.start()
-                    started = true
-                } else if (index >= 0) {
-                    val output = codec.getOutputBuffer(index)!!
-                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
-                    if (info.size > 0) {
-                        check(started)
-                        output.position(info.offset)
-                        output.limit(info.offset + info.size)
-                        muxer.writeSampleData(track, output, info)
-                    }
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) check(muxer == null)
+                if (index >= 0) {
                     val done = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                    codec.releaseOutputBuffer(index, false)
+                    try {
+                        if (info.size > 0 && info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0)
+                            write(codec.getOutputBuffer(index)!!)
+                    } finally { codec.releaseOutputBuffer(index, false) }
+                    if (written > start && (written - start == step || written > range.last)) {
+                        val part = checkNotNull(muxer)
+                        muxer = null
+                        try { part.stop() } finally { part.release() }
+                        complete(start, checkpoint?.publish(temporary!!, start, written, ::checkCancelled) ?: target)
+                        temporary = null
+                        start = written
+                    }
                     if (done) return
                 }
             }
@@ -167,17 +216,16 @@ class Export(private val cache: AudioCache) {
             }
             codec.signalEndOfInputStream()
             drain(true)
+            check(written == range.last + 1) { "The video encoder dropped frames" }
         } finally {
             try {
                 codec.stop()
             } catch (_: Exception) {}
-            codec.release()
-            egl.close()
-            surface.release()
-            try {
-                if (started) muxer.stop()
-            } finally {
-                muxer.release()
+            try { codec.release() } finally {
+                try { egl.close() } finally {
+                    surface.release()
+                    try { muxer?.release() } finally { temporary?.delete() }
+                }
             }
         }
     }
@@ -205,6 +253,10 @@ class Export(private val cache: AudioCache) {
         for (candidate in candidates) {
             var codec: MediaCodec? = null; var surface: Surface? = null; var egl: EncoderSurface? = null
             try {
+                // Preserve the 30 fps bit budget per frame when exporting fast motion.
+                val rate = max(2_000_000L, width * height * 6L) * max(30, fps) / 30
+                val supported = candidate.getCapabilitiesForType(mime).videoCapabilities!!.bitrateRange
+                format.setInteger(MediaFormat.KEY_BIT_RATE, supported.clamp(rate.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()))
                 codec = MediaCodec.createByCodecName(candidate.name)
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 surface = codec.createInputSurface(); egl = EncoderSurface(surface, hdr)
@@ -359,9 +411,8 @@ class Export(private val cache: AudioCache) {
             for ((file, offset) in videos) read(file) { ex ->
                 if (offset > 0) {
                     val format = ex.getTrackFormat(0)
-                    check((0..2).all { format.getByteBuffer("csd-$it") == pictureFormat.getByteBuffer("csd-$it") }) {
-                        "The encoder changed configuration between export sections"
-                    }
+                    if ((0..2).any { format.getByteBuffer("csd-$it") != pictureFormat.getByteBuffer("csd-$it") })
+                        throw IncompatibleSections()
                 }
                 append(ex, picture, offset)
             }

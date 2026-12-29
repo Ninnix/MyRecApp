@@ -9,6 +9,84 @@ import java.io.InterruptedIOException
 import org.json.JSONObject
 
 object MovieExportTests {
+    fun timing(i: Instrumentation, a: MainActivity, test: (String, () -> Unit) -> Unit) {
+        val folder=File(a.cacheDir,"export-timing-${uid()}").apply { mkdirs() }
+        val report=JSONObject()
+        val output=File(a.getExternalFilesDir(null),"export-timing.json")
+        try {
+            val source=File(folder,"source.mp4")
+            i.context.assets.open("fixture.mp4").use { input -> source.outputStream().use { input.copyTo(it) } }
+            val project=Project(width=640,height=360,clips=MutableList(3) {
+                Clip(path=source.path,sourceOut=5.1,start=it*5.1)
+            })
+            fun measure(width: Int): Long {
+                val parts=File(folder,uid()).apply { mkdirs() }
+                val file=File(parts,"movie.mp4")
+                val start=System.nanoTime()
+                val checkpoint = MovieCheckpoint(parts, width, width * 9 / 16, ExportColor.SDR)
+                Export(a.audioCache).render(project, file, width, width * 9 / 16, ExportColor.SDR, 30, checkpoint) {}
+                val elapsed=(System.nanoTime()-start)/1000000
+                val extractor=android.media.MediaExtractor()
+                try {
+                    extractor.setDataSource(file.path)
+                    extractor.selectTrack(0)
+                    var count=0
+                    do {
+                        check(kotlin.math.abs(extractor.sampleTime-count*1000000L/30)<30)
+                        if (count%90==0) check(extractor.sampleFlags and android.media.MediaExtractor.SAMPLE_FLAG_SYNC!=0)
+                        count++
+                    } while (extractor.advance())
+                    check(count==459) { "Expected 459 pictures, found $count" }
+                } finally { extractor.release() }
+                parts.deleteRecursively()
+                return elapsed
+            }
+            measure(640)
+            for (width in listOf(640,1280)) test("Continuous 30 fps clock and seekable section starts at width $width") {
+                val times=List(3) { measure(width) }
+                report.put("${width}_ms",org.json.JSONArray(times))
+                output.writeText(report.toString())
+            }
+            test("60 fps moving picture retains luma detail against the uncompressed render") {
+                val fast = Project(width = 1280, height = 720, fps = 60,
+                    clips = mutableListOf(Clip(path = source.path, sourceOut = 4.0, rate = 2.0, audio = false)))
+                val file = File(folder, "fast.mp4")
+                val checkpoint = MovieCheckpoint(folder, 1280, 720, ExportColor.SDR)
+                Export(a.audioCache).render(fast, file, 1280, 720, ExportColor.SDR, 60, checkpoint) {}
+                val pixels = IntArray(1280 * 720)
+                fun luma(bitmap: android.graphics.Bitmap): IntArray {
+                    try {
+                        bitmap.getPixels(pixels, 0, 1280, 0, 0, 1280, 720)
+                        return IntArray(pixels.size) { i ->
+                            val p = pixels[i]
+                            ((p shr 16 and 255) * 54 + (p shr 8 and 255) * 183 + (p and 255) * 19) shr 8
+                        }
+                    } finally { bitmap.recycle() }
+                }
+                var error = 0L
+                var samples = 0L
+                Frames().use { frames ->
+                    VideoDecoder(file.path).use { decoder ->
+                        for (frame in 2 until 120 step 5) {
+                            val time = frame / 60.0
+                            val original = luma(frames.render(fast, time, 1280, 720, frameRate = 60))
+                            val decoded = luma(checkNotNull(decoder.frame(time, 1280, 720)))
+                            for (i in original.indices) {
+                                val delta = original[i] - decoded[i]
+                                error += delta * delta
+                            }
+                            samples += original.size
+                        }
+                    }
+                }
+                val psnr = 10 * kotlin.math.log10(255.0 * 255 * samples / error.coerceAtLeast(1))
+                report.put("fps60_luma_psnr_db", psnr).put("fps60_bytes", file.length())
+                output.writeText(report.toString())
+                check(psnr > 30) { "60 fps luma PSNR $psnr dB" }
+            }
+        } finally { folder.deleteRecursively() }
+    }
+
     private fun find(view: View, title: String): View? {
         if (view.contentDescription?.toString() == title || view is TextView && view.text.toString() == title) return view
         if (view is ViewGroup) for (index in 0 until view.childCount) find(view.getChildAt(index),title)?.let { return it }
@@ -35,6 +113,16 @@ object MovieExportTests {
                 Thread.sleep(100)
             }
             error("No $title export action")
+        }
+        fun awaitPanel(title: String) {
+            val deadline = android.os.SystemClock.uptimeMillis() + 10000
+            while (android.os.SystemClock.uptimeMillis() < deadline) {
+                var found = false
+                onMain { found = find(a.root, title) != null }
+                if (found) return
+                Thread.sleep(30)
+            }
+            error("Missing export panel item $title")
         }
         test("export completion chime retains the reference duration and two tone spectrum") {
             val pcm = ExportSound.samples()
@@ -72,6 +160,9 @@ object MovieExportTests {
                 Export(a.audioCache).run(portrait, file, width, height, ExportColor.SDR, report)
             }
         }
+        test("low storage and critical heat preserve the previous movie and resumable video") {
+            ReliabilityTests.exportPressure(i, a)
+        }
         test("a reopened export resumes verified HEVC sections at the selected frame rate") {
             val edited = Project(name = "Resumable export", width = 320, height = 180,
                 clips = MutableList(9) { index -> Clip(path = source.path, sourceOut = .4, start = index * .4) },
@@ -89,7 +180,7 @@ object MovieExportTests {
                 "Missing paused HEVC section: ${interrupted.exceptionOrNull()}"
             }
             val saved = section.lastModified()
-            check(MovieExports(directory).hasCheckpoint(a.store, edited, 320, 180, settings.color, 24))
+            check(MovieExports(directory).status(a.store, edited, 320, 180, settings.color, 24).savedSeconds == 3.0)
             var reusedSection = false
             val completed = run(MovieExports(directory), Export(a.audioCache)) { fraction ->
                 if (fraction > .5f && section.lastModified() == saved) reusedSection = true
@@ -117,6 +208,47 @@ object MovieExportTests {
             completed.file.copyTo(good)
             val reopened = MovieExports(directory).movie(a.store, project, 160, 90, ExportColor.SDR) { _, _ -> error("An unchanged movie was encoded again") }
             check(reopened.reused && reopened.file == completed.file && reopened.file.readBytes().contentEquals(good.readBytes()))
+        }
+        test("pending movie timer counts only complete contiguous pictures with a valid clock") {
+            val parts = File(root, "bad-pictures").apply { mkdirs() }
+            val saved = MovieCheckpoint(parts, 160, 90, ExportColor.SDR)
+            val file = saved.temporary(0, 90)
+            good.copyTo(file)
+            saved.publish(file, 0, 90) {}
+            check(saved.savedFrames(95, 30) {} == 0)
+            val edit = project.duplicate().apply { clips.first().sourceOut = 3.15 }
+            Export(a.audioCache).render(edit, File(parts,"movie.mp4"),160,90,ExportColor.SDR,30,saved) {}
+            check(saved.savedFrames(95, 30) {} == 95)
+            check(MovieCheckpoint(parts, 160, 90, ExportColor.SDR_HEVC).savedFrames(95, 30) {} == 0)
+            File(parts, "frames-90-95.mp4").appendBytes(byteArrayOf(0))
+            check(saved.savedFrames(95, 30) {} == 90)
+            File(parts, "frames-0-90.sha256").delete()
+            check(saved.savedFrames(95, 30) {} == 0)
+        }
+        test("completed movie actions distinguish edits and missing originals and reject a wrong codec") {
+            fun status(p: Project) = exports.status(a.store, p, 160, 90, ExportColor.SDR, p.fps)
+            check(status(project).current)
+            val edited = project.duplicate().apply { clips.first().gainDb = -5f }
+            check(!status(edited).current && status(edited).movie?.file == completed.file)
+            edited.clips[0] = edited.clips.first().copy(path = File(root, "missing.mp4").path)
+            check(!status(edited).current && status(edited).movie?.file == completed.file)
+            val wrong = runCatching {
+                exports.movie(a.store, project, 160, 90, ExportColor.SDR_HEVC) { target, _ -> good.copyTo(target) }
+            }
+            check(wrong.exceptionOrNull()?.message?.contains("wrong codec") == true && status(project).current)
+        }
+        test("sharing exposes only the selected completed movie and grants read access") {
+            val folder = File(a.filesDir, "movie-exports/${uid()}")
+            check(folder.mkdirs())
+            try {
+                val file = completed.file.copyTo(File(folder, completed.file.name))
+                val uri = SharedImages.movie(a, file)
+                check(a.contentResolver.getType(uri) == "video/mp4")
+                check(a.contentResolver.openInputStream(uri)!!.use { it.readBytes() }.contentEquals(good.readBytes()))
+                check(runCatching { a.contentResolver.openFileDescriptor(uri, "rw")?.close() }.isFailure)
+                check(runCatching { SharedImages.movie(a, completed.file) }.isFailure)
+                check(runCatching { SharedImages.movie(a, file.copyTo(File(folder, "partial.mp4"))) }.isFailure)
+            } finally { folder.deleteRecursively() }
         }
         test("scoped clipping warning follows the edited samples and survives audio checkpoint reuse") {
             val wave=File(root,"loud.wav")
@@ -176,6 +308,7 @@ object MovieExportTests {
             val original = completed.file.readBytes(); val stamp = completed.file.lastModified()
             completed.file.writeBytes(original.copyOf().apply { this[lastIndex] = (this[lastIndex].toInt() xor 1).toByte() })
             completed.file.setLastModified(stamp)
+            check(exports.status(a.store, project, 160, 90, ExportColor.SDR, project.fps).movie == null)
             val repaired = exports.movie(a.store, project, 160, 90, ExportColor.SDR, render = ::copy)
             check(!repaired.reused && renders == 2 && repaired.file.readBytes().contentEquals(good.readBytes()))
             repaired.file.delete()
@@ -215,6 +348,42 @@ object MovieExportTests {
             check(!replacement.reused && replacement.file.isFile && !completed.file.exists())
             check(replacement.file.parentFile!!.listFiles()!!.count { it.extension == "mp4" } == 1)
         }
+        test("paused export shows the saved time and discarding keeps the previous movie available") {
+            val edit = project.copy(id = uid(), name = "Afternoon walk", clips = mutableListOf(project.clips.first().copy()))
+            val old = a.movieExports.movie(a.store, edit, 160, 90, ExportColor.SDR) { file, _ -> good.copyTo(file) }
+            edit.clips.first().sourceOut = 5.1
+            val job = Export(a.audioCache)
+            val interrupted = runCatching {
+                a.movieExports.resumable(a.store, edit, 160, 90, ExportColor.SDR, 30, { job.paused },
+                    { if (it > .62f) job.paused = true }) { file, checkpoint, report ->
+                    job.render(edit, file, 160, 90, ExportColor.SDR, 30, checkpoint, report)
+                }
+            }
+            check(interrupted.exceptionOrNull() is InterruptedIOException)
+            onMain { a.editor.load(edit); a.panels.export() }
+            awaitPanel("Video saved through 0:03.00")
+            i.waitForIdleSync()
+            onMain {
+                check(find(a.root, "Share previous movie") != null)
+                val resume = checkNotNull(find(a.root, "Resume export"))
+                val visible = android.graphics.Rect()
+                check(resume.getGlobalVisibleRect(visible) && visible.height() == resume.height)
+                val image = android.graphics.Bitmap.createBitmap(a.root.width, a.root.height, android.graphics.Bitmap.Config.ARGB_8888)
+                try {
+                    a.root.draw(android.graphics.Canvas(image))
+                    File(a.getExternalFilesDir(null), "paused-export.png").outputStream().use {
+                        image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                } finally { image.recycle() }
+                check(find(a.root, "Discard paused export")!!.performClick())
+            }
+            awaitPanel("Export video")
+            onMain {
+                check(old.file.isFile && find(a.root, "Share previous movie") != null)
+                check(find(a.root, "Resume export") == null)
+                a.panels.close()
+            }
+        }
         if (android.os.Build.VERSION.SDK_INT >= 29) test("gallery export publishes a playable movie and repeated export reuses the completed render") {
             val collection = android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             fun published(): Set<android.net.Uri> {
@@ -234,7 +403,22 @@ object MovieExportTests {
                 val cached = a.movieExports.movie(a.store,project,160,90,ExportColor.SDR) { _,_ -> error("Gallery export did not retain its completed render") }
                 check(cached.reused)
                 val stamp = cached.file.lastModified()
-                onMain { a.choices?.dismiss(); a.export(160,90) }
+                onMain { a.choices?.dismiss(); a.panels.export() }
+                awaitPanel("Share latest export")
+                onMain {
+                    check(find(a.root, "Exported") != null && find(a.root, "Export video") == null)
+                    a.panels.close()
+                    a.editor.load(project.duplicate().apply { clips.first().gainDb = -3f })
+                    a.panels.export()
+                }
+                awaitPanel("Share previous movie")
+                onMain {
+                    check(find(a.root, "Previous export") != null && find(a.root, "Export video") != null)
+                    check(find(a.root, "Share latest export") == null)
+                    a.panels.close()
+                    a.editor.load(project)
+                    a.export(160,90)
+                }
                 awaitChoice("Play video")
                 check((published() - before).size == 2 && cached.file.lastModified() == stamp)
                 for (uri in published() - before) {
@@ -317,6 +501,7 @@ object MovieExportTests {
                 check(options.performClick())
                 check(find(a.choices!!.contentView,"Export video")!!.performClick())
                 check(a.editor.project.id == project.id) { "Project-card export opened ${a.editor.project.id}, expected ${project.id}; ${a.store.problems}" }
+                check(a.root.findViewWithTag<View>("export.settings").performClick())
                 check(find(a.root,"Resolution, Project size") != null) { "Project-card export did not open movie settings" }
                 a.panels.close()
             }
@@ -335,6 +520,7 @@ object MovieExportTests {
                     })
                     font(android.content.res.Configuration(original).apply { fontScale = 2f })
                     a.panels.export()
+                    check(a.root.findViewWithTag<View>("export.settings").performClick())
                     for (label in listOf("Resolution, 1080p", "Frame rate, 50 fps", "Codec and color, SDR · HEVC")) {
                         val control = checkNotNull(find(a.root, label)) as android.widget.TextView
                         control.measure(View.MeasureSpec.makeMeasureSpec((220 * resources.displayMetrics.density).toInt(), View.MeasureSpec.EXACTLY),

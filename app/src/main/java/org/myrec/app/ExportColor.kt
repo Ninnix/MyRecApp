@@ -6,7 +6,23 @@ import android.media.MediaFormat
 import kotlin.math.roundToInt
 
 enum class ExportColor(val label: String, val mime: String) {
-    SDR("SDR · H.264", "video/avc"), HLG("HDR · HEVC 10-bit HLG", "video/hevc"), SDR_HEVC("SDR · HEVC", "video/hevc")
+    SDR("SDR · H.264", "video/avc"), HLG("HDR · HEVC 10-bit HLG", "video/hevc"), SDR_HEVC("SDR · HEVC", "video/hevc");
+
+    internal fun verify(format: MediaFormat, width: Int, height: Int) {
+        check(format.getInteger(MediaFormat.KEY_WIDTH) == width && format.getInteger(MediaFormat.KEY_HEIGHT) == height) {
+            "The exported movie has the wrong size"
+        }
+        check(format.getString(MediaFormat.KEY_MIME) == mime) { "The exported movie uses the wrong codec" }
+        val transfer = if (format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) else 0
+        if (this == HLG) {
+            check(transfer == MediaFormat.COLOR_TRANSFER_HLG && format.containsKey(MediaFormat.KEY_COLOR_STANDARD) &&
+                format.getInteger(MediaFormat.KEY_COLOR_STANDARD) == MediaFormat.COLOR_STANDARD_BT2020) {
+                "The exported movie is missing its HDR color information"
+            }
+        } else check(transfer != MediaFormat.COLOR_TRANSFER_HLG && transfer != MediaFormat.COLOR_TRANSFER_ST2084) {
+            "The exported movie has unexpected HDR color information"
+        }
+    }
 }
 
 enum class ExportResolution(val label: String, private val longEdge: Int, private val shortEdge: Int) {
@@ -20,8 +36,14 @@ enum class ExportResolution(val label: String, private val longEdge: Int, privat
 }
 
 data class MovieSettings(val resolution: ExportResolution = ExportResolution.Project, val fps: Int? = null,
-                         val color: ExportColor = ExportColor.SDR) {
+                         val color: ExportColor = ExportColor.SDR, val matchSource: Boolean = color == ExportColor.SDR) {
     companion object { val frameRates = listOf(24, 25, 30, 50, 60) }
+}
+
+internal fun Project.movieColor(cancelled: () -> Boolean = { false }): ExportColor {
+    if (!movieSettings.matchSource) return movieSettings.color
+    val sources = clips.asSequence().filter { it.video && !it.photo }.map { it.path }.distinct()
+    return if (sources.takeWhile { !cancelled() }.any { WorkingColor.hdr(it) }) ExportColor.HLG else ExportColor.SDR
 }
 
 internal object CaptureEncoder {

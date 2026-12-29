@@ -902,6 +902,7 @@ class ProjectStore(val root: File) {
             if (p.movieSettings != MovieSettings()) put("movieSettings", JSONObject().apply {
                 put("resolution", p.movieSettings.resolution.name)
                 put("color", p.movieSettings.color.name)
+                put("matchSource", p.movieSettings.matchSource)
                 p.movieSettings.fps?.let { put("fps", it) }
             })
             put(
@@ -1017,6 +1018,7 @@ class ProjectStore(val root: File) {
                         ExportResolution.entries.firstOrNull { it.name == settings.optString("resolution") } ?: ExportResolution.Project,
                         settings.optInt("fps").takeIf { it in MovieSettings.frameRates },
                         ExportColor.entries.firstOrNull { it.name == settings.optString("color") } ?: ExportColor.SDR,
+                        settings.optBoolean("matchSource", false),
                     )
                 } ?: MovieSettings(),
             )

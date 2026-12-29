@@ -37,6 +37,7 @@ class Panels(private val a: MainActivity) {
     private var kaleidoscopeFine = false
     private var settings: LinearLayout? = null
     private var settingsHeader: FrameLayout? = null
+    private var exportFooter: LinearLayout? = null
     private var progressBar: ProgressBar? = null
     private var progressText: TextView? = null
     private var draft: Effect? = null
@@ -555,6 +556,7 @@ class Panels(private val a: MainActivity) {
         kaleidoscopeFine = false
         settings = null
         settingsHeader = null
+        exportFooter = null
         body = null
         applyPanel = null
         reflowControls = null
@@ -707,6 +709,10 @@ class Panels(private val a: MainActivity) {
                 root.layoutParams =
                     root.layoutParams.apply { this.height = captureHeight(a.root.height) }
             } else cancel()
+        }
+        if (name == "Export") {
+            cancel.tag = "export.discard"
+            cancel.visibility = View.GONE
         }
         val done =
             text(
@@ -868,6 +874,7 @@ class Panels(private val a: MainActivity) {
                         "Text" -> 300f
                         "Color LUTs" -> 230f
                         "Volume" -> 190f
+                        "Export" -> 146f
                         "Video effects" -> 196f
                         "Crop" -> 256f
                         "Placement" -> 284f
@@ -1109,6 +1116,7 @@ class Panels(private val a: MainActivity) {
                 FrameLayout(a).also { right.addView(it, LinearLayout.LayoutParams(-1, 0)) }
         }
         right.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        if (title == "Export") exportFooter = column().also { add(right, it) }
         if (title == "Volume") {
             val footer = FrameLayout(a)
             val remove =
@@ -5187,14 +5195,37 @@ class Panels(private val a: MainActivity) {
         val body = setup("Export", tools = true)
         val controls = contentWithPreview(body)
         val project = editor.project
+        var expanded = false
         fun build() {
+            panelClosed?.invoke()
             controls.removeAllViews()
             val settings = project.movieSettings
             val (width, height) = settings.resolution.size(project.width, project.height)
             val fps = settings.fps ?: project.fps
-            val paused = a.pendingMovie(width, height, settings.color, fps)
+            add(controls, text(project.name, 12f, Color.WHITE, true))
+            val clips = project.clips.size
+            hint(controls, "${timeLabel(project.duration)} · $clips ${if (clips == 1) "clip" else "clips"}")
+            val options = column()
+            fun summary(color: ExportColor) = "$width × $height · $fps fps · ${color.label}"
+            var format = if (settings.matchSource) "Reading video format…" else summary(settings.color)
+            lateinit var toggle: TextView
+            fun displayOptions() {
+                options.visibility = if (expanded) View.VISIBLE else View.GONE
+                toggle.text = "Export settings ${if (expanded) "⌃" else "⌄"}\n$format"
+                toggle.contentDescription = "Export settings, $format, ${if (expanded) "expanded" else "collapsed"}"
+            }
+            toggle = button(controls, "Export settings", Color.WHITE) {
+                expanded = !expanded
+                displayOptions()
+            }
+            toggle.tag = "export.settings"
+            toggle.layoutParams.height = -2
+            toggle.minimumHeight = (48 * a.resources.displayMetrics.density).roundToInt()
+            toggle.textSize = 14f
+            displayOptions()
+            add(controls, options)
             fun chooseSetting(title: String, value: String, choices: List<String>, update: (Int) -> MovieSettings) {
-                val control = button(controls, "$title\n$value") {
+                val control = button(options, "$title\n$value") {
                     a.choose(title, choices) {
                         project.movieSettings = update(it)
                         if (!a.saveProject()) project.movieSettings = settings
@@ -5206,10 +5237,6 @@ class Panels(private val a: MainActivity) {
                 control.minimumHeight = (48 * a.resources.displayMetrics.density).roundToInt()
                 control.contentDescription = "$title, $value"
             }
-            add(controls, text("$width × $height · $fps fps · ${settings.color.label}", 10f, Color.WHITE, true).apply {
-                textSize = 14f
-                setPadding(0, px(4f), 0, px(9f))
-            })
             chooseSetting("Resolution", settings.resolution.label, ExportResolution.entries.map { it.label }) {
                 settings.copy(resolution = ExportResolution.entries[it])
             }
@@ -5217,16 +5244,62 @@ class Panels(private val a: MainActivity) {
                 settings.copy(fps = MovieSettings.frameRates[it])
             }
             val formats = listOf(ExportColor.SDR, ExportColor.SDR_HEVC, ExportColor.HLG)
-            chooseSetting("Codec and color", settings.color.label, formats.map { it.label }) { settings.copy(color = formats[it]) }
-            if (width > project.width || height > project.height) hint(controls, "Upscaled from ${project.width} × ${project.height}")
-            if (paused) hint(controls, "Completed sections are ready to resume")
-            button(controls, if (paused) "Resume export" else "Export video") {
-                close()
-                a.export(width, height, settings.color, fps)
+            chooseSetting("Codec and color", if (settings.matchSource) "Match source" else settings.color.label,
+                listOf("Match source") + formats.map { it.label }) {
+                if (it == 0) settings.copy(color = ExportColor.SDR, matchSource = true)
+                else settings.copy(color = formats[it - 1], matchSource = false)
             }
-            if (paused) button(controls, "Discard paused export") {
-                a.discardMovie()
-                build()
+            if (width > project.width || height > project.height) hint(options, "Upscaled from ${project.width} × ${project.height}")
+            val actions = column()
+            add(controls, actions)
+            val footer = checkNotNull(exportFooter)
+            footer.removeAllViews()
+            footer.visibility = View.GONE
+            val discard = panel!!.findViewWithTag<TextView>("export.discard")
+            discard.visibility = View.GONE
+            hint(actions, "Checking saved exports…")
+            panelClosed = a.movieStatus(width, height, fps) { color, status ->
+                format = summary(color)
+                displayOptions()
+                actions.removeAllViews()
+                val paused = status.savedSeconds > 0
+                status.movie?.let { movie ->
+                    add(actions, text(if (status.current) "Exported" else "Previous export", 11f, if (status.current) TEAL else Color.WHITE, true))
+                    if (!status.current) hint(actions, "This movie uses earlier edits or settings. It stays available until the new movie is ready.")
+                    movie.editedAudioPeak?.let { peak ->
+                        hint(actions, "Edited audio peaks %.1f dB above full scale".format(20 * kotlin.math.log10(peak)))
+                    }
+                    button(actions, if (status.current) "Share latest export" else "Share previous movie") { a.shareMovie(movie.file) }
+                    button(actions, if (status.current) "Save to Movies" else "Save previous movie to Movies") { a.saveMovie(movie) }
+                    button(actions, "Save to file") { a.saveDocument(movie.file, "video/mp4", "MyRec-${System.currentTimeMillis()}.mp4") }
+                }
+                if (paused) {
+                    hint(options, "Changing settings starts a fresh export.")
+                    add(footer, text("Export paused", 11f, Color.WHITE, true))
+                    hint(footer, "Video saved through ${timeLabel(status.savedSeconds)}")
+                }
+                if (!status.current) {
+                    footer.visibility = View.VISIBLE
+                    footer.setPadding(px(10f), px(6f), px(10f), px(10f))
+                    button(footer, if (paused) "Resume export" else "Export video", Color.WHITE) {
+                        close()
+                        a.export(width, height, color, fps)
+                    }.apply {
+                        gravity = Gravity.CENTER
+                        background = shape(Color.rgb(205, 39, 61), 9f)
+                        layoutParams.height = -2
+                        minimumHeight = (48 * a.resources.displayMetrics.density).roundToInt()
+                    }
+                }
+                if (paused) {
+                    discard.text = "Discard"
+                    discard.contentDescription = "Discard paused export"
+                    discard.visibility = View.VISIBLE
+                    discard.setOnClickListener {
+                        a.discardMovie()
+                        build()
+                    }
+                }
             }
         }
         reflowControls = { build() }

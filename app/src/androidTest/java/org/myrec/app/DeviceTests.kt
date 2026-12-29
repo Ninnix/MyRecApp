@@ -67,7 +67,7 @@ class DeviceTests : Instrumentation() {
             } finally { activity?.let { onMain { it.finish() } } }
             return
         }
-        if (suite == "hdr-playback" || suite == "camera-quality" || suite == "capture-rates" || suite == "capture-motion" || suite == "capture-cadence" || suite == "transition-parity" || suite == "zoom-cadence" || suite == "reliability" || suite == "background-hexagon" || suite == "background-performance" || suite == "recorded-backgrounds" || suite == "remaining-parity" || suite == "hdr-color-parity" || suite == "text" || suite == "existing-effects" || suite == "effect-audit" || suite == "background-effects" || suite == "camera-assistance" || suite == "microphone" || suite == "responsive-layout" || suite == "stabilization" || suite == "hdr-full" || suite == "scene" || suite == "audio-performance" || suite == "restoration" || suite == "time-effects" || suite == "hdr-pipeline" || suite == "storage-ui" || suite == "effect-contracts" || suite == "preview" || suite == "audio-editing" || suite == "movie-exports" || suite == "covers" || suite == "originals") {
+        if (suite == "hdr-playback" || suite == "camera-quality" || suite == "capture-rates" || suite == "capture-motion" || suite == "capture-cadence" || suite == "transition-parity" || suite == "zoom-cadence" || suite == "reliability" || suite == "background-hexagon" || suite == "background-performance" || suite == "recorded-backgrounds" || suite == "remaining-parity" || suite == "hdr-color-parity" || suite == "text" || suite == "existing-effects" || suite == "effect-audit" || suite == "background-effects" || suite == "camera-assistance" || suite == "microphone" || suite == "responsive-layout" || suite == "stabilization" || suite == "hdr-full" || suite == "scene" || suite == "audio-performance" || suite == "restoration" || suite == "time-effects" || suite == "hdr-pipeline" || suite == "storage-ui" || suite == "effect-contracts" || suite == "preview" || suite == "audio-editing" || suite == "export-timing" || suite == "movie-exports" || suite == "covers" || suite == "originals") {
             var activity: MainActivity? = null
             try {
                 val a = startActivitySync(Intent(targetContext, MainActivity::class.java)
@@ -103,6 +103,7 @@ class DeviceTests : Instrumentation() {
                 else if (suite == "covers") CoverTests.run(this, a, ::onMain, ::test)
                 else if (suite == "originals") OriginalMediaTests.run(this,a,::onMain,::test)
                 else if (suite == "movie-exports") MovieExportTests.run(this, a, ::onMain, ::test)
+                else if (suite == "export-timing") MovieExportTests.timing(this, a, ::test)
                 else if (suite == "audio-editing") AudioEditingTests.run(this, a, ::onMain, ::test)
                 else if (suite == "preview") PreviewTests.run(this, a, ::onMain, ::test)
                 else if (suite == "effect-contracts") EffectContractTests.run(this, a, ::onMain, ::test)

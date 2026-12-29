@@ -14,6 +14,7 @@ import kotlin.math.max
 
 class MovieExports(private val root: File) {
     data class Movie(val file: File, val reused: Boolean, val editedAudioPeak: Double? = null)
+    internal data class Status(val movie: Movie? = null, val current: Boolean = false, val savedSeconds: Double = 0.0)
     internal data class Ticket(val project: String, val key: String, val inputs: JSONObject)
 
     private fun checkCancelled(cancelled: () -> Boolean) {
@@ -72,6 +73,7 @@ class MovieExports(private val root: File) {
             .put("width", width).put("height", height).put("color", color.name)
             .put("edit", editKey(store, project)).put("sources", files).put("models", models)
         if (fps != project.fps) inputs.put("fps", fps)
+        if (fps > 30) inputs.put("highFrameRateBitrate", 2)
         if (project.transitions.any { it.controls!=null }) inputs.put("transitionRenderer", 2)
         if (project.clips.any { clip -> clip.effects.any { it.enabled && StabilizationSettings.modern(it) &&
                 StabilizationSettings.level(it) != StabilizationLevel.Off } }) inputs.put("stabilization", StabilizationRenderer.VERSION)
@@ -83,7 +85,7 @@ class MovieExports(private val root: File) {
     private fun retire(folder: File, current: String) {
         for (receipt in folder.listFiles().orEmpty()) {
             val key = receipt.name.removeSuffix(".json")
-            if (key == current || !receipt.name.endsWith(".json") || !key.matches(Regex("[a-f0-9]{64}")) || receipt.length() > 1048576) continue
+            if (key == current || !receipt.name.endsWith(".json") || !key.matches(movieKey) || receipt.length() > 1048576) continue
             try {
                 val info = JSONObject(receipt.readText())
                 if (info.getInt("version") == 1 && info.getString("key") == key) {
@@ -92,7 +94,7 @@ class MovieExports(private val root: File) {
             } catch (_: Exception) {}
         }
     }
-    private fun verify(file: File, project: Project, width: Int, height: Int, fps: Int, cancelled: () -> Boolean) {
+    private fun verify(file: File, project: Project, width: Int, height: Int, color: ExportColor, fps: Int, cancelled: () -> Boolean) {
         checkCancelled(cancelled)
         val clip = ProjectStore.inspect(file)
         val extractor = MediaExtractor()
@@ -100,7 +102,7 @@ class MovieExports(private val root: File) {
             extractor.setDataSource(file.path)
             val format = (0 until extractor.trackCount).map { extractor.getTrackFormat(it) }
                 .first { it.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true }
-            check(format.getInteger(MediaFormat.KEY_WIDTH) == width && format.getInteger(MediaFormat.KEY_HEIGHT) == height) { "The exported movie has the wrong size" }
+            color.verify(format, width, height)
         } finally { extractor.release() }
         check(clip.video && clip.audio &&
             abs(clip.duration - project.duration) <= max(.12, 2.0 / fps)) { "The exported movie is incomplete" }
@@ -118,16 +120,15 @@ class MovieExports(private val root: File) {
             try { endpoints(true) } catch (e: Exception) { e.addSuppressed(driver); throw e }
         }
     }
-    private fun find(ticket: Ticket, project: Project, width: Int, height: Int, fps: Int, cancelled: () -> Boolean): Movie? {
-        val folder = directory(ticket.project)
-        val receipt = File(folder, "${ticket.key}.json")
+    private fun readMovie(receipt: File, cancelled: () -> Boolean): Movie? {
+        val key = receipt.nameWithoutExtension
         if (!receipt.isFile || receipt.length() !in 1..1048576) return null
         try {
             val info = JSONObject(receipt.readText())
-            if (info.getInt("version") != 1 || info.getString("key") != ticket.key) return null
-            val file = File(folder, "${ticket.key}.mp4")
+            if (info.getInt("version") != 1 || info.getString("key") != key ||
+                info.getString("project") != receipt.parentFile!!.name) return null
+            val file = receipt.resolveSibling("$key.mp4")
             if (!file.isFile || file.length() != info.getLong("bytes") || hash(file, cancelled) != info.getString("sha256")) return null
-            verify(file, project, width, height, fps, cancelled)
             return Movie(file,true,info.optDouble("editedAudioPeak").takeIf { it.isFinite() && it>=1.0592537 })
         } catch (e: InterruptedIOException) { throw e }
         catch (_: Exception) { return null }
@@ -152,19 +153,26 @@ class MovieExports(private val root: File) {
         checkpoints(project).forEach { it.deleteRecursively() }
     }
 
-    internal fun hasCheckpoint(store: ProjectStore, project: Project, width: Int, height: Int, color: ExportColor, fps: Int): Boolean {
-        val folders = checkpoints(project.id)
-        if (folders.isEmpty()) return false
-        val edit = editKey(store, project)
-        return folders.any { folder ->
-            runCatching {
-                val file = File(folder, "settings.json")
-                if (file.length() !in 1..2048) return@runCatching false
-                val marker = JSONObject(file.readText())
-                marker.getInt("width") == width && marker.getInt("height") == height && marker.getString("color") == color.name &&
-                    marker.getInt("fps") == fps && marker.getString("edit") == edit
-            }.getOrDefault(false)
+    internal fun status(store: ProjectStore, project: Project, width: Int, height: Int, color: ExportColor,
+                        fps: Int, cancelled: () -> Boolean = { false }): Status {
+        require(project.id.matches(projectId))
+        val folder = File(root, project.id)
+        val receipts = folder.listFiles().orEmpty().filter {
+            it.extension == "json" && it.nameWithoutExtension.matches(movieKey)
         }
+        val paused = checkpoints(project.id)
+        if (receipts.isEmpty() && paused.isEmpty()) return Status()
+        // A missing original prevents resuming, but the last finished movie can still be shared.
+        val key = try { ticket(store, project, width, height, color, cancelled, fps).key }
+            catch (e: InterruptedIOException) { throw e }
+            catch (_: Exception) { null }
+        val movie = receipts.sortedByDescending { it.nameWithoutExtension == key }
+            .firstNotNullOfOrNull { readMovie(it, cancelled) }
+        if (movie != null && movie.file.nameWithoutExtension == key) return Status(movie, current = true)
+        val checkpoint = paused.firstOrNull { it.nameWithoutExtension == key } ?: return Status(movie)
+        val frames = kotlin.math.ceil(project.duration * fps - 1e-7).toInt().coerceAtLeast(1)
+        val saved = MovieCheckpoint(checkpoint, width, height, color).savedFrames(frames, fps) { checkCancelled(cancelled) }
+        return Status(movie, savedSeconds = minOf(project.duration, saved.toDouble() / fps))
     }
 
     private fun movie(store: ProjectStore, project: Project, width: Int, height: Int, color: ExportColor,
@@ -175,12 +183,16 @@ class MovieExports(private val root: File) {
         val ticket = ticket(store, project, width, height, color, cancelled, fps)
         val folder = directory(ticket.project)
         for (file in folder.listFiles().orEmpty()) if (file.isFile && abandoned.matches(file.name)) file.delete()
-        find(ticket, project, width, height, fps, cancelled)?.let {
+        val published = File(folder, "${ticket.key}.json")
+        val cached = readMovie(published, cancelled)
+        if (cached != null && try {
+            verify(cached.file, project, width, height, color, fps, cancelled)
+            true
+        } catch (e: InterruptedIOException) { throw e } catch (_: Exception) { false }) {
             if (resume) discard(project.id)
-            checkCancelled(cancelled); progress(1f); return@synchronized it
+            checkCancelled(cancelled); progress(1f); return@synchronized cached
         }
         val file = File(folder, "${ticket.key}.mp4")
-        val published = File(folder, "${ticket.key}.json")
         if (!published.exists() && file.isFile) file.delete()
         val partial = File(folder, ".${ticket.key}-${uid()}.partial.mp4")
         val receipt = File(folder, ".${ticket.key}-${uid()}.partial.json")
@@ -188,14 +200,14 @@ class MovieExports(private val root: File) {
             val checkpoint = if (resume) {
                 val directory = File(folder, "${ticket.key}.resume")
                 check(directory.isDirectory || directory.mkdir()) { "Cannot save export progress" }
-                val saved = MovieCheckpoint(directory)
+                val saved = MovieCheckpoint(directory, width, height, color)
                 saved.prepare(JSONObject().put("width", width).put("height", height)
                     .put("fps", fps).put("color", color.name).put("edit", ticket.inputs.getString("edit")))
                 checkpoints(project.id).filter { it != directory }.forEach { it.deleteRecursively() }
                 saved
             } else null
             render(partial, checkpoint) { progress(it * .9f) }
-            verify(partial, project, width, height, fps, cancelled)
+            verify(partial, project, width, height, color, fps, cancelled)
             check(ticket.key == ticket(store, project, width, height, color, cancelled, fps).key) { "A source changed while the movie was rendering; export again" }
             val checksum = hash(partial, cancelled)
             progress(.95f)
@@ -218,6 +230,7 @@ class MovieExports(private val root: File) {
 
     private companion object {
         val publishing = Any()
+        val movieKey = Regex("[a-f0-9]{64}")
         val projectId = Regex("[A-Za-z0-9-]{1,100}")
         val abandoned = Regex("\\.[a-f0-9]{64}-[a-f0-9-]{36}\\.partial\\.(json|mp4(\\.video\\.mp4|\\.audio\\.m4a)?)")
     }

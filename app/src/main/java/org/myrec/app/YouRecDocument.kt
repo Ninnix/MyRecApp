@@ -791,7 +791,8 @@ object YouRecDocument {
                 ?.let(shape)?.let { (w,h) -> ((w+1) and -2) to ((h+1) and -2) }
         } ?: (1920 to 1080)
         var movie=YouRecMovieSettings.decode(header.optJSONObject("exportSettings"))
-        if (header.optString("myrecExportColor")==ExportColor.HLG.name) movie=movie.copy(color=ExportColor.HLG)
+        if (header.optString("myrecExportColor")==ExportColor.HLG.name) movie=movie.copy(color=ExportColor.HLG,matchSource=false)
+        else if (!header.isNull("myrecExportColor")) movie=movie.copy(matchSource=header.optBoolean("myrecMatchSource",false))
         val result=Project(id=header.getString("id"),name=header.getString("title"),width=size.first,height=size.second,
             fps=header.optInt("myrecTimelineFrameRate",movie.fps ?: 30),captureCount=0,movieSettings=movie)
         val membership=objects(array(timeline,"links")).flatMap { link -> (0 until link.getJSONArray("members").length()).map { link.getJSONArray("members").getString(it) to link.getString("id") } }.toMap()

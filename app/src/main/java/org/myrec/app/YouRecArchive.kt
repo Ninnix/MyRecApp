@@ -129,6 +129,7 @@ object YouRecArchive {
                 .put("exportSettings",YouRecMovieSettings.encode(portable.project))
                 .put("myrecTimelineFrameRate",portable.project.fps)
                 .put("myrecExportColor",portable.project.movieSettings.color.name)
+                .put("myrecMatchSource",portable.project.movieSettings.matchSource)
                 .put("myrecSession",JSONObject().put("version",1).put("captures",clips(portable.captures)).put("originals",clips(portable.originals)))
             val headerData=header.toString().toByteArray();metadata["project.json"]=headerData
             require(headerData.size<=32000000) { "The YouRec archive index is too large" }
@@ -261,7 +262,7 @@ object YouRecArchive {
                 val restored=ProjectAssets.remap(saved,id,current.name) { paths.getValue(it) }
                 if (header.isNull("myrecExportColor") && restored.project.clips.any { clip ->
                         clip.video && !clip.photo && File(clip.path).isFile && runCatching { WorkingColor.hdr(clip.path) }.getOrDefault(false)
-                    }) restored.project.movieSettings=restored.project.movieSettings.copy(color=ExportColor.HLG)
+                    }) restored.project.movieSettings=restored.project.movieSettings.copy(color=ExportColor.HLG,matchSource=false)
                 store.save(restored,false);published=true;File(destination,".myrec-restore").delete()
                 if (missing.isNotEmpty()) store.problems[id]="Restored ${current.name} with missing media. Its complete edit was retained."
                 ProjectArchive.Restored(restored.project,missing)

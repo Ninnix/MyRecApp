@@ -68,6 +68,19 @@ object ArchiveInterchangeTests {
                     check(movies.size==2 && movies.single { it.startsWith("Recovery/") }.endsWith("/unused.mp4")) { movies }
                 }
             }
+            test("HDR archive round trips preserve automatic color and an explicit SDR override") {
+                val source = File(store.media, "match-source.mp4")
+                i.context.assets.open("hdr-ramp.mp4").use { input -> source.outputStream().use { input.copyTo(it) } }
+                for (match in listOf(true, false)) {
+                    val project = Project(clips = mutableListOf(ProjectStore.inspect(source)), movieSettings = MovieSettings(matchSource = match))
+                    store.save(Editor(project), false)
+                    val file = File(root, "match-$match.zip")
+                    YouRecArchive.export(store, project, file, { false }, {})
+                    val restored = ProjectArchive.restore(store, file).project
+                    check(restored.movieSettings.matchSource == match)
+                    check(restored.movieColor() == if (match) ExportColor.HLG else ExportColor.SDR)
+                }
+            }
             test("current native archive retains timed grades and framing with the export settings and undo history") {
                 val clip=fixture("scoped-native.mp4")
                 val project=Editor(Project(clips=mutableListOf(clip),movieSettings=MovieSettings(

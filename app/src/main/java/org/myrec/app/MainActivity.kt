@@ -106,8 +106,7 @@ class MainActivity : Activity() {
     private var importAsProject = false
     private var exporting: Export? = null
     private var exportCanPause = false
-    private data class MovieRequest(val width: Int, val height: Int, val color: ExportColor, val fps: Int?)
-    private var moviePermission: MovieRequest? = null
+    private var moviePermission: (() -> Unit)? = null
     internal var choices: PopupWindow? = null
         private set
 
@@ -576,7 +575,7 @@ class MainActivity : Activity() {
         }
         if (code == 12) {
             val request = moviePermission; moviePermission = null
-            if (granted && request != null) export(request.width, request.height, request.color, request.fps)
+            if (granted && request != null) request()
             else message("Storage permission is needed to save a movie on Android 9")
         }
     }
@@ -1752,6 +1751,18 @@ class MainActivity : Activity() {
         return uri
     }
 
+    private fun shareMovie(uri: Uri) {
+        val share = Intent(Intent.ACTION_SEND).setType("video/mp4")
+            .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        share.clipData = ClipData.newRawUri("MyRec", uri)
+        startActivity(Intent.createChooser(share, "Share video"))
+    }
+
+    internal fun shareMovie(file: File) {
+        try { shareMovie(SharedImages.movie(this, file)) }
+        catch (_: Exception) { message("Cannot share this movie") }
+    }
+
     private fun movieFinished(uri: Uri, movie: MovieExports.Movie) {
         val file=movie.file
         panels.close(); message("Saved to Movies/MyRec")
@@ -1764,8 +1775,7 @@ class MainActivity : Activity() {
                 when (action) {
                     0 -> startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,"video/mp4")
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                    1 -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("video/mp4")
-                        .putExtra(Intent.EXTRA_STREAM,uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),"Share video"))
+                    1 -> shareMovie(uri)
                     2 -> saveDocument(file,"video/mp4","MyRec-${System.currentTimeMillis()}.mp4")
                 }
             } catch (e: ActivityNotFoundException) { message("No app is available to open this video") }
@@ -1822,18 +1832,39 @@ class MainActivity : Activity() {
         }
     }
 
-    fun pendingMovie(width: Int, height: Int, color: ExportColor, fps: Int): Boolean =
-        movieExports.hasCheckpoint(store, editor.project, width, height, color, fps)
+    internal fun movieStatus(width: Int, height: Int, fps: Int,
+                             show: (ExportColor, MovieExports.Status) -> Unit): () -> Unit {
+        val cancelled = AtomicBoolean()
+        val snapshot = editor.project.duplicate()
+        worker.execute {
+            val color = snapshot.movieColor(cancelled::get)
+            val status = try { movieExports.status(store, snapshot, width, height, color, fps, cancelled::get) }
+                catch (_: Exception) { MovieExports.Status() }
+            ui.post {
+                if (!cancelled.get() && !isDestroyed && !isFinishing && snapshot.id == editor.project.id) show(color, status)
+            }
+        }
+        return { cancelled.set(true) }
+    }
 
     fun discardMovie() { if (exporting == null) movieExports.discard(editor.project.id) }
 
+    private fun canSaveMovie(retry: () -> Unit): Boolean {
+        if (Build.VERSION.SDK_INT <= 28 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            moviePermission = retry
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),12)
+            return false
+        }
+        return true
+    }
+
+    internal fun saveMovie(movie: MovieExports.Movie) {
+        if (canSaveMovie { saveMovie(movie) }) exportJob("Saving video") { movie }
+    }
+
     fun export(width: Int, height: Int, color: ExportColor = ExportColor.SDR, fps: Int? = null) {
         if (exporting != null || editor.project.duration <= 0) return
-        if (Build.VERSION.SDK_INT <= 28 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-            moviePermission = MovieRequest(width, height, color, fps)
-            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE),12)
-            return
-        }
+        if (!canSaveMovie { export(width, height, color, fps) }) return
         val snapshot = editor.project.duplicate()
         exportJob("Exporting", resumable = fps != null) { job ->
             if (fps == null) movieExports.movie(store,snapshot,width,height,color,cancelled = { job.cancelled },

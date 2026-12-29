@@ -512,9 +512,15 @@ changes preserve pitch.
 
 ## Export
 
-Export saves H.264 SDR or HEVC 10-bit HLG with AAC stereo audio to
-`Movies/MyRec`, then offers playback and sharing. Resolution depends on the
-output shape and encoder. HDR and explicit Log use linear half-float working
+Export saves H.264 SDR, HEVC SDR or HEVC 10-bit HLG with AAC stereo audio to
+`Movies/MyRec`, then offers playback and sharing. Tap **Export settings** to
+change the resolution, frame rate or codec. **Match source** checks the video
+clips on the timeline. It selects ten-bit HLG if any source uses HLG or PQ,
+and H.264 SDR otherwise. An explicit codec and color choice stays in effect
+when you add or remove clips. Resolution depends on the output
+shape and encoder. At 50 and 60 fps, the video bitrate target rises with the
+frame rate up to the encoder limit. This gives moving details more room and
+can produce larger files. HDR and explicit Log use linear half-float working
 images. SDR output maps HDR highlights once per source layer; ordinary SDR
 layers retain their brightness. Bounded creative effects use the reference's
 working highlight shoulder. HDR output requires Main10 encoding, a ten-bit EGL
@@ -526,12 +532,18 @@ An unchanged completed movie is reused after checking the edit, output settings,
 source bytes, imported assets, orientation/color sidecars and movie checksum.
 The movie's first and last frames, size, duration and audio are verified before
 publication. Changing or damaging a source/output prevents reuse. A failed or
-cancelled replacement keeps the previous completed movie; a verified replacement
-retires it. The completed render remains available if saving to the gallery fails.
+cancelled replacement keeps the previous completed movie. Open **Export** to
+share the latest movie, save a file or save another copy to Movies. After
+an edit or settings change, **Previous export** identifies the earlier version
+until its replacement is complete. These actions also work after a gallery save fails.
 On Android 9, saving to Movies requires the system storage permission.
 
-Export and inference run while the app is open. A background export service and
-resuming unfinished picture sections remain open.
+Export and inference run while the app is open. Export saves independently
+seekable sections every three seconds while keeping the encoder running where
+possible. On reopening, **Video saved through** shows how much continuous
+footage passed the checksum, keyframe and timing checks. **Resume export** keeps
+verified sections and renders missing or damaged ones. Changing settings starts
+a fresh export. **Discard paused export** leaves the completed movie intact.
 
 ### Subtitle appearance and bookmarks
 

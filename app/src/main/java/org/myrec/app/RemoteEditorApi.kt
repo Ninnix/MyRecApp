@@ -353,10 +353,11 @@ internal class RemoteEditorApi(private val activity: MainActivity, original: Pro
                 val (w, h) = settings.resolution.size(p.width, p.height)
                 val fps = settings.fps ?: p.fps
                 startJob("export", { export.cancelled = true }) { running ->
-                    activity.movieExports.resumable(activity.store, p, w, h, settings.color, fps,
+                    val color = p.movieColor { closed || export.cancelled }
+                    activity.movieExports.resumable(activity.store, p, w, h, color, fps,
                         cancelled = { closed || export.cancelled }, progress = { running.progress = it },
                         editedAudioPeak = { export.editedAudioPeak }) { target, checkpoint, progress ->
-                        export.render(p, target, w, h, settings.color, fps, checkpoint, progress)
+                        export.render(p, target, w, h, color, fps, checkpoint, progress)
                     }
                 }
             }
