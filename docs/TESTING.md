@@ -4,6 +4,8 @@ Test the behavior a change can affect. A camera change needs a real camera;
 a layout change does not need a fresh model download. Run commands from the
 repository root.
 
+See the [YouRec coverage map](QA-COVERAGE.md) for shared workflows and physical acceptance checks.
+
 ## Build first
 
 ```sh
@@ -32,6 +34,25 @@ python3 scripts/test-device.py --serial SERIAL
 python3 scripts/test-device.py --serial SERIAL --parity
 ```
 
+For release QA alongside an existing install, use a separate package.
+Build both debug APKs together. The runner checks the application IDs before
+installing either APK. The temporary app uses its own files and permissions.
+
+```sh
+./scripts/build.sh -I scripts/qa.gradle :app:assembleDebug :app:assembleDebugAndroidTest
+python3 scripts/test-device.py --serial SERIAL --isolated --responsive-layout
+python3 scripts/test-remote-editor.py --serial SERIAL --package org.myrec.app.releaseqa
+```
+
+The remote check needs curl and ffprobe. It binds the test server to the
+phone's loopback interface and forwards a temporary USB port. The client
+pins the session certificate key and checks source frames, contact sheets,
+duplicates, draft previews, audio and video in the audition, commit retries,
+stale edits, splitting at the paused playhead, export and source integrity.
+Use a fresh fixture store for each run. After QA, uninstall only the two
+temporary packages created for the run, `org.myrec.app.releaseqa.test` and
+`org.myrec.app.releaseqa`. Their fixtures and recordings are disposable.
+
 The runner installs the app and test APK without clearing app data, grants
 camera/microphone access, and stores evidence in `artifacts/`. Test project
 metadata uses isolated cache folders. Recording and editor preferences use
@@ -58,9 +79,9 @@ restores access, retries the save, and verifies the latest edit was retained.
 | `--background-hexagon` | Require the optional Hexagon build and a compatible phone. Measure 12 moving frames and compare masks with the CPU graph. |
 | `--audio-performance` | With the three audio packs installed, compare CPU and WebGPU samples, frame times, interaction and worker failure. The benchmark explicitly runs GPU variants that normal editing avoids. |
 | `--background-performance` | Camera startup before surface layout, scalar/native and compact-guide agreement, exact camera readback orientation, fresh frames under an opaque preview, matched frame/mask prefetch, GPU/CPU FP32 agreement and service-death recovery, warm timings and actual drawn portrait/landscape preview and recording frame rates |
-| `--camera-assistance` | Actual face detection and manual-pan cancellation, gravity and Max angle preview, HDR HLG preservation, portrait/landscape dual dividers/diagonal/shapes/reset, starting-picture gesture ownership across the diagonal, paused camera setup changes; controlled GPU fixtures for no-face hold, mirrored panning, leveled edges, matching decoded movie pixels and reference diagonal coverage/opacity |
+| `--camera-assistance` | Rear and front pinch gestures, sensor zoom readback, actual face detection and manual-pan cancellation, gravity and Max angle preview, HDR HLG preservation, portrait/landscape dual dividers/diagonal/shapes/reset, starting-picture gesture ownership across the diagonal, paused camera setup changes; controlled GPU fixtures for no-face hold, mirrored panning, leveled edges, matching decoded movie pixels and reference diagonal coverage/opacity |
 | `--microphone` | Encoded AAC gain/stereo/priming, remembered input gain, portrait/landscape volume controls and clipping hold, one input across camera switches, read-failure recovery, SDR/HDR pause/resume, missing-audio pause/restart and one-minute SDR timing |
-| `--responsive-layout` | Actual screen pixels for Projects headings with cards and after scrolling, portrait/landscape/portrait navigation, inset-aware editor controls, five compact/tall screen sizes, unchanged project and recorder visibility |
+| `--responsive-layout` | Actual screen pixels for Projects headings with cards and after scrolling, portrait/landscape/portrait navigation, visible and hidden system bars, cutout and keyboard insets, five compact/tall screen sizes, unchanged project and recorder visibility |
 | `--hdr-graphics` | Missing HDR graphics requirements despite camera/codec support, exact extension names, actual ten-bit EGL probe, and preservation of an existing context/framebuffer |
 | `--hdr-color-parity` | Independent Log recovery equations, temperature/tint adaptation, O-Log interpretation, grading drafts and persistence, HDR/SDR preview/export agreement, native Log control probes, real P010 camera capture and ten-bit ramp/color-patch recording without external YUV textures |
 | `--stabilization` | Actual 60 fps/VFR presentation times, held frames at trims/seeks, rejection of isolated moving foreground, rendered shake reduction, bounded crops and rotation, reference reuse through split/trim/speed/freeze/copy/history/ZIP, checked cache reuse/corruption/source replacement, Off and legacy stability, cancellation, decoded export with unchanged audio/duration/source, portrait/landscape inspector comparison/apply/cancel/remove |
@@ -72,10 +93,10 @@ restores access, retries the save, and verifies the latest edit was retained.
 | `--audio-editing` | Reference Low-cut/EQ frequency response, neutral/headroom gain, stereo state across buffer sizes, mixer seeks, new-stage persistence/reset/undo and legacy stability; pitch/length/stereo and deterministic stretch/seek checks, cancellation, fade/censor persistence and archives, preview/export timing, MP4 AAC priming, tool apply/remove/undo in both orientations |
 | `--movie-exports` | Saved picture timing and integrity, latest and previous movie actions, read-only sharing, edit/source/settings identity, same-size/timestamp changes, damaged receipts, HDR refusal and SDR retry/resume, codec checks, cancellation, verified replacement and gallery publication/reuse on API 29+ |
 | `--export-timing` | Warm up the encoder, then time three 15.3-second H.264 exports at each of 360p and 720p. Check all 459 timestamps and seekable section starts. Compare the luma of 24 decoded 60 fps frames with the uncompressed render and save timings, PSNR and bytes in `artifacts/export-timing.json`. |
-| `--covers` | Scoped chronological choices, refresh, immutable full-resolution composed JPEGs through rotation, read-only provider metadata/bytes and traversal rejection, cancelled generation and unchanged edit history |
+| `--covers` | Scoped chronological choices, refresh, full-resolution JPEGs through rotation, bounded 4K detail previews on first and cached loads, read-only provider metadata/bytes and traversal rejection, cancelled generation and unchanged edit history |
 | `--originals` | Original access with unreadable/newer metadata, bounded path scanning, external symlinks/cycles, verified bulk copies and real Android Files folder permission/write/read/cleanup, duplicate names, failure/cancel cleanup, independent recovered projects and sidecars, failed-index recovery, review Start/End through rotation and append/undo, both orientations and picker cancellation |
 | `--preview` | Continuous pinch, pan/reset, inspection without changing edits, Crop Inspect, immediate pause state, cancelled startup, actual draft EOF and replay |
-| `--editor-performance` | Overlay and filmstrip reuse, on-screen SDR Surface playback and bitmap handoff, mixed-rate edited playback and the final frame after a burst of seeks |
+| `--editor-performance` | EXIF-rotated panoramas, preview allocations, overlay and filmstrip reuse, source, graded and audio-only playback endings in full screen, on-screen SDR Surface playback and bitmap handoff, mixed-rate edited playback and the final frame after a burst of seeks |
 | `--effect-contracts` | Linear RGB sampling, source-time parameters, fixed rendering order, old-project conversion, shared/per-clip drafts, source keys and A/B motion/history/ZIP transfer, channel pads and touch/accessibility, primary grading, film-color/Halation/Noir goldens and grain presentation clock, inspector controls in both orientations, Kaleidoscope wedge math/guide gestures; CUBE/Log, Dolly separation, RNNoise source stereo/tails, pause/subtitle/hold persistence and portrait/landscape workspaces |
 | `--storage` | Persistent history/redo, typed capture recipes in originals/ledger/receipts/ZIPs, immutable revisions, bounded decoded history cache/private copies and changed/missing disk checks, read timing for 65 states × 15 clips, legacy upgrade, recovery indexes, future-schema refusal, save failure, independent copies, deletion safety, checksum relinking, staging cleanup, damaged-history repair and Record here/voiceover receipt recovery |
 | `--archives` | ZIP checksums, source/history/redo assets, sidecars, missing/damaged media and checked relinking, unsafe paths, future versions, cancellation, no overwrite; native-only crop/mirror pixels, animated image opacity, placement/title composition, held-frame styling/audio offsets, generated Still joins, shared photo/overlay assets; nested/trimmed OTIO tracks and dissolve phase, actual document-provider tree copies, ambiguous media and changed/cancelled imports |
@@ -93,21 +114,28 @@ restores access, retries the save, and verifies the latest edit was retained.
 | `--timeline` | Thumbnails scroll together across split boundaries; clip data stays unchanged |
 | `--composition` | Encoded pixels for five dual layouts, round masks, swaps, normal framing, four rotations |
 | `--camera-gaps` | Real concurrent capture, layout changes, pause/resume, timing, Main10 HLG metadata, HDR decode/SDR export, live effect ranges |
-| `--live-rotation` | Display rotation during one SDR, HDR, or dual take; UI reflow and saved-frame comparison |
-| `--capture-controls` | Simplified toolbar, Camera settings and color/setup locks, lower-strip Layout, Mark/Pause positions, saved marks, torch, front-light width/color/opacity, custom Grid/Spectrum/RGB sheet with immediate persistence and close in both orientations, rounded border/resize, brightness restoration and saved-edge pixels, PiP movement/resize/swaps |
+| `--live-rotation` | Window pixel checks while switching lenses, display rotation during one SDR, HDR, or dual take; UI reflow and saved-frame comparison |
+| `--capture-controls` | Physical 1× and 2× zoom readbacks, duration swipe, teleprompter position through resize, record, pause and resume, toolbar, Camera settings and color/setup locks, lower-strip Layout, Mark/Pause positions, saved marks, torch, front-light width/color/opacity, custom Grid/Spectrum/RGB sheet with immediate persistence and close in both orientations, rounded border/resize, brightness restoration and saved-edge pixels, PiP movement/resize/swaps |
 | `--media-editing` | Portrait/landscape copy/paste, horizontal overlaps and lower-card selection, release-position snapping, free scrubbing until release, snap targets and Off, frame/cut-aligned marks, minimum selection length and Move end, shared Snap to cuts/Tools preference across fresh activities, neighbor modes, long-press selection, stable Move rows, exact boundary picking, Cancel/Done, Placement, audio import and ordered mixed photo/video import/export, persistence, foreground pixels and decoded sound, real voiceover passes/audition/discard and rotation |
 | `--playback` | Moving frames in a fifth take after seeking earlier takes |
 | `--camera-preview` | All independent selfie preview/save mirror combinations in portrait/landscape, saved-switch lock during a take and Kaleidoscope framing |
 | `--camera-entry` | Four Projects-to-Record transitions, fresh preview timestamps, first-frame handoff and Back during startup. Writes tap duration, maximum UI gap and time to first live frame to `artifacts/camera-entry.json`. Saves no recordings. |
 | `--camera-recovery` | Simulates transient and persistent Camera2 open failures on a phone with front and rear cameras. Checks live preview frames, fallback and cancellation on leaving capture. Saves no recordings. |
-| `--capture-compatibility` | Unsupported HDR repeated requests and disabled UI touch on each camera, a request during SDR recording, and a decoded playable result |
+| `--capture-compatibility` | Software HDR chart and decoded SDR after a mid-take HDR request. Reports a skip for fallback settings when every camera supports native HDR |
 | `--capture-endurance` | Eleven-minute SDR take without user input, visible and awake recorder, pause/resume and marker, memory and thermal samples, full track timestamp continuity, AV drift, endpoint decoding and source checksum with cleanup of the test take |
 | `--zoom-cadence` | Recorded H.264 timestamps and Camera2 sensor timestamps through repeated rear-camera zoom presets, with a cadence report in `zoom-cadence.json` |
 | `--capture-focus` | Tap-to-focus regions and focus boxes in both orientations, tap-to-focus during a take, reference peaking pixels, and per-camera manual-focus recall |
-| `--transition-parity` | Style picker layout and accessibility, split framing, nine transition renders, picture and audio fitting, and Flash Cut at the chosen export frame rate |
-| `--references` | Project delete/restore, shared-media safety, project controls, mirror geometry, RGB offsets |
+| `--transition-parity` | 90 seeded neighboring transition edits, undo, redo, storage, style picker layout and accessibility, split framing, nine transition renders, picture and audio fitting, and Flash Cut at the chosen export frame rate |
+| `--references` | Project delete/restore, cleanup review and cancellation, missing and damaged dates, stale confirmations, shared-media safety, project controls, mirror geometry, RGB offsets |
 | `--new-ui` | Live effects sheet, Clear all, Widescreen, 4:5 crop, quarter turns |
 | `--hdr-color` | Full/limited P010 patches through GL, C11, decoder, and Main10 encoder; primaries detection and sidecars |
+| `--camera-start` | Window pixels, texture edges and decoded first frames during startup and restart |
+| `--camera-quality` | Fit and Fill, advertised resolutions and rates, per-lens SDR and HLG, dual capture and incompatible lenses |
+| `--capture-rates` | Selected 24/30/60 fps, immediate restart, decoder startup and displayed editor frames |
+| `--capture-motion` | Front and rear switches, concurrent camera opening and layout timing |
+| `--remaining-parity` | Streaming audio and recovery, deferred history, independent mirror axes, project lists and stabilization |
+| `--text` | Text styles, placement and title rendering |
+| `--existing-effects` | Editing and rendering existing effects |
 | `--capture-cadence` | Compares live TextureView updates, per-lens Camera2 timestamps and saved 1080p30 presentation timestamps for single, dual, HLG, Software HDR, horizon, stabilization and lens changes. Writes `artifacts/capture-cadence.json`. |
 | `--hdr-playback` | Plays and scrubs each moving HLG MP4 in `/sdcard/Android/data/org.myrec.app/files/hdr-preview-fixtures/` in the editor. Counts distinct displayed pictures during three seconds of playback and checks three separate seeks. Writes `artifacts/hdr-playback.json`. |
 | `--hdr-scene` | SDR/HDR scene comparison and a direct HDR recording bypassing the compositor |
@@ -163,11 +191,11 @@ keep USB connected until the endpoint decoding and checksum finish. The report
 is `capture-endurance.json` in the app's external-files directory.
 
 Build and install debug app and instrumentation APKs with a separate
-`applicationIdSuffix`, such as `.reliabilityqa`. Grant Camera and Microphone to
+`applicationIdSuffix`, such as `.releaseqa` from the isolated build above. Grant Camera and Microphone to
 the isolated package before passing `--device-checks`.
 
 ```sh
-python3 scripts/test-reliability.py --serial SERIAL --package org.myrec.app.reliabilityqa --device-checks
+python3 scripts/test-reliability.py --serial SERIAL --package org.myrec.app.releaseqa --device-checks
 ```
 
 Use `--active-take` with the same isolated package to stop the process while it

@@ -762,7 +762,14 @@ class ProjectStore(val root: File) {
     }
 
     // The index timestamp belongs to the last edit, even after moving it to trash.
-    private fun deletionTime(project: String) = File(deleted, "${id(project)}.tombstone").lastModified()
+    private fun deletionTime(project: String): Long {
+        val marker = File(deleted, "${id(project)}.tombstone")
+        // An unknown date must never qualify a project for automatic cleanup suggestions.
+        if (marker.length() != project.length.toLong()) return 0
+        return try {
+            if (marker.readText() == project) marker.lastModified() else 0
+        } catch (_: java.io.IOException) { 0 }
+    }
 
     fun expired(cards: List<ProjectCard>, now: Long = System.currentTimeMillis()): List<ProjectCard> {
         val cutoff = java.util.Calendar.getInstance().apply {

@@ -60,14 +60,14 @@ object CameraAssistanceDeviceTests {
             }
             error("Missing $label")
         }
-        fun twoFingerPan(fromX: Float,fromY: Float,toX: Float,toY: Float,gap: Float=.06f) {
+        fun twoFingers(fromX: Float,fromY: Float,toX: Float,toY: Float,gap: Float=.06f,endGap: Float=gap) {
             main {
                 val view=(0 until capture.childCount).map { capture.getChildAt(it) }.filterIsInstance<TextureView>().single()
                 val now=SystemClock.uptimeMillis()
                 val properties=Array(2) { i -> MotionEvent.PointerProperties().apply { id=i; toolType=MotionEvent.TOOL_TYPE_FINGER } }
                 fun send(action: Int,count: Int,progress: Float) {
                     val coords=Array(count) { i -> MotionEvent.PointerCoords().apply {
-                        x=view.left+(fromX+gap*i+(toX-fromX)*progress)*view.width
+                        x=view.left+(fromX+gap*i+(toX-fromX+(endGap-gap)*i)*progress)*view.width
                         y=view.top+(fromY+(toY-fromY)*progress)*view.height
                         pressure=1f; size=1f
                     } }
@@ -84,6 +84,23 @@ object CameraAssistanceDeviceTests {
         val front=manager.cameraIdList.first { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT }
         val rear=manager.cameraIdList.first { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK }
         try {
+            for (id in listOf(rear, front)) {
+                val info = manager.getCameraCharacteristics(id)
+                val max = info.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+                if (max < 2f) continue
+                test("camera $id pinch changes the lens readback and the 1× preset restores it") {
+                    main { capture.switchCamera(id, 1f) }
+                    fun zoom() = capture.latestResult?.let { CameraFaces.zoom(info, it) } ?: 0.0
+                    waitFor("Camera did not reach 1×") {
+                        capture.readyToRecord && capture.front == (id == front) && abs(zoom() - 1) < .01
+                    }
+                    twoFingers(.35f,.5f,.14f,.5f,.3f,.72f)
+                    waitFor("Pinch did not zoom the live lens") { capture.currentZoom > 1.3f && zoom() > 1.3 }
+                    tap("zoom"); tap("z:1.0")
+                    waitFor("1× did not restore the lens") { capture.currentZoom == 1f && abs(zoom() - 1) < .01 }
+                    tap("zoom")
+                }
+            }
             test("real front camera negotiates full-view face following and records its framing") {
                 main { capture.setHdr(false); capture.switchCamera(front) }
                 waitFor("Front camera did not become ready") { capture.readyToRecord && capture.front }
@@ -191,11 +208,11 @@ object CameraAssistanceDeviceTests {
                     compositor().gesture(.75f,.7f,0f,0f,2f)
                 }
                 val beforePan=compositor().assistanceState().map { it.take(3) }
-                twoFingerPan(.2f,.35f,.75f,.7f)
+                twoFingers(.2f,.35f,.75f,.7f)
                 val crossed=compositor().assistanceState().map { it.take(3) }
                 check(crossed[0][0]<beforePan[0][0]-.2 && crossed[0][1]<beforePan[0][1]-.2)
                 check(crossed[1]==beforePan[1]) { "Crossing the diagonal changed the other camera" }
-                twoFingerPan(.35f,.45f,.4f,.5f,.35f)
+                twoFingers(.35f,.45f,.4f,.5f,.35f)
                 check(compositor().assistanceState().map { it.take(3) }==crossed) { "Touches starting in different triangles changed a camera" }
                 report.put("diagonalGestureOwnership",true)
                 for (orientation in intArrayOf(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)) {
@@ -225,7 +242,7 @@ object CameraAssistanceDeviceTests {
                     }
                     val inset=compositor().insetBounds()!!
                     val gap=inset.width()*.25f
-                    twoFingerPan(inset.centerX()-gap/2,inset.centerY(),inset.centerX()-gap/2-.05f,inset.centerY()+.05f,gap)
+                    twoFingers(inset.centerX()-gap/2,inset.centerY(),inset.centerX()-gap/2-.05f,inset.centerY()+.05f,gap)
                     val movedInset=compositor().insetBounds()!!
                     check(abs(movedInset.centerX()-inset.centerX()+.05f)<.01 && abs(movedInset.centerY()-inset.centerY()-.05f)<.01)
                     check(capture.faceFollowEnabled) { "Moving the floating view cancelled face following" }

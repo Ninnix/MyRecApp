@@ -153,6 +153,41 @@ object TransitionParityTests {
             editor.undo()
             check(abs(editor.project.duration-6.0)<.000001)
         }
+        test("90 three-clip edits fit adjacent picture and audio handles across undo and reopen") {
+            val random = kotlin.random.Random(71)
+            val styles = Effects.transitions.toList()
+            val store = ProjectStore(File(a.cacheDir, "transition-stress"))
+            repeat(90) { trial ->
+                var start = 0.0
+                val clips = MutableList(3) {
+                    Clip(path = asset.path, sourceOut = random.nextDouble(.2, 4.0), start = start)
+                        .also { start = it.end }
+                }
+                val editor = Editor(Project(clips = clips))
+                for (i in 0..clips.size) {
+                    val left = clips.getOrNull(i - 1)
+                    val right = clips.getOrNull(i)
+                    val style = styles[(trial + i) % styles.size]
+                    val controls = TransitionControls(audioOffset = random.nextDouble(-2.0, 2.0),
+                        audioBlend = random.nextDouble(2.0), stillDissolve = if (style == "Still") random.nextDouble() else 0.0)
+                    editor.putTransition(Transition(at = left?.end ?: 0.0, leftId = left?.id, rightId = right?.id,
+                        kind = style, duration = random.nextDouble(.1, 3.1), hold = random.nextDouble(10.0), controls = controls))
+                }
+                val edit = editor.project.duplicate()
+                check(edit.transitions.isNotEmpty())
+                editor.undo()
+                editor.redo()
+                val reopened = store.decode(store.encode(editor.project))
+                check(reopened.transitions == edit.transitions) { "Transition round trip failed at trial $trial" }
+                for (clip in reopened.clips) {
+                    val head = reopened.transitions.filter { it.rightId == clip.id }.sumOf { it.handleCosts().second }
+                    val tail = reopened.transitions.filter { it.leftId == clip.id }.sumOf { it.handleCosts().first }
+                    check(head + tail <= clip.duration + 1.0 / 240000) {
+                        "trial=$trial incoming=$head outgoing=$tail duration=${clip.duration}"
+                    }
+                }
+            }
+        }
     }
 
     private fun render(a: MainActivity) {

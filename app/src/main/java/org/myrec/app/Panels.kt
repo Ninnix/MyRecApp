@@ -1263,7 +1263,6 @@ class Panels(private val a: MainActivity) {
         } catch (failure: Exception) { hint(list,failure.message ?: "Cannot list original files") }
     }
 
-    private var reviewedTrash = false
 
     private fun importMenu(anchor: View) {
         val list = column().apply {
@@ -1325,6 +1324,7 @@ class Panels(private val a: MainActivity) {
     }
 
     fun projects(deleted: Boolean = false) {
+        val entering = panel == null || title != "Projects" && title != "Recently deleted"
         a.remoteEditor.stop()
         close(false)
         coveredEditor = a.editorView.visibility == View.VISIBLE
@@ -1457,10 +1457,11 @@ class Panels(private val a: MainActivity) {
                 projects(deleted)
             }.also { it.show() }
         }
-        if (deleted && trash.isNotEmpty())
-            button(content, "Delete All", RED) { confirmRemoval(trash, "Empty Recently Deleted?") }
-        if (!deleted && !reviewedTrash && expired.isNotEmpty() && a.store.problems.isEmpty()) {
-            reviewedTrash = true
+        if (deleted) {
+            if (trash.isEmpty()) hint(content, "No recently deleted projects")
+            else button(content, "Delete All", RED) { confirmRemoval(trash, "Empty Recently Deleted?") }
+        }
+        if (!deleted && entering && expired.isNotEmpty() && a.store.problems.isEmpty()) {
             confirmRemoval(expired, "Delete older projects?", true)
         }
         if (a.store.problems.isNotEmpty()) {
@@ -1614,13 +1615,14 @@ class Panels(private val a: MainActivity) {
                 LinearLayout.LayoutParams(px(62f), px(42f)).apply { leftMargin = px(6f) },
             )
             if (deleted) {
-                if (summary in expired) hint(card, "Over 30 days")
+                if (summary.deletedAt <= 0) hint(card, "Deletion date unavailable")
+                else if (summary in expired) hint(card, "Over 30 days")
                 add(
                     card,
                     pill("Restore", Color.rgb(22, 87, 179), Color.WHITE) {
                         a.store.restore(project)
                         projects(true)
-                    },
+                    }.apply { contentDescription = "Restore ${project.name}" },
                     38f,
                 )
             } else add(card, buttons, 42f)
@@ -1658,7 +1660,7 @@ class Panels(private val a: MainActivity) {
             return wrapper
         }
         val footer=column().apply { setPadding(px(16f),0,px(16f),px(18f)) }
-        if (!deleted) {
+        if (!deleted && trash.isNotEmpty()) {
             space(footer, 3f)
             add(
                 footer,

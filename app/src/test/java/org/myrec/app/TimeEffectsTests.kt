@@ -11,6 +11,50 @@ object TimeEffectsTests {
             }
             return Clip(path = "a", sourceOut = 4.0, effects = mutableListOf(effect))
         }
+        test("linked splits preserve both clocks through 2000 speed and pause combinations") {
+            val random = kotlin.random.Random(21)
+            fun ticks(t: Double) = (t * 240000).roundToLong()
+            repeat(2000) { trial ->
+                val rate = random.nextDouble(.25, 4.0)
+                val gap = SourceInterval(random.nextDouble(.5, .8), random.nextDouble(1.2, 1.5))
+                val pause = PauseReview(before = 0.0, after = 0.0, analyzed = SourceInterval(0.0, 4.0),
+                    candidates = listOf(PauseCandidate(raw = gap)))
+                val picture = Clip(path = "take", sourceOut = 4.0, rate = rate, pauses = pause, audio = false)
+                val sound = picture.copy(id = uid(), video = false, audio = true)
+                val editor = Editor(Project(clips = mutableListOf(picture, sound)))
+                val end = ticks((4.0 - gap.duration) / rate)
+                val cut = (end * random.nextDouble(.1, .9)).toLong()
+                val at = cut / 240000.0
+                val source = at * rate + if (at * rate >= gap.start) gap.duration else 0.0
+                editor.select(picture)
+                check(editor.split(at))
+                val parts = editor.project.clips
+                for (video in listOf(true, false)) {
+                    val pair = parts.filter { it.video == video }.sortedBy { it.start }
+                    check(pair.size == 2 && ticks(pair[0].end) == cut && ticks(pair[1].start) == cut &&
+                        ticks(pair[1].end) == end && ticks(pair[1].sourceIn) == ticks(source)) {
+                        "trial=$trial rate=$rate gap=$gap cut=$cut video=$video"
+                    }
+                }
+                editor.clearSelection()
+                editor.range = at..(end / 240000.0)
+                val right = editor.targets()
+                check(right.size == 2 && right.all { ticks(it.start) == cut }) { "Range drift at trial $trial" }
+                if (trial < 50) {
+                    val before = editor.project.duplicate()
+                    editor.setGain(-6f)
+                    val changed = editor.project.clips.single { it.gainDb == -6f }
+                    check(changed.audio && ticks(changed.start) == cut)
+                    editor.undo()
+                    check(editor.project == before)
+                    editor.range = at..(end / 240000.0)
+                    editor.deleteSelection()
+                    check(editor.project.clips.size == 2 && editor.project.clips.all { ticks(it.end) == cut })
+                    editor.undo()
+                    check(editor.project == before)
+                }
+            }
+        }
         test("animated step speed has one inverse source clock and constant-rate audio pieces") {
             val clip = animated()
             check(clip.duration == 6.0)

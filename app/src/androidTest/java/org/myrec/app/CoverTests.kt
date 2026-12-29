@@ -4,9 +4,11 @@ import android.app.Instrumentation
 import android.content.pm.ActivityInfo
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.widget.ImageView
 import android.widget.TextView
 import java.io.File
 import kotlin.math.abs
@@ -122,6 +124,38 @@ object CoverTests {
                     val bad = uri.buildUpon().path("").appendPath("../${outside.name}").build()
                     check(runCatching { a.contentResolver.openInputStream(bad)?.close() }.isFailure)
                 } finally { outside.delete() }
+            }
+            test("4K cover navigation reopens the original JPEG with a display-sized bitmap") {
+                val before = directory.listFiles().orEmpty().toSet()
+                onMain {
+                    a.editor.load(project.duplicate().copy(width = 3840, height = 2160))
+                    a.panels.cover()
+                    check(tiles(a.root)[3].performClick())
+                }
+                fun inspect() {
+                    awaitReady()
+                    onMain {
+                        val view = find(a.root, "Cover image, 3840 × 2160 pixels") as ImageView
+                        val image = (view.drawable as BitmapDrawable).bitmap
+                        check(image.width <= view.width && image.height <= view.height)
+                        check(image.width == minOf(view.width, (view.height * 16.0 / 9).toInt(), 3840) ||
+                            image.height == minOf(view.height, (view.width * 9.0 / 16).toInt(), 2160))
+                        i.sendStatus(0, android.os.Bundle().apply {
+                            putString("stream", "4K cover preview ${image.width} × ${image.height}, ${image.allocationByteCount} bytes\n")
+                        })
+                    }
+                }
+                inspect()
+                val jpeg = directory.listFiles()!!.single { it !in before && it.extension == "jpg" }
+                check(PhotoSource.shape(jpeg.path) == 3840 to 2160)
+                val bytes = jpeg.readBytes()
+                for (button in listOf("Next frame", "Previous frame")) {
+                    onMain { check(find(a.root, button)!!.performClick()) }
+                    inspect()
+                }
+                check(jpeg.readBytes().contentEquals(bytes))
+                check(directory.listFiles()!!.count { it !in before && it.extension == "jpg" } == 2)
+                onMain { a.panels.close() }
             }
             test("closing cover generation cannot publish late views or alter the timeline") {
                 onMain {

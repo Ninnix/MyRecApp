@@ -146,13 +146,21 @@ object CameraStartupTest {
             63-(columns.lastOrNull() ?: -1),63-(rows.lastOrNull() ?: -1))
     }
 
-    private fun light(image: Bitmap): Int {
+    internal fun light(image: Bitmap): Int {
         var total=0
         for (y in 0 until image.height) for (x in 0 until image.width) {
             val pixel=image.getPixel(x,y)
             total+=maxOf(pixel and 255,(pixel shr 8) and 255,(pixel shr 16) and 255)
         }
         return total/(image.width*image.height)
+    }
+
+    internal fun previewRegion(a: MainActivity): Rect {
+        val at = IntArray(2)
+        a.root.getLocationInWindow(at)
+        val x = a.root.width / 2
+        val y = a.root.height / 2
+        return Rect(x-x/3, y-y/3, x+x/3, y+y/3).apply { offset(at[0], at[1]) }
     }
 
     fun run(a: MainActivity,main: (()->Unit)->Unit,test: (String,()->Unit)->Unit) {
@@ -174,10 +182,8 @@ object CameraStartupTest {
         var seen=false
         fun sampleWindow() {
             if (!sampling) return
-            val x=a.root.width/2
-            val y=a.root.height/2
-            if (x==0 || y==0) { a.root.postOnAnimation(::sampleWindow); return }
-            val region=Rect(x-x/3,y-y/3,x+x/3,y+y/3)
+            val region=previewRegion(a)
+            if (region.isEmpty) { a.root.postOnAnimation(::sampleWindow); return }
             PixelCopy.request(a.window,region,sample,{ result ->
                 if (!sampling) return@request
                 if (result==PixelCopy.SUCCESS) {

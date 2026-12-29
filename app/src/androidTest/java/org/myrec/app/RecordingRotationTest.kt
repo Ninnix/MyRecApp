@@ -5,6 +5,7 @@ import android.content.pm.ActivityInfo
 import android.graphics.*
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.view.PixelCopy
 import java.io.File
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -54,16 +55,45 @@ object RecordingRotationTest {
                         CameraCharacteristics.LENS_FACING_BACK
                 }
                 val session = Capture::class.java.getDeclaredField("session").apply { isAccessible = true }
+                val outgoing = Capture::class.java.getDeclaredField("outgoing").apply { isAccessible = true }
                 val preview = capture.getChildAt(0) as android.view.TextureView
-                fun awaitPicture(after: Long, condition: () -> Boolean) {
+                fun switch(id: String) {
+                    val before = checkNotNull(preview.getBitmap(24, 24))
+                    val level = try { CameraStartupTest.light(before) } finally { before.recycle() }
+                    check(level > 3) { "Preview is dark before switching lenses (level $level). Check the scene." }
+                    capture.switchCamera(id)
+                    // Concurrent lenses keep streaming. Sequential switches hold the last picture.
+                    check(capture.holdingPreview || outgoing.get(capture) != null) { "No picture source during lens switch" }
+                }
+                fun awaitPicture(after: Long, watch: Boolean = false, condition: () -> Boolean) {
                     val deadline = android.os.SystemClock.uptimeMillis() + 3000
                     var ready = false
+                    val sample = if (watch) Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888) else null
+                    var samples = 0
                     while (!ready && android.os.SystemClock.uptimeMillis() < deadline) {
+                        val copied = java.util.concurrent.CountDownLatch(1)
+                        var result = PixelCopy.ERROR_UNKNOWN
                         onMain {
                             ready = !capture.holdingPreview && capture.readyToRecord && condition() &&
                                 (preview.surfaceTexture?.timestamp ?: 0) > after
+                            if (sample != null) PixelCopy.request(a.window, CameraStartupTest.previewRegion(a), sample,
+                                { result = it; copied.countDown() }, a.root.handler)
+                        }
+                        if (sample != null) {
+                            check(copied.await(1, java.util.concurrent.TimeUnit.SECONDS))
+                            if (result == PixelCopy.SUCCESS) {
+                                check(CameraStartupTest.light(sample) > 3) { "Black preview during lens switch at sample $samples" }
+                                samples++
+                            }
                         }
                         if (!ready) Thread.sleep(25)
+                    }
+                    sample?.recycle()
+                    if (watch) {
+                        check(samples > 1) { "Insufficient visible frames during lens switch" }
+                        instrumentation.sendStatus(0, android.os.Bundle().apply {
+                            putString("stream", "Lens switch sampled $samples lit window frames\n")
+                        })
                     }
                     check(ready) { "The preview did not surface a frame in the new configuration" }
                 }
@@ -79,17 +109,15 @@ object RecordingRotationTest {
                 onMain {
                     check(session.get(capture) === original) { "Idle orientation changed the live camera session" }
                     before = preview.surfaceTexture!!.timestamp
-                    capture.switchCamera(rear)
-                    check(capture.holdingPreview) { "Lens switch did not hold the last displayed frame" }
+                    switch(rear)
                 }
-                awaitPicture(before) { !capture.front && session.get(capture) !== original }
+                awaitPicture(before, watch = true) { !capture.front && session.get(capture) !== original }
                 onMain {
                     before = preview.surfaceTexture!!.timestamp
-                    capture.switchCamera(front)
+                    switch(front)
                     a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    check(capture.holdingPreview)
                 }
-                awaitPicture(before) { capture.front && preview.height > preview.width }
+                awaitPicture(before, watch = true) { capture.front && preview.height > preview.width }
             }
             for (mode in modes) test("$mode capture and UI follow display rotation in one take") {
                 onMain {

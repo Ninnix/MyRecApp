@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.RectF
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.ListView
 import android.widget.TextView
 import java.io.File
@@ -27,6 +28,19 @@ object ResponsiveLayoutTests {
         }
         Thread.sleep(800)
         val original = a.store.encode(a.editor.project).toString()
+        if (android.os.Build.VERSION.SDK_INT >= 30) test("cutout, navigation and keyboard insets use the largest obstruction on each edge") {
+            val bars = WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.statusBars(), android.graphics.Insets.of(0, 60, 0, 0))
+                .setInsets(WindowInsets.Type.displayCutout(), android.graphics.Insets.of(0, 85, 0, 0))
+                .setInsets(WindowInsets.Type.navigationBars(), android.graphics.Insets.of(0, 0, 0, 120))
+            check(SafeArea.window(bars.build()) == android.graphics.Rect(0, 85, 0, 120))
+            bars.setInsets(WindowInsets.Type.ime(), android.graphics.Insets.of(0, 0, 0, 740))
+            check(SafeArea.window(bars.build()) == android.graphics.Rect(0, 85, 0, 740))
+            val landscape = WindowInsets.Builder()
+                .setInsets(WindowInsets.Type.displayCutout(), android.graphics.Insets.of(92, 0, 0, 0))
+                .setInsets(WindowInsets.Type.navigationBars(), android.graphics.Insets.of(0, 0, 120, 0))
+            check(SafeArea.window(landscape.build()) == android.graphics.Rect(92, 0, 120, 0))
+        }
         fun find(view: View, text: String): View? {
             if (view.contentDescription?.toString() == text || view is TextView && view.text.toString() == text) return view
             if (view is ViewGroup) repeat(view.childCount) { find(view.getChildAt(it),text)?.let { return it } }
@@ -64,6 +78,29 @@ object ResponsiveLayoutTests {
             "portrait-return" to ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)) {
             main { a.panels.close(); a.requestedOrientation=orientation }
             Thread.sleep(800)
+            if (android.os.Build.VERSION.SDK_INT >= 30) test("$name system bars show and hide without covering the editor or leaving padding") {
+                val bars = WindowInsets.Type.systemBars()
+                for (visible in listOf(true, false)) {
+                    main {
+                        val controller = checkNotNull(a.window.insetsController)
+                        if (visible) controller.show(bars) else controller.hide(bars)
+                    }
+                    Thread.sleep(700)
+                    main {
+                        val window = a.window.decorView
+                        val insets = window.rootWindowInsets
+                        check(insets.isVisible(WindowInsets.Type.statusBars()) == visible)
+                        val safe = SafeArea.window(insets)
+                        val at = IntArray(2)
+                        a.root.getLocationInWindow(at)
+                        check(at[0] == safe.left && at[1] == safe.top &&
+                            at[0] + a.root.width == window.width - safe.right &&
+                            at[1] + a.root.height == window.height - safe.bottom) {
+                            "$name visible=$visible window=${window.width}×${window.height} safe=$safe root=${at.toList()} ${a.root.width}×${a.root.height}"
+                        }
+                    }
+                }
+            }
             test("$name editor keeps its header and controls inside the usable screen") {
                 main {
                     check(a.editorView.visibility == View.VISIBLE)
@@ -101,6 +138,40 @@ object ResponsiveLayoutTests {
                 }
             }
             main { a.panels.close() }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) test("the keyboard leaves the bottom input visible and the editor recovers its height") {
+            val ime = WindowInsets.Type.ime()
+            val height = a.root.height
+            lateinit var field: android.widget.EditText
+            main {
+                field = android.widget.EditText(a)
+                a.root.addView(field, android.widget.FrameLayout.LayoutParams(-1, -2, android.view.Gravity.BOTTOM))
+                check(field.requestFocus())
+                field.post { field.windowInsetsController?.show(ime) }
+            }
+            fun awaitKeyboard(visible: Boolean) {
+                val until = android.os.SystemClock.uptimeMillis() + 5000
+                while (android.os.SystemClock.uptimeMillis() < until) {
+                    var ready = false
+                    main {
+                        val window = a.window.decorView
+                        val insets = window.rootWindowInsets
+                        val at = IntArray(2)
+                        field.getLocationInWindow(at)
+                        ready = insets.isVisible(ime) == visible && field.height > 0 &&
+                            at[1] + field.height == window.height - SafeArea.window(insets).bottom &&
+                            (if (visible) a.root.height < height else a.root.height == height)
+                    }
+                    if (ready) return
+                    Thread.sleep(60)
+                }
+                error("Keyboard visible=$visible did not settle with the correct input bounds")
+            }
+            try {
+                awaitKeyboard(true)
+                main { field.windowInsetsController?.hide(ime) }
+                awaitKeyboard(false)
+            } finally { main { a.root.removeView(field) } }
         }
         test("compact and tall portrait layouts retain every main control without a fixed top margin") {
             main {

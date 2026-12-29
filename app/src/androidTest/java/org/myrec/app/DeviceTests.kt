@@ -53,14 +53,15 @@ class DeviceTests : Instrumentation() {
     }
 
     override fun onStart() {
-        if (suite == "editor-performance") {
+        if (suite == "editor-performance" || suite == "remote-editor") {
             var activity: MainActivity? = null
             try {
                 val a = startActivitySync(Intent(targetContext, MainActivity::class.java)
                     .putExtra("testSession", true).putExtra("testSessionId", testSessionId)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)) as MainActivity
                 activity = a
-                EditorPerformanceTests.run(this,a,::onMain,::test)
+                if (suite == "remote-editor") RemoteEditorTests.run(this, a, ::onMain, ::test)
+                else EditorPerformanceTests.run(this,a,::onMain,::test)
                 finish(Activity.RESULT_OK, Bundle().apply { putString("stream", report.toString()) })
             } catch (e: Throwable) {
                 finish(Activity.RESULT_CANCELED, Bundle().apply { putString("stream", report.toString() + "FAIL " + e.stackTraceToString()) })
@@ -1397,6 +1398,7 @@ class DeviceTests : Instrumentation() {
                                 a.windowManager.defaultDisplay.rotation * 90,
                                 first == front,
                             )
+                        val previews = mutableMapOf<Long, Bitmap>()
                         // A single-camera reopen can take longer than half a
                         // second. Sample each lens once it is actually streaming.
                         fun picture(): Long {
@@ -1408,7 +1410,14 @@ class DeviceTests : Instrumentation() {
                             }
                             check(ready && !capture.paused) { "Camera did not start. ${a.lastMessage}" }
                             Thread.sleep(700)
-                            val time=(capture.elapsedSeconds()*1e6).toLong()
+                            var time = 0L
+                            onMain {
+                                time = (capture.elapsedSeconds() * 1e6).toLong()
+                                val size = references.getValue(first)
+                                val live = checkNotNull(capture.cameraFrame(size.width, size.height))
+                                previews[time] = if (capture.front && capture.mirrorPreview != capture.mirrorRecording)
+                                    SourceMirror.flip(live) else live
+                            }
                             Thread.sleep(300)
                             return time
                         }
@@ -1445,7 +1454,8 @@ class DeviceTests : Instrumentation() {
                                     ) ?: error("Missing camera frame")
                                 check((frame.height > frame.width) == (name == "portrait"))
                                 val scores = cameraCorrelations(references.getValue(id), frame)
-                                report.append("Camera pixels $name $label at $time: $scores\n")
+                                val live = cameraCorrelations(previews.getValue(time), frame)
+                                report.append("Camera pixels $name $label lens=$id at $time: raw=$scores preview=$live\n")
                                 val captures =
                                     File(
                                             targetContext.getExternalFilesDir(null),
@@ -1462,14 +1472,16 @@ class DeviceTests : Instrumentation() {
                                             .getValue(id)
                                             .compress(Bitmap.CompressFormat.PNG, 100, it)
                                     }
+                                frame.recycle()
+                                check(live[0] > .65) { "Saved frame differs from the live preview on $name lens $id at $time: $live" }
                                 check(scores[0] > .4 && scores[0] > scores.drop(1).max() + .15) {
                                     "Camera pixels do not match the upright reference: $name $label at $time, correlations for 0/90/180/270: $scores"
                                 }
-                                frame.recycle()
                             }
                         } finally {
                             reader.release()
                             references.values.forEach { it.recycle() }
+                            previews.values.forEach { it.recycle() }
                         }
                         val extractor = android.media.MediaExtractor()
                         try {

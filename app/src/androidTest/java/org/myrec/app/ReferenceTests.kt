@@ -228,12 +228,12 @@ object ReferenceTests {
                 instrumentation.waitForIdleSync()
                 onMain { check(checkNotNull(find(a.root, "Recently deleted (1)")).performClick()) }
                 snapshot("deleted-$name")
-                onMain { check(find(a.root, "Restore") != null) }
+                onMain { check(find(a.root, "Restore Recover this project") != null) }
             }
             onMain { a.panels.projects(true) }
             instrumentation.waitForIdleSync()
             onMain {
-                check(checkNotNull(find(a.root, "Restore")).performClick())
+                check(checkNotNull(find(a.root, "Restore Recover this project")).performClick())
                 check(a.store.recentlyDeleted().isEmpty())
                 a.panels.close(false)
                 a.showEditor()
@@ -242,6 +242,73 @@ object ReferenceTests {
             onMain { a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT }
             Thread.sleep(400)
             snapshot("effects-portrait")
+        }
+        test("cleanup prompts protect recent, missing, unreadable and renewed deletions") {
+            check(a.store.root.parentFile == File(a.cacheDir, "test-projects"))
+            val active = a.store.list().map { it.id }.toSet()
+            val old = Project(name = "Old")
+            val recent = Project(name = "Recent")
+            val missing = Project(name = "Missing date")
+            val damaged = Project(name = "Unreadable date")
+            fun marker(p: Project) = File(a.store.root, "deleted/${p.id}.tombstone")
+            for (p in listOf(old, recent, missing, damaged)) {
+                a.store.save(p, false)
+                a.store.delete(p)
+            }
+            val cutoff = System.currentTimeMillis() - 32L * 86400000
+            check(marker(old).setLastModified(cutoff))
+            check(marker(missing).delete())
+            marker(damaged).writeText("x".repeat(damaged.id.length))
+            check(marker(damaged).setLastModified(cutoff))
+            val expired = a.store.expired(a.store.catalog(true))
+            check(expired.single().project.id == old.id)
+            fun click(label: String) {
+                val deadline = android.os.SystemClock.uptimeMillis() + 4000
+                while (android.os.SystemClock.uptimeMillis() < deadline) {
+                    val root = instrumentation.uiAutomation.rootInActiveWindow
+                    val node = root?.findAccessibilityNodeInfosByText(label)?.firstOrNull {
+                        it.isClickable && it.packageName == a.packageName &&
+                            (it.text?.toString() == label || it.contentDescription == label)
+                    }
+                    if (node?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK) == true) {
+                        instrumentation.waitForIdleSync()
+                        return
+                    }
+                    Thread.sleep(60)
+                }
+                error("Missing cleanup action $label")
+            }
+            fun enter() {
+                onMain { a.panels.close(false); a.showEditor(); a.panels.projects() }
+                instrumentation.waitForIdleSync()
+            }
+            enter()
+            click("Not now")
+            check(a.store.catalog(true).size == 4)
+            enter()
+            click("Review")
+            onMain { check(find(a.root, "Delete All") != null) }
+            click("Delete All")
+            click("Cancel")
+            check(a.store.catalog(true).size == 4)
+            enter()
+            click("Delete 1 project")
+            val remaining = a.store.catalog(true)
+            check(remaining.map { it.project.id }.toSet() == setOf(recent.id, missing.id, damaged.id))
+            check(remaining.count { it.deletedAt == 0L } == 2 && a.store.expired(remaining).isEmpty())
+            a.store.restore(recent)
+            check(a.store.list().any { it.id == recent.id })
+            a.store.delete(recent)
+            a.store.eraseDeleted(remaining.filter { it.project.id == recent.id })
+            check(a.store.catalog(true).size == 3)
+            onMain { a.panels.projects(true) }
+            click("Delete All")
+            click("Delete 3 projects")
+            check(a.store.catalog(true).isEmpty() && a.store.list().map { it.id }.toSet() == active)
+            onMain {
+                check(find(a.root, "No recently deleted projects") != null && find(a.root, "Delete All") == null)
+                a.panels.close(false)
+            }
         }
     }
 }

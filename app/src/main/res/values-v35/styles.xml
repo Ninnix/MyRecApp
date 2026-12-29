@@ -1,0 +1,4 @@
+<resources>
+    <!-- Android 15 supplies the edge-to-edge window itself. -->
+    <style name="EditorWindow" parent="android:style/Theme.Material.NoActionBar" />
+</resources>

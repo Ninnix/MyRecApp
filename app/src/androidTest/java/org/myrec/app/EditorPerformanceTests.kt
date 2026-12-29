@@ -51,6 +51,13 @@ object EditorPerformanceTests {
                 check(preview.width==full.width && preview.height==full.height)
                 check(preview.bitmap.allocationByteCount < full.bitmap.allocationByteCount / 4)
                 check(preview === cache.get(file.path,effect,768,432,true))
+                val centered = Effect(kind = "Image", values = mutableMapOf("geometry" to "center", "size" to ".125"))
+                val small = cache.get(file.path, centered, 768, 432, true)!!
+                check(small.width == 2048 && small.height == 1152)
+                check(small.bitmap.width in 96..191 && small.bitmap.height in 54..108)
+                check(small.bitmap.allocationByteCount <= full.bitmap.allocationByteCount / 100)
+                centered.values["size"] = "1"
+                check(cache.get(file.path, centered, 768, 432, true)!!.bitmap.width >= 768)
                 saved=full.bitmap
                 val old=file.lastModified()
                 image(Color.BLUE)
@@ -58,6 +65,30 @@ object EditorPerformanceTests {
                 check(cache.get(file.path,effect,768,432,false)!!.bitmap.getPixel(0,0)==Color.BLUE)
             }
             check(saved.isRecycled)
+        }
+        test("panorama thumbnails respect both axes after EXIF rotation and never upscale") {
+            val source = File(a.cacheDir, "wide.jpg")
+            val image = Bitmap.createBitmap(4096, 512, Bitmap.Config.ARGB_8888)
+            image.eraseColor(Color.BLUE)
+            try { source.outputStream().use { check(image.compress(Bitmap.CompressFormat.JPEG, 95, it)) } }
+            finally { image.recycle() }
+            fun checkSize(w: Int, h: Int) {
+                val frame = PhotoSource.frame(source.path, 192, 112)
+                try {
+                    check(frame.width == w && frame.height == h) { "${frame.width} × ${frame.height}" }
+                    check(frame.allocationByteCount <= 192 * 112 * 4)
+                    check(Color.blue(frame.getPixel(0, 0)) > 240)
+                } finally { frame.recycle() }
+            }
+            checkSize(192, 24)
+            android.media.ExifInterface(source.path).apply {
+                setAttribute(android.media.ExifInterface.TAG_ORIENTATION, "6")
+                saveAttributes()
+            }
+            checkSize(14, 112)
+            val full = PhotoSource.frame(source.path, 8192, 8192)
+            try { check(full.width == 512 && full.height == 4096) }
+            finally { full.recycle(); source.delete() }
         }
         test("source-time filmstrip tiles survive a move and split away from a transition") {
             val clip=ProjectStore.inspect(source).apply { effects.add(Effect(kind="Mirror")) }
@@ -95,13 +126,44 @@ object EditorPerformanceTests {
                     val view=a.editorView
                     val (x,y)=IntArray(2).apply { view.getLocationInWindow(this) }
                     val r=view.controlBounds("preview")!!
-                    val box=Rect((x+r.centerX()-r.width()*.25f).roundToInt(),(y+r.centerY()-r.height()*.18f).roundToInt(),
-                        (x+r.centerX()+r.width()*.25f).roundToInt(),(y+r.centerY()+r.height()*.18f).roundToInt())
+                    val halfHeight = minOf(r.height(), r.width() * 9f / 16) * .18f
+                    val box=Rect((x+r.centerX()-r.width()*.25f).roundToInt(),(y+r.centerY()-halfHeight).roundToInt(),
+                        (x+r.centerX()+r.width()*.25f).roundToInt(),(y+r.centerY()+halfHeight).roundToInt())
                     PixelCopy.request(a.window,box,image,{ status=it;done.countDown() },Handler(Looper.getMainLooper()))
                 }
                 check(done.await(3,TimeUnit.SECONDS) && status==PixelCopy.SUCCESS)
                 return (4 until image.height step 4).flatMap { y -> (4 until image.width step 4).map { x -> image.getPixel(x,y) } }
             } finally { image.recycle() }
+        }
+        for (ending in listOf("source", "mono", "audio only")) test("$ending ending stays visible after playback and in full screen") {
+            val clip = ProjectStore.inspect(source).apply { sourceOut = 1.2 }
+            val project = Project(width = 640, height = 360, clips = mutableListOf(clip))
+            if (ending == "mono") clip.effects.add(Effect(kind = "Mono"))
+            if (ending == "audio only") project.clips.add(clip.copy(id = uid(), video = false, start = clip.end))
+            main {
+                a.editor.load(project)
+                a.editor.cursor = 0.0
+                a.playback.play()
+            }
+            until("Playback did not reach the end") {
+                !a.playback.playing && a.editor.cursor == project.duration &&
+                    a.editorView.directPreview?.showing == false && a.editorView.bitmap != null
+            }
+            for (full in listOf(false, true)) {
+                main { a.editorView.fullscreen = full; a.editorView.invalidate() }
+                Thread.sleep(250)
+                val pixels = screen()
+                val bright = pixels.count { maxOf(Color.red(it), Color.green(it), Color.blue(it)) > 40 }
+                val color = pixels.count { abs(Color.green(it) - Color.blue(it)) > 35 }
+                check(when (ending) {
+                    "audio only" -> bright == 0
+                    "mono" -> bright > pixels.size / 3 && color == 0
+                    else -> color > pixels.size / 3
+                }) { "$ending full=$full bright=$bright color=$color of ${pixels.size}" }
+            }
+            main { a.editorView.fullscreen = false; a.playback.play() }
+            until("Replay did not start at the beginning") { a.playback.playing && a.editor.cursor in .02.. .6 }
+            main { a.playback.pause() }
         }
         test("direct SDR draws live frames and hands off to bitmap on pause and edited footage") {
             val clip=ProjectStore.inspect(source)

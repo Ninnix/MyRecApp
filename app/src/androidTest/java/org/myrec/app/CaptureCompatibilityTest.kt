@@ -14,7 +14,9 @@ object CaptureCompatibilityTest {
             test: (String, () -> Unit) -> Unit) {
         val manager = a.getSystemService(CameraManager::class.java)
         val unsupported = manager.cameraIdList.filter { !HdrRecorder.supported(manager, it) }
-        check(unsupported.isNotEmpty()) { "This suite requires a camera without native HDR capture" }
+        if (unsupported.isEmpty()) i.sendStatus(0, android.os.Bundle().apply {
+            putString("stream", "SKIP HDR fallback controls require a camera without native HDR capture\n")
+        })
         onMain { a.showCapture() }
         val capture = (0 until a.root.childCount).map { a.root.getChildAt(it) }.filterIsInstance<Capture>().single()
         fun ready() {
@@ -82,7 +84,7 @@ object CaptureCompatibilityTest {
                     ready()
                 }
             }
-            test("SDR recording survives an unsupported HDR request and remains playable") {
+            test("SDR recording rejects a mid-take HDR change and remains playable") {
                 onMain { a.editor.load(Project(name = "Unsupported HDR check")); capture.start() }
                 val deadline=SystemClock.uptimeMillis()+20000
                 while (capture.recording && capture.elapsedSeconds()<2.0 && SystemClock.uptimeMillis()<deadline) Thread.sleep(100)

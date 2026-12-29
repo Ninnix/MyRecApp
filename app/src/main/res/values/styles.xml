@@ -1,6 +1,11 @@
 <resources>
     <style name="AppTheme" parent="BaseEditorTheme" />
-    <style name="BaseEditorTheme" parent="android:style/Theme.Material.NoActionBar">
+    <style name="EditorWindow" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+    <style name="BaseEditorTheme" parent="EditorWindow">
         <item name="android:colorAccent">#FF374A</item>
     </style>
     <style name="EditorDialog" parent="android:style/Theme.Material.Dialog.NoActionBar">

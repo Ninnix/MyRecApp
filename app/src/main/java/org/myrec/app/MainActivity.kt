@@ -143,8 +143,7 @@ class MainActivity : Activity() {
         }
         pendingTimeline=state?.getString("timelineMediaDocument")?.let(Uri::parse)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        window.statusBarColor = Color.TRANSPARENT
-        window.navigationBarColor = Color.BLACK
+        if (Build.VERSION.SDK_INT in 30..34) window.setDecorFitsSystemWindows(false)
         updateBars()
         requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         val testSession =
@@ -202,7 +201,16 @@ class MainActivity : Activity() {
         Stabilizer.directory = File(cacheDir, "stabilization")
         StabilizationRenderer.directory = if (testSession) File(cacheDir,"test-stabilization/$testSessionId") else File(cacheDir,"stabilization-paths")
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        setContentView(root)
+        // All panels and camera hit targets use the same usable window coordinates.
+        setContentView(FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(root, FrameLayout.LayoutParams(-1, -1))
+            setOnApplyWindowInsetsListener { view, insets ->
+                val safe = SafeArea.window(insets)
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+                insets
+            }
+        })
         mediaIndex = MediaIndex(audioCache) { editorView.invalidate() }
         mediaIndex.editChanged(editor.project)
         editorView = EditorView(this, editor, mediaIndex, ::action) { playback.seek(it) }
@@ -1990,6 +1998,13 @@ class MainActivity : Activity() {
     }
 
     private fun updateBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.decorView.windowInsetsController?.apply {
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsets.Type.systemBars())
+            }
+            return
+        }
         window.decorView.systemUiVisibility =
             View.SYSTEM_UI_FLAG_FULLSCREEN or
                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE or

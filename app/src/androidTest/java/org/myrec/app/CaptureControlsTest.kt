@@ -89,6 +89,15 @@ object CaptureControlsTest {
             }
             error("Recording did not finish saving")
         }
+        fun controlRect(id: String): RectF {
+            var bounds: RectF? = null
+            val deadline = SystemClock.uptimeMillis() + 3000
+            while (bounds == null && SystemClock.uptimeMillis() < deadline) {
+                onMain { bounds = capture.controlBounds(id) }
+                if (bounds == null) Thread.sleep(100)
+            }
+            return bounds ?: error("Missing $id control")
+        }
         fun tap(id: String, vertical: Float = .5f) {
             if (id == "torch") {
                 onMain { check(capture.controlBounds("torch") == null) }
@@ -97,14 +106,8 @@ object CaptureControlsTest {
                 click("Camera settings done")
                 return
             }
-            var bounds: RectF? = null
-            val deadline = SystemClock.uptimeMillis() + 3000
-            while (bounds == null && SystemClock.uptimeMillis() < deadline) {
-                onMain { bounds = capture.controlBounds(id) }
-                if (bounds == null) Thread.sleep(100)
-            }
+            val r = controlRect(id)
             onMain {
-                val r = bounds ?: error("Missing $id control")
                 val now = SystemClock.uptimeMillis()
                 for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
                     val e = MotionEvent.obtain(now, now + 30, action, r.centerX(), r.top + r.height() * vertical, 0)
@@ -159,6 +162,88 @@ object CaptureControlsTest {
             return r ?: error("Missing inset")
         }
         try {
+            onMain {
+                a.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                capture.switchCamera(back, 1f)
+            }
+            Thread.sleep(1100)
+            val info = manager.getCameraCharacteristics(back)
+            val maxZoom = if (Build.VERSION.SDK_INT >= 30) info.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper
+                else info.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+            if ((maxZoom ?: 1f) >= 2f) test("zoom presets return the physical camera to 1× and remember a swiped duration") {
+                fun settled(target: Float) {
+                    val deadline = SystemClock.uptimeMillis() + 5000
+                    while (SystemClock.uptimeMillis() < deadline) {
+                        var ok = false
+                        onMain {
+                            val actual = capture.latestResult?.let { CameraFaces.zoom(info, it) }
+                            ok = capture.currentZoom == target && actual != null && abs(actual - target) < .01
+                        }
+                        if (ok) return
+                        Thread.sleep(30)
+                    }
+                    error("Live camera did not reach $target×")
+                }
+                tap("zoom")
+                tap("z:2.0"); settled(2f)
+                val timer = controlRect("zoomTime")
+                drag(timer.centerX(), timer.centerY(), timer.centerX(), timer.centerY() - 32 * a.resources.displayMetrics.density)
+                check(prefs.getFloat("zoomSeconds", 0f) == 1f)
+                tap("z:1.0"); settled(1f)
+                tap("z:2.0"); tap("z:2.0"); settled(2f)
+                tap("z:1.0"); settled(1f)
+                tap("zoom"); tap("zoom")
+                controlRect("zoomTime")
+                check(prefs.getFloat("zoomSeconds", 0f) == 1f)
+                tap("zoom")
+            }
+            val words = (1..80).joinToString("\n") { "Line $it" }
+            onMain {
+                prefs.edit().putString("promptScript", words).putInt("promptSeconds", 12).apply()
+                a.editor.load(Project(name = "Teleprompter check"))
+            }
+            val prompt = (0 until capture.childCount).map(capture::getChildAt).filterIsInstance<Teleprompter>().single()
+            val reader = prompt.getChildAt(0) as android.widget.ScrollView
+            fun position(): Double {
+                var result = 0.0
+                onMain { result = reader.scrollY.toDouble() / (reader.getChildAt(0).height - reader.height) }
+                return result
+            }
+            fun settings() { tap("settings"); click("Teleprompter") }
+            test("teleprompter settings, manual scrolling and resize preserve the reading position") {
+                settings(); click("Enable teleprompter"); click("Done")
+                onMain {
+                    check(prompt.isShown && (reader.getChildAt(0) as android.widget.TextView).text.toString() == words)
+                    reader.scrollTo(0, (reader.getChildAt(0).height - reader.height) / 3)
+                }
+                val at = position()
+                val height = prompt.height
+                val grip = prompt.getChildAt(1)
+                val x = prompt.left + grip.left + grip.width / 2f
+                val y = prompt.top + grip.top + grip.height / 2f
+                drag(x, y, x, y - 32 * a.resources.displayMetrics.density)
+                check(prompt.height < height && prefs.contains("promptHeight") && abs(position() - at) < .01)
+                settings(); click("Duration"); click("Done")
+                check(prefs.getBoolean("promptTimed", false) && abs(position() - at) < .01)
+            }
+            test("timed teleprompter rewinds at record, pauses, resumes and stops with the take") {
+                tap("record", .7f)
+                Thread.sleep(1200)
+                check(capture.recording && position() in .02.. .22)
+                tap("pause")
+                val paused = position()
+                Thread.sleep(650)
+                check(capture.paused && position() == paused)
+                tap("pause")
+                Thread.sleep(700)
+                check(position() - paused in .02.. .15)
+                tap("record", .3f); awaitSave()
+                val stopped = position()
+                Thread.sleep(400)
+                check(!capture.recording && position() == stopped && a.editor.project.clips.size == 1)
+                settings(); click("Enable teleprompter"); click("Done")
+                check(!prompt.isShown)
+            }
             for ((name, orientation) in
                 listOf(
                     "portrait" to ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,

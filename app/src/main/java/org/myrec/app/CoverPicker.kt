@@ -3,7 +3,6 @@ package org.myrec.app
 import android.content.ClipData
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
@@ -26,8 +25,7 @@ class CoverPicker(private val a: MainActivity, private val source: CoverSource) 
     private val thumbnails = mutableMapOf<Int,Bitmap>()
     private val jpegs = mutableMapOf<Int,File>()
     private var selected: Int? = null
-    private var full: Bitmap? = null
-    private var loaded: Int? = null
+    private var preview: Bitmap? = null
 
     fun attach(body: LinearLayout, controls: InspectorUi) {
         parent = body; ui = controls
@@ -37,6 +35,7 @@ class CoverPicker(private val a: MainActivity, private val source: CoverSource) 
         val token = ++generation
         val previous = parent.findViewWithTag<View>("cover.content")
         if (previous != null) parent.removeView(previous)
+        preview?.recycle(); preview = null
         val content = ui.column().apply {
             tag = "cover.content"
             setPadding(ui.px(12f),ui.px(8f),ui.px(12f),ui.px(12f))
@@ -117,7 +116,7 @@ class CoverPicker(private val a: MainActivity, private val source: CoverSource) 
         ui.add(content,ui.text(timeLabel(source.pool.time(index)),10f,Panels.MUTED),25f)
         val image = ImageView(a).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = "Cover image"
-            setImageBitmap(if (loaded == index) full else thumbnails[index])
+            setImageBitmap(thumbnails[index])
         }
         fun go(pick: Int) {
             if (pick in 0 until source.pool.count && pick!=index) { selected=pick;show() }
@@ -166,42 +165,40 @@ class CoverPicker(private val a: MainActivity, private val source: CoverSource) 
         actions.addView(share,LinearLayout.LayoutParams(0,ui.px(42f),1f).apply { leftMargin = ui.px(8f) })
         ui.add(content,actions)
         fun ready(bitmap: Bitmap, file: File) {
-            if (full !== bitmap) full?.recycle()
-            full = bitmap; loaded = index; jpegs[index] = file
+            preview = bitmap
+            jpegs[index] = file
             image.setImageBitmap(bitmap)
-            status.text = "${bitmap.width} × ${bitmap.height} pixels"
-            image.contentDescription = "Cover image, ${bitmap.width} × ${bitmap.height} pixels"
+            status.text = "${source.project.width} × ${source.project.height} pixels"
+            image.contentDescription = "Cover image, ${status.text}"
             save.isEnabled = true; share.isEnabled = true
         }
         val cached = jpegs[index]?.takeIf { it.isFile }
-        if (cached != null && loaded == index && full != null) { ready(full!!,cached); return }
-        worker.execute {
+        fun load(width: Int, height: Int) = worker.execute {
             var bitmap: Bitmap? = null
             var file: File? = null
             var created = false
             var error: String? = null
             try {
                 if (closed || token != generation) return@execute
-                if (cached != null) {
-                    bitmap = BitmapFactory.decodeFile(cached.path) ?: error("Couldn't read this JPEG")
-                    file = cached
-                } else {
+                if (cached != null) file = cached
+                else {
                     val project = source.project
                     require(project.width.toLong() * project.height <= 32000000) { "This full-resolution cover is too large" }
-                    bitmap = Frames().use { it.render(project,source.pool.time(index),project.width,project.height) }
-                    if (closed || token != generation) { bitmap.recycle(); return@execute }
                     val target = File(SharedImages.directory(a),"${uid()}_${source.filename(index)}")
                     val partial = File(target.parentFile,target.name + ".partial")
+                    val frame = Frames().use { it.render(project,source.pool.time(index),project.width,project.height) }
                     try {
+                        if (closed || token != generation) return@execute
                         FileOutputStream(partial).use { output ->
-                            check(bitmap.compress(Bitmap.CompressFormat.JPEG,95,output)) { "Couldn't encode this JPEG" }
+                            check(frame.compress(Bitmap.CompressFormat.JPEG,95,output)) { "Couldn't encode this JPEG" }
                             output.fd.sync()
                         }
                         check(partial.renameTo(target)) { "Couldn't save this JPEG" }
                         file = target
                         created = true
-                    } finally { partial.delete() }
+                    } finally { frame.recycle(); partial.delete() }
                 }
+                if (!closed && token == generation) bitmap = PhotoSource.frame(file.path, width, height)
             } catch (e: Exception) { error = e.message ?: "Couldn't load this frame" }
             catch (_: OutOfMemoryError) { error = "Not enough memory for this full-resolution frame" }
             val result = bitmap; val jpeg = file
@@ -209,18 +206,26 @@ class CoverPicker(private val a: MainActivity, private val source: CoverSource) 
                 if (closed || token != generation) { result?.recycle(); if (created) jpeg?.delete() }
                 else if (result != null && jpeg != null) ready(result,jpeg)
                 else {
+                    if (created) jpeg?.delete()
                     result?.recycle(); status.text = error ?: "Couldn't load this frame"
                     if (cached!=null) jpegs.remove(index)
                     ui.add(content,ui.action("Try again","Reset") { show() },38f)
                 }
             }
         }
+        image.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int, ol: Int, ot: Int, or: Int, ob: Int) {
+                if (v.width == 0 || v.height == 0) return
+                v.removeOnLayoutChangeListener(this)
+                if (!closed && token == generation) load(v.width, v.height)
+            }
+        })
     }
     fun close() {
         closed = true; generation++
         parent.findViewWithTag<View>("cover.content")?.let { parent.removeView(it) }
         thumbnails.values.forEach { it.recycle() }; thumbnails.clear()
-        full?.recycle(); full = null
+        preview?.recycle(); preview = null
         worker.shutdownNow()
     }
 }

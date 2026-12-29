@@ -812,10 +812,15 @@ class Editor(var project: Project = Project()) {
         return cut
     }
 
+    // Recomputing a retimed clip's end can move it a fraction of a tick past the cut.
+    private fun Clip.intersects(scope: ClosedFloatingPointRange<Double>?) = scope == null ||
+        TimelineMove.time(start) < TimelineMove.time(scope.endInclusive) &&
+        TimelineMove.time(end) > TimelineMove.time(scope.start)
+
     fun targets(): List<Clip> {
         val r = range
         return when {
-            r != null -> project.clips.filter { it.start < r.endInclusive && it.end > r.start }
+            r != null -> project.clips.filter { it.intersects(r) }
             selected.isNotEmpty() -> {
                 val ids = TimelineMove.linked(project, selected)
                 project.clips.filter { it.id in ids }
@@ -962,7 +967,7 @@ class Editor(var project: Project = Project()) {
         val r = range ?: return ids
         ids.addAll(splitAt(r.endInclusive, ids).values)
         ids.addAll(splitAt(r.start, ids).values)
-        return project.clips.filter { it.id in ids && it.start < r.endInclusive && it.end > r.start }.map { it.id }.toSet()
+        return project.clips.filter { it.id in ids && it.intersects(r) }.map { it.id }.toSet()
     }
 
     internal fun isolateVideoScope(): Set<String> {
@@ -1023,11 +1028,7 @@ class Editor(var project: Project = Project()) {
                     }
                 }
             }
-            for (clip in
-                project.clips.filter {
-                    it.id in effects &&
-                        (range == null || it.start < range!!.endInclusive && it.end > range!!.start)
-                }) {
+            for (clip in project.clips.filter { it.id in effects && it.intersects(range) }) {
                 val placement = effects[clip.id] ?: continue
                 clip.effects.removeAll { it.kind == "Placement" }
                 clip.effects.add(
@@ -1693,7 +1694,7 @@ class Editor(var project: Project = Project()) {
                 owners.filter { it.id in related }
             }
         }
-        return targets.filter { scope == null || it.start < scope.endInclusive && it.end > scope.start }
+        return targets.filter { it.intersects(scope) }
     }
 
     fun setRate(rate: Double, existing: String? = null, owner: String? = null) {
@@ -1708,10 +1709,7 @@ class Editor(var project: Project = Project()) {
                 ids.addAll(splitAt(TimelineMove.time(scope.endInclusive), ids, precise = true).values)
                 ids.addAll(splitAt(TimelineMove.time(scope.start), ids, precise = true).values)
             }
-            val items = project.clips.filter {
-                it.id in ids && (scope == null || TimelineMove.time(it.start) < TimelineMove.time(scope.endInclusive) &&
-                    TimelineMove.time(it.end) > TimelineMove.time(scope.start))
-            }.sortedByDescending { it.start }
+            val items = project.clips.filter { it.id in ids && it.intersects(scope) }.sortedByDescending { it.start }
             val edited = items.mapTo(mutableSetOf()) { it.id }
             data class SourcePart(val path: String, val occurrence: String, val start: Double, val spans: List<PlaybackSpan>)
             val separate = project.clips.filter { it.video != it.audio }

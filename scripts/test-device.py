@@ -68,6 +68,7 @@ suite.add_argument('--parity',action='store_true')
 suite.add_argument('--studio',action='store_true')
 suite.add_argument('--orientation',action='store_true')
 suite.add_argument('--timeline',action='store_true')
+parser.add_argument('--isolated',action='store_true',help='Use the debug APKs built with -I scripts/qa.gradle')
 parser.add_argument('--apk-directory',type=pathlib.Path)
 parser.add_argument('--current-project',action='store_true')
 parser.add_argument('--serial',default=os.environ.get('ANDROID_SERIAL'))
@@ -86,15 +87,26 @@ def installed(package,path):
  if remote.returncode or not remote.stdout.split():return False
  with path.open('rb') as source:digest=hashlib.file_digest(source,'sha256').hexdigest()
  return remote.stdout.split()[0]==digest
-for package,name in [('org.myrec.app','app/build/outputs/apk/debug/app-debug.apk'),
-                     ('org.myrec.app.test','app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk')]:
- path=(args.apk_directory/pathlib.Path(name).name) if args.apk_directory else root/name
+app='org.myrec.app.releaseqa' if args.isolated else 'org.myrec.app'
+activity=app+'/org.myrec.app.MainActivity'
+external='/sdcard/Android/data/'+app+'/files/'
+apks={app:root/'app/build/outputs/apk/debug/app-debug.apk',
+      app+'.test':root/'app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk'}
+if args.apk_directory:apks={name:args.apk_directory/path.name for name,path in apks.items()}
+# Check both packages before replacing either installation.
+aapt=max((sdk/'build-tools').glob('*/aapt2'),default=None)
+if args.isolated and not aapt:parser.error('The isolated install requires aapt2 from the Android SDK')
+if aapt:
+ for package,path in apks.items():
+  info=subprocess.check_output([aapt,'dump','badging',path],text=True)
+  if not info.startswith(f"package: name='{package}' "):parser.error(f'{path} must contain {package}')
+for package,path in apks.items():
  if installed(package,path):print('Already installed:',package,flush=True)
  else:subprocess.run([adb,'install','-r',str(path)],check=True)
 for permission in ['android.permission.CAMERA','android.permission.RECORD_AUDIO']:
- subprocess.run([adb,'shell','pm','grant','org.myrec.app',permission],check=True)
+ subprocess.run([adb,'shell','pm','grant',app,permission],check=True)
 def capture_settings():
- result=subprocess.run([adb,'exec-out','run-as','org.myrec.app','cat','shared_prefs/capture.xml'],capture_output=True)
+ result=subprocess.run([adb,'exec-out','run-as',app,'cat','shared_prefs/capture.xml'],capture_output=True)
  return hashlib.sha256(result.stdout).hexdigest() if result.returncode==0 else None
 original_capture_settings=capture_settings()
 subprocess.run([adb,'shell','cmd','statusbar','collapse'],check=True)
@@ -162,9 +174,9 @@ if args.studio:command+=['-e','suite','studio']
 if args.orientation:command+=['-e','suite','orientation']
 if args.timeline:command+=['-e','suite','timeline']
 session=str(uuid.uuid4())
-command+=['-e','testSessionId',session,'org.myrec.app.test/org.myrec.app.DeviceTests']
+command+=['-e','testSessionId',session,app+'.test/org.myrec.app.DeviceTests']
 if args.remaining_parity or args.hdr_color_parity or args.text or args.existing_effects or args.effect_audit or args.background_effects or args.responsive_layout or args.camera_assistance or args.originals or args.movie_exports or args.preview:
- subprocess.run([adb,'shell','am','start','-W','-f','0x10008000','-n','org.myrec.app/.MainActivity','--ez','testSession','true','--es','testSessionId',session],check=True,stdout=subprocess.DEVNULL)
+ subprocess.run([adb,'shell','am','start','-W','-f','0x10008000','-n',activity,'--ez','testSession','true','--es','testSessionId',session],check=True,stdout=subprocess.DEVNULL)
 process=subprocess.Popen(command,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
 try:
  output,_=process.communicate(timeout=6)
@@ -175,14 +187,14 @@ except subprocess.TimeoutExpired:
   unlocked='showing=false' in shell('dumpsys','window','policy')
   resumed=[line for line in shell('dumpsys','activity','activities').splitlines() if 'resumed' in line.lower() and 'ActivityRecord' in line]
   picker=any(any(name in line for name in ['documentsui','permissioncontroller','ChooserActivity','ResolverActivity']) for line in resumed)
-  if process.poll() is None and awake and unlocked and not picker and not any('org.myrec.app/' in line for line in resumed):
+  if process.poll() is None and awake and unlocked and not picker and not any(app+'/' in line for line in resumed):
    print('Starting isolated test activity from ADB',flush=True)
-   shell('am','start','-W','-f','0x10008000','-n','org.myrec.app/.MainActivity',
+   shell('am','start','-W','-f','0x10008000','-n',activity,
     '--ez','testSession','true','--es','testSessionId',session)
  output,_=process.communicate()
 result=subprocess.CompletedProcess(command,process.returncode,output)
 print(result.stdout,flush=True)
-restore=subprocess.run([adb,'shell','am','start','-S','-W','-f','0x10008000','-n','org.myrec.app/.MainActivity'],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+restore=subprocess.run([adb,'shell','am','start','-S','-W','-f','0x10008000','-n',activity],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
 if restore.returncode:print('Could not return to the normal app:',restore.stderr.strip(),flush=True)
 settings_unchanged=capture_settings()==original_capture_settings
 if settings_unchanged:print('Normal recording preferences unchanged',flush=True)
@@ -212,9 +224,9 @@ if args.stabilization:name='stabilization-test.txt'
 if not settings_unchanged or result.returncode or any(text in result.stdout for text in ['FAIL ', 'Process crashed', 'INSTRUMENTATION_FAILED']) or 'PASS ' not in result.stdout:sys.exit(1)
 if timing or args.hdr_playback:
  report=(timing or 'hdr-playback')+'.json'
- subprocess.run([adb,'pull','/sdcard/Android/data/org.myrec.app/files/'+report,str(root/'artifacts'/report)],check=True)
+ subprocess.run([adb,'pull',external+report,str(root/'artifacts'/report)],check=True)
 elif args.parity:
- subprocess.run([adb,'pull','/sdcard/Android/data/org.myrec.app/files/parity-screens/.',str(root/'artifacts/parity/android')],check=True)
+ subprocess.run([adb,'pull',external+'parity-screens/.',str(root/'artifacts/parity/android')],check=True)
 elif not args.audio_performance and not args.background_hexagon and not args.background_performance and not args.recorded_backgrounds and not args.remaining_parity and not args.hdr_color_parity and not args.text and not args.existing_effects and not args.effect_audit and not args.background_effects and not args.camera_assistance and not args.microphone and not args.hdr_graphics and not args.responsive_layout and not args.stabilization and not args.capture_endurance and not args.originals and not args.covers and not args.movie_exports and not args.capture_focus and not args.showcase and not args.capture_compatibility and not args.hdr_full and not args.scene and not args.restoration and not args.time_effects and not args.hdr_pipeline and not args.audio_editing and not args.preview and not args.effect_contracts and not args.storage_ui and not args.archives and not args.storage and not args.media_editing and not args.tool_workspaces and not args.capture_controls and not args.live_rotation and not args.playback and not args.camera_preview and not args.camera_recovery and not args.references and not args.hdr_scene and not args.hdr_color and not args.new_ui and not args.composition and not args.camera_gaps and not args.gaps and not args.speech and not args.speech_hexagon and not args.editor_performance and not args.exports and not args.studio and not args.orientation and not args.timeline:
- subprocess.run([adb,'pull','/sdcard/Android/data/org.myrec.app/files/test-screens/.',str(root/'artifacts/screens')],check=True)
- subprocess.run([adb,'pull','/sdcard/Android/data/org.myrec.app/files/test-export.mp4',str(root/'artifacts/test-export.mp4')],check=True)
+ subprocess.run([adb,'pull',external+'test-screens/.',str(root/'artifacts/screens')],check=True)
+ subprocess.run([adb,'pull',external+'test-export.mp4',str(root/'artifacts/test-export.mp4')],check=True)
