@@ -68,7 +68,7 @@ class DeviceTests : Instrumentation() {
             } finally { activity?.let { onMain { it.finish() } } }
             return
         }
-        if (suite == "hdr-playback" || suite == "camera-quality" || suite == "capture-rates" || suite == "capture-motion" || suite == "capture-cadence" || suite == "transition-parity" || suite == "zoom-cadence" || suite == "reliability" || suite == "background-hexagon" || suite == "background-performance" || suite == "recorded-backgrounds" || suite == "remaining-parity" || suite == "hdr-color-parity" || suite == "text" || suite == "existing-effects" || suite == "effect-audit" || suite == "background-effects" || suite == "camera-assistance" || suite == "microphone" || suite == "responsive-layout" || suite == "stabilization" || suite == "hdr-full" || suite == "scene" || suite == "audio-performance" || suite == "restoration" || suite == "time-effects" || suite == "hdr-pipeline" || suite == "storage-ui" || suite == "effect-contracts" || suite == "preview" || suite == "audio-editing" || suite == "export-timing" || suite == "movie-exports" || suite == "covers" || suite == "originals") {
+        if (suite == "hdr-playback" || suite == "camera-quality" || suite == "capture-rates" || suite == "capture-motion" || suite == "capture-cadence" || suite == "transition-parity" || suite == "zoom-cadence" || suite == "zoom-presets" || suite == "zoom-gestures" || suite == "reliability" || suite == "background-hexagon" || suite == "background-performance" || suite == "recorded-backgrounds" || suite == "remaining-parity" || suite == "hdr-color-parity" || suite == "text" || suite == "existing-effects" || suite == "effect-audit" || suite == "background-effects" || suite == "camera-assistance" || suite == "microphone" || suite == "responsive-layout" || suite == "stabilization" || suite == "hdr-full" || suite == "scene" || suite == "audio-performance" || suite == "restoration" || suite == "time-effects" || suite == "hdr-pipeline" || suite == "storage-ui" || suite == "effect-contracts" || suite == "preview" || suite == "audio-editing" || suite == "export-timing" || suite == "movie-exports" || suite == "covers" || suite == "originals") {
             var activity: MainActivity? = null
             try {
                 val a = startActivitySync(Intent(targetContext, MainActivity::class.java)
@@ -81,6 +81,8 @@ class DeviceTests : Instrumentation() {
                 else if (suite=="capture-motion") CaptureCadenceTests.motion(a,::onMain,::test)
                 else if (suite=="capture-cadence") CaptureCadenceTests.run(a,::onMain,::test)
                 else if (suite=="transition-parity") TransitionParityTests.run(this,a,::onMain,::test)
+                else if (suite=="zoom-presets" || suite=="zoom-gestures")
+                    ZoomTests(this,a,::onMain,::test).run(suite=="zoom-presets")
                 else if (suite=="zoom-cadence") test("recording follows camera cadence through repeated zoom changes") { ZoomCadenceTest.run(a,allowCadenceDrops,::onMain) }
                 else if (suite=="reliability") ReliabilityTests.run(this,a,reliabilityPhase,::onMain,::test)
                 else if (suite=="background-hexagon") BackgroundPerformanceTests.hexagon(this,a,::test)
@@ -2660,6 +2662,42 @@ class DeviceTests : Instrumentation() {
                     a.requestedOrientation = orientation
                 }
                 Thread.sleep(900)
+                for (scale in listOf(1f,2f)) test("$name effect category and card accept taps on padding at font scale $scale") {
+                    val resources=a.resources
+                    val original=android.content.res.Configuration(resources.configuration)
+                    var chain=emptyList<Effect>()
+                    fun padding(label: String) {
+                        onMain {
+                            var view=findView(a.root) { it is android.widget.TextView && it.text.toString()==label }
+                                ?: error("Missing $label")
+                            while (!view.isClickable) view=view.parent as android.view.View
+                            check(view.isShown && view.width>0 && view.height>3)
+                            val now=android.os.SystemClock.uptimeMillis()
+                            for (action in listOf(android.view.MotionEvent.ACTION_DOWN,android.view.MotionEvent.ACTION_UP)) {
+                                val event=android.view.MotionEvent.obtain(now,now+30,action,view.width*.55f,3f,0)
+                                view.dispatchTouchEvent(event)
+                                event.recycle()
+                            }
+                        }
+                        waitForIdleSync()
+                    }
+                    try {
+                        onMain {
+                            resources.updateConfiguration(android.content.res.Configuration(original).apply { fontScale=scale },resources.displayMetrics)
+                            a.panels.captureEffects(chain) { chain=it }
+                        }
+                        click("+ Add")
+                        padding("Color & style")
+                        padding("Color Correction")
+                        Thread.sleep(200)
+                        onMain {
+                            check(chain.single().kind=="Color Correction")
+                            check(findView(a.root) { it is android.widget.TextView && it.text.toString()=="Exposure" }!=null)
+                        }
+                    } finally {
+                        onMain { a.panels.close();resources.updateConfiguration(original,resources.displayMetrics) }
+                    }
+                }
                 test("$name live effects sheet expands, toggles and clears immediately") {
                     var chain = listOf(Effect(kind = "Kaleidoscope"))
                     onMain { a.panels.captureEffects(chain) { chain = it } }

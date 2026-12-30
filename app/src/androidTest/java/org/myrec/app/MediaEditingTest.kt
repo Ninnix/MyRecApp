@@ -175,6 +175,23 @@ object MediaEditingTest {
                 a.editor.scale = 10.0
             }
             Thread.sleep(600)
+            test("$name cancel Add video at a cut retains the playhead, selection and undo history") {
+                val before=a.editor.project.duplicate()
+                val cursor=a.editor.cursor
+                val undo=a.editor.canUndo
+                val selection=a.editor.selected.toSet()
+                onMain { a.addMedia() }
+                instrumentation.waitForIdleSync()
+                onMain {
+                    check(find(a.root,"Add video or photo")!=null)
+                    check(find(a.root,"Cancel")!!.performClick())
+                }
+                instrumentation.waitForIdleSync()
+                onMain {
+                    check(!a.panels.isOpen && a.editor.cursor==cursor)
+                    check(a.editor.project==before && a.editor.canUndo==undo && a.editor.selected==selection)
+                }
+            }
             test("$name range editor moves the window, steps one frame and discards cancelled changes") {
                 var selection: ClosedFloatingPointRange<Double>?=null
                 lateinit var dialog: EditorDialog

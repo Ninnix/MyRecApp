@@ -181,6 +181,66 @@ object TextDeviceTests {
                     a.panels.close();check(!a.editor.canUndo && a.editor.project.clips.single().effects.size==500)
                 }
             }
+            if (android.os.Build.VERSION.SDK_INT>=29) for (group in listOf(false,true)) {
+                val kind=if (group) "card" else "caption"
+                test("a saved $kind style applies in a second project without replacing its words") {
+                    val name="Rome $kind"
+                    val ui=InspectorUi(a,1f)
+                    fun inspector(fx: Effect,subtitle: Boolean): View {
+                        val parent=ui.column()
+                        TitleInspector(ui,fx,0.0,2.0,{},{ }).apply { this.subtitle=subtitle;build(parent) }
+                        return parent
+                    }
+                    val original=Effect(kind="Text",to=1.5)
+                    TitleStyle.initialize(original,true)
+                    original.values["text"]="Rome"
+                    if (group) {
+                        original.values["grouped"]="true"
+                        original.values["label"]="First"
+                        TitleCard.applyLook(original,TitleCard.looks.getValue("Editorial"))
+                    } else {
+                        val face=a.fontLibrary.add(ttc).first.faces.last()
+                        original.values.putAll(style(face).values)
+                        original.values["color"]="#c03040"
+                    }
+                    main {
+                        a.editor.load(Project(name="First style project"))
+                        val view=inspector(original,false)
+                        check(checkNotNull(find(view,"Save as channel style")).performClick())
+                    }
+                    i.waitForIdleSync()
+                    main {
+                        val title=if (group) "Save card style" else "Save channel style"
+                        val dialog=android.view.inspector.WindowInspector.getGlobalWindowViews().single { find(it,title)!=null }
+                        (find(dialog,"") as android.widget.EditText).setText(name)
+                        check(find(dialog,"Save")!!.performClick())
+                    }
+                    i.waitForIdleSync()
+                    if (!group) a.fontLibrary.remove(a.fontLibrary.entries().single { it.faces.size==2 })
+                    main {
+                        val clip=ProjectStore.inspect(source)
+                        val project=Project(name="Second style project",clips=mutableListOf(clip))
+                        if (group) {
+                            clip.effects.add(Effect(kind="Text",to=1.5,values=mutableMapOf("grouped" to "true","label" to "Next","text" to "Venice")))
+                        } else SubtitlesDraft.attach(project,"style",listOf(SubtitleWord(text="Venice",start=.1,end=.6)),setOf(clip.id))
+                        a.editor.load(project)
+                        val target=clip.effects.single()
+                        val text=target.values["text"]
+                        val words=target.subtitle
+                        val view=inspector(target,!group)
+                        check(checkNotNull(find(view,name)).performClick())
+                        check(target.values["text"]==text && target.subtitle==words)
+                        if (group) {
+                            check(target.values["label"]=="Next")
+                            check(target.values.filterKeys(TitleCard::appearance)==original.values.filterKeys(TitleCard::appearance))
+                        } else {
+                            check(target.values["color"]=="#c03040" && target.values["face"]==original.values["face"])
+                            check(File(target.values.getValue("path")).parentFile==a.store.media)
+                            check(TitleStyle.font(a,target).weight==700)
+                        }
+                    }
+                }
+            }
             test("font library collection rows expand and select their real collection index") {
                 a.fontLibrary.add(ttc)
                 var dialog: FontLibraryDialog?=null;var selected: FontLibrary.Face?=null

@@ -457,9 +457,22 @@ object MovieExportTests {
                 return ids
             }
             val before = published()
+            val chime=a.exportChime
+            var sounds=0
+            var choicesReady=false
             try {
-                onMain { a.editor.load(project); a.export(160,90) }
+                onMain {
+                    a.exportChime={
+                        sounds++
+                        choicesReady=a.choices?.let { it.isShowing && find(it.contentView,"Share video")!=null &&
+                            find(it.contentView,"Save to file")!=null }==true
+                        chime()
+                    }
+                    a.editor.load(project)
+                    a.export(160,90)
+                }
                 awaitChoice("Play video")
+                onMain { check(sounds==1 && choicesReady) { "Expected a single completion chime with share and save" } }
                 val first = published() - before
                 check(first.size == 1)
                 val cached = a.movieExports.movie(a.store,project,160,90,ExportColor.SDR) { _,_ -> error("Gallery export did not retain its completed render") }
@@ -482,6 +495,7 @@ object MovieExportTests {
                     a.export(160,90)
                 }
                 awaitChoice("Play video")
+                onMain { check(sounds==1) { "Reusing the render repeated the chime" } }
                 check((published() - before).size == 2 && cached.file.lastModified() == stamp)
                 for (uri in published() - before) {
                     val movie = File(root,"gallery-${uri.lastPathSegment}.mp4")
@@ -490,7 +504,7 @@ object MovieExportTests {
                     VideoDecoder(movie.path).use { decoder -> (decoder.frame(.2,96,54) ?: error("Gallery movie is not playable")).recycle() }
                 }
             } finally {
-                onMain { a.choices?.dismiss() }
+                onMain { a.exportChime=chime; a.choices?.dismiss() }
                 for (uri in published() - before) a.contentResolver.delete(uri,null,null)
             }
         }

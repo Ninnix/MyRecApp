@@ -2,6 +2,32 @@ package org.myrec.app
 
 import kotlin.math.*
 
+// A delayed callback must not ask the next exposure to cover two steps.
+internal class ZoomTransition(private val from: Float, val target: Float, seconds: Float, fps: Int) {
+    private val duration = seconds.toDouble()
+    private val interval = 1.0 / fps.coerceAtLeast(1)
+    private var previous = 0L
+    private var elapsed = 0.0
+    var value = from
+        private set
+
+    fun advance(timestamp: Long): Float {
+        if (timestamp <= previous) return value
+        val dt = if (previous == 0L) interval else (timestamp - previous) / 1e9
+        previous = timestamp
+        elapsed += min(dt, interval)
+        value = if (elapsed + 1e-6 >= duration) target else interpolate(from, target, elapsed / duration)
+        return value
+    }
+
+    companion object {
+        fun progress(t: Double) = t*t*t*(10 + t*(-15 + 6*t))
+        fun interpolate(from: Float, target: Float, t: Double): Float {
+            return (from * (target.toDouble() / from).pow(progress(t))).toFloat()
+        }
+    }
+}
+
 data class CameraPoint(val x: Double, val y: Double)
 data class CameraRect(val left: Double, val top: Double, val right: Double, val bottom: Double) {
     val width get()=right-left

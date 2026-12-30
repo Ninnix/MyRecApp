@@ -121,10 +121,12 @@ restores access, retries the save, and verifies the latest edit was retained.
 | `--camera-preview` | All independent selfie preview/save mirror combinations in portrait/landscape, saved-switch lock during a take and Kaleidoscope framing |
 | `--camera-entry` | Four Projects-to-Record transitions, fresh preview timestamps, first-frame handoff and Back during startup. Writes tap duration, maximum UI gap and time to first live frame to `artifacts/camera-entry.json`. Saves no recordings. |
 | `--camera-recovery` | Simulates transient and persistent Camera2 open failures on a phone with front and rear cameras. Checks live preview frames, fallback and cancellation on leaving capture. Saves no recordings. |
-| `--capture-compatibility` | Software HDR chart and decoded SDR after a mid-take HDR request. Reports a skip for fallback settings when every camera supports native HDR |
+| `--capture-compatibility` | Cold camera and microphone startup, decoded SDR after a mid-take HDR request, fallback settings and Software HDR chart. If every camera supports native HDR, the settings test injects an unsupported capability and labels the result as simulated |
 | `--capture-endurance` | Eleven-minute SDR take without user input, visible and awake recorder, pause/resume and marker, memory and thermal samples, full track timestamp continuity, AV drift, endpoint decoding and source checksum with cleanup of the test take |
+| `--zoom-presets` | On a stationary phone with a detailed scene, measure two one-second 6× to 1× sweeps per stabilization mode in decoded 30 fps footage. Also check reversals and a five-second single tap |
+| `--zoom-gestures` | Set duration through accessibility at 200% font size. Check parallel two-finger pans, combined pinches, composing before recording, hold and cancel, front landscape and both portrait cameras. Verify the sensor on release, midway and at rest, including HDR with stabilization where supported |
 | `--zoom-cadence` | Recorded H.264 timestamps and Camera2 sensor timestamps through repeated rear-camera zoom presets, with a cadence report in `zoom-cadence.json` |
-| `--capture-focus` | Tap-to-focus regions and focus boxes in both orientations, tap-to-focus during a take, reference peaking pixels, and per-camera manual-focus recall |
+| `--capture-focus` | Cold start, tap-to-focus regions and focus boxes in both orientations, continuous focus during a take, recovery after sustained loss, reference peaking pixels and manual-focus recall. Inspect `focus-timing.csv` in the test app's external files for the tap, mode and focus states. These are camera reports. Verify sharpness separately with a chart at two distances |
 | `--transition-parity` | 90 seeded neighboring transition edits, undo, redo, storage, style picker layout and accessibility, split framing, nine transition renders, picture and audio fitting, and Flash Cut at the chosen export frame rate |
 | `--references` | Project delete/restore, cleanup review and cancellation, missing and damaged dates, stale confirmations, shared-media safety, project controls, mirror geometry, RGB offsets |
 | `--new-ui` | Live effects sheet, Clear all, Widescreen, 4:5 crop, quarter turns |
@@ -155,9 +157,29 @@ The renamed app and test package are `org.myrec.app` and `org.myrec.app.test`.
 Old `org.yourec.app` data is separate. Tests needing model downloads cannot
 reuse that package's private model storage automatically.
 
-For orientation and preview checks, leave the phone still in a lit scene with
+For orientation, zoom and preview checks, leave the phone still in a lit scene with
 asymmetric detail visible to both cameras. For HDR scene checks, keep the rear
 lens clear. Encoded dimensions alone do not prove that the picture is upright.
+
+For `--capture-focus`, aim the phone at a stationary, well-lit pattern.
+On adjustable lenses the test changes the focus manually, switches back
+to continuous focus and compares the central image gradients. A drop in
+detail of at least 20% is needed to exercise recovery. The preview must
+regain at least 85% of its initial detail within 2.5 seconds. A scene
+without sufficient contrast is reported separately. Compare the focus
+box with [YouRec's camera controls](https://github.com/antirez/YouRecApp/blob/addcdecefb18a3e7a57983eac0dfc3ec1d9d8a21/YouRec/CaptureController.swift#L2905-L2911).
+The box fades independently of the selected focus point.
+
+Zoom presets need fine detail in the center of the image even at 6×. The
+test registers adjacent pictures on the phone with normalized luma
+correlation and subpixel alignment. It uses the motion limits in YouRec's
+`scripts/check-preset-zoom.py`, which uses OpenCV optical flow. Each
+widening must measure 5.5–6.5× over 0.7–1.1 seconds. Each step must have
+a positive interval below 55 ms and a log magnification change no larger
+than `ln(6) * 1.875 * seconds + ln(1.03)`. A missing sweep or a poor match
+fails the measurement. Check the scene and repeat before drawing conclusions
+about camera motion. A timing-only pass in `--zoom-cadence` cannot establish
+a smooth change of magnification.
 
 ## Check HDR independently
 
@@ -198,9 +220,15 @@ the isolated package before passing `--device-checks`.
 python3 scripts/test-reliability.py --serial SERIAL --package org.myrec.app.releaseqa --device-checks
 ```
 
-Use `--active-take` with the same isolated package to stop the process while it
-is still recording. The test restarts twice, checks there is exactly one
-recovered take, then decodes the picture and microphone audio. It needs a
+The device checks simulate Android's ringtone and call audio modes while
+recording with the real microphone. Test both settings for Protect recording
+audio. Answering a call must pause recording and require a manual resume.
+Repeat with an incoming call before release on a separate test phone.
+
+Use `--active-take` with the same isolated package to stop the process
+during an active take and during a paused take in separate projects. Each
+test restarts twice, checks there is exactly one recovered take and decodes
+the picture and microphone audio. It needs a
 foreground camera and granted microphone permission.
 
 The controller stops the test process after the save is on disk and before
@@ -392,7 +420,11 @@ NumPy and host C/C++ compilers available, pass natural handheld clips to
 MyRec's camera tracker and YouRec's reference tracker and reports coverage and
 centered transform differences on jointly tracked pairs. It also checks a hard
 cut and a moving patch surrounded by a flat background. `--myrec-library` can
-select a previously compiled tracker for a before/after comparison.
+select a previously compiled tracker for a before/after comparison. Add
+`--verify` to run the reference checkout's unchanged
+`Tests/StabilizationMotionTests.cpp` against both implementations before
+timing them. A C adapter converts the origin of the transform. The Android
+tracker reports an inlier count only, so the ratio is printed as NaN.
 
 `scripts/compare-restoration.py` takes a 48 kHz speech WAV, an output folder and
 `--runtime` pointing to the host ONNX Runtime shared library. It uses the pinned

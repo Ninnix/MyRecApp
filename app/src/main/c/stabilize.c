@@ -11,13 +11,25 @@ typedef struct {
     float x, y, u, v, score;
 } Feature;
 
-static float sample(const Plane *p, float x, float y) {
+// A translated patch shares its four interpolation weights. The caller
+// checks the tracking window once, including the gradient border.
+static void patch(const Plane *p, float x, float y, int side, float *restrict dst) {
     int ix = (int)x, iy = (int)y;
-    if (ix < 0 || iy < 0 || ix >= p->w - 1 || iy >= p->h - 1)
-        return 0;
     float fx = x - ix, fy = y - iy;
-    const float *r = p->pixels + iy * p->w + ix;
-    return (r[0] * (1 - fx) + r[1] * fx) * (1 - fy) + (r[p->w] * (1 - fx) + r[p->w + 1] * fx) * fy;
+    const float *row = p->pixels + iy * p->w + ix;
+    int width = ix + side < p->w ? side : side - 1;
+    for (int j = 0; j < side; j++, row += p->w, dst += side) {
+        if (iy + j == p->h - 1) {
+            memset(dst, 0, side * sizeof(float));
+            break;
+        }
+        const float *next = row + p->w;
+        for (int i = 0; i < width; i++)
+            dst[i] = (row[i] * (1 - fx) + row[i + 1] * fx) * (1 - fy) +
+                     (next[i] * (1 - fx) + next[i + 1] * fx) * fy;
+        if (width < side)
+            dst[width] = 0;
+    }
 }
 static int pyramid(Plane p[3], const uint8_t *gray, int w, int h) {
     for (int level = 0; level < 3; level++) {
@@ -52,14 +64,15 @@ static int track(const Plane a[3], const Plane b[3], float x, float y, float *dx
         float px = x / (1 << level), py = y / (1 << level);
         if (px < 5 || py < 5 || px >= a[level].w - 5 || py >= a[level].h - 5)
             return 0;
-        float gx[81], gy[81], values[81], xx = 0, xy = 0, yy = 0;
+        float source[121], gx[81], gy[81], values[81], xx = 0, xy = 0, yy = 0;
+        patch(&a[level], px - 5, py - 5, 11, source);
         int n = 0;
-        for (int j = -4; j <= 4; j++)
-            for (int i = -4; i <= 4; i++) {
-                float fx = px + i, fy = py + j;
-                gx[n] = (sample(&a[level], fx + 1, fy) - sample(&a[level], fx - 1, fy)) * 0.5f;
-                gy[n] = (sample(&a[level], fx, fy + 1) - sample(&a[level], fx, fy - 1)) * 0.5f;
-                values[n] = sample(&a[level], fx, fy);
+        for (int j = 1; j <= 9; j++)
+            for (int i = 1; i <= 9; i++) {
+                const float *r = source + j * 11 + i;
+                gx[n] = (r[1] - r[-1]) * 0.5f;
+                gy[n] = (r[11] - r[-11]) * 0.5f;
+                values[n] = *r;
                 xx += gx[n] * gx[n];
                 xy += gx[n] * gy[n];
                 yy += gy[n] * gy[n];
@@ -71,15 +84,13 @@ static int track(const Plane a[3], const Plane b[3], float x, float y, float *dx
         for (int iteration = 0; iteration < 24; iteration++) {
             if (px + u < 5 || py + v < 5 || px + u >= b[level].w - 5 || py + v >= b[level].h - 5)
                 return 0;
-            float ex = 0, ey = 0;
-            int n = 0;
-            for (int j = -4; j <= 4; j++)
-                for (int i = -4; i <= 4; i++) {
-                    float error = values[n] - sample(&b[level], px + i + u, py + j + v);
-                    ex += gx[n] * error;
-                    ey += gy[n] * error;
-                    n++;
-                }
+            float current[81], ex = 0, ey = 0;
+            patch(&b[level], px + u - 4, py + v - 4, 9, current);
+            for (int k = 0; k < 81; k++) {
+                float error = values[k] - current[k];
+                ex += gx[k] * error;
+                ey += gy[k] * error;
+            }
             float sx = (yy * ex - xy * ey) / det, sy = (xx * ey - xy * ex) / det;
             if (!isfinite(sx) || !isfinite(sy) || fabsf(sx) > 5 || fabsf(sy) > 5)
                 return 0;

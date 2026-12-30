@@ -54,3 +54,7 @@ screenshots in the repository show test media rather than personal recordings.
   Reproduce with `scripts/stabilization-fixture.py` (Python standard library and
   FFmpeg). No personal or third-party footage is used. Stabilization tests also
   use `time-vfr.mp4` and a rotation-tagged copy of the generated shake fixture.
+
+* `playback-ending.mp4` has 179 red frames, one green frame and silent AAC audio.
+  The last picture must survive a seek from an earlier shot.
+  Regenerate with `ffmpeg -f lavfi -i color=red:s=384x216:r=30:d=6 -f lavfi -i anullsrc=r=48000:cl=mono:d=6 -vf "drawbox=color=lime:t=fill:enable='eq(n,179)'" -c:v libx264 -g 180 -c:a aac -map_metadata -1 playback-ending.mp4`.

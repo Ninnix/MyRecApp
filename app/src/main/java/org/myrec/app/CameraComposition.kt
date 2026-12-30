@@ -73,6 +73,9 @@ class CameraComposition(
     private var reserve=1.0
     private var singleFraming=CameraFraming()
     private var manualFraming=false
+    private class Pan(val start: CameraFraming, val end: CameraPoint, val duration: Float, var elapsed: Double=0.0)
+    private var pan: Pan?=null
+    @Volatile var framingPreview: CameraFraming?=null
     private var horizonMaximum: Double?=null
     private var sceneHorizon=false
     private var stabilized=false
@@ -434,6 +437,7 @@ class CameraComposition(
     private fun takeOver(source: Input) {
         release(inputs.set(0,source))
         incoming=null
+        pan=null; framingPreview=null
         reserve=1.0; singleFraming=CameraFraming(); manualFraming=false
         onSwitch?.invoke()
         onSwitch=null
@@ -544,6 +548,7 @@ class CameraComposition(
     }
 
     fun reset() = call {
+        pan=null
         geometry.reset(); singleFraming=CameraFraming(); manualFraming=false
         publishControls()
     }
@@ -559,7 +564,7 @@ class CameraComposition(
         if (follow!=follows) {
             inputs.forEach { it.target=CameraFaceTarget(); it.faces.clear() }
             followStatus="Looking for a face"
-            if (follow) manualFraming=false
+            if (follow) { manualFraming=false; pan=null }
         }
         follows=follow; horizonMaximum=maximum; stabilized=stabilization; selectedZoom=zoom; inputZoom=base; ownsFraming=owns
     }
@@ -569,6 +574,23 @@ class CameraComposition(
             source.faces.addLast(Faces(time,boxes,zoom)); while (source.faces.size>8) source.faces.removeFirst()
         }
     }
+    // Delta is a fraction of the displayed picture. Position is a fraction
+    // of the travel left over after cropping, independent of sensor latency.
+    private fun panned(f: CameraFraming,dx: Double,dy: Double,zoom: Double): CameraPoint {
+        val direction=if (inputs[0].front && mirrorPreview) -1 else 1
+        return CameraPoint((f.x-direction*dx/(zoom-1)).coerceIn(0.0,1.0),
+            (f.y-dy/(zoom-1)).coerceIn(0.0,1.0))
+    }
+
+    fun pan(dx: Float,dy: Float,zoom: Float,seconds: Float)=handler.post {
+        if (inputs.size!=1 || zoom<=1f) return@post
+        val f=singleFraming
+        val target=panned(f,dx.toDouble(),dy.toDouble(),zoom.toDouble())
+        manualFraming=true
+        if (seconds>0f) pan=Pan(f.copy(),target,seconds)
+        else { pan=null; f.x=target.x; f.y=target.y }
+    }
+
     fun assistanceState()=call { inputs.indices.map { i ->
         val f=if (inputs.size==1) singleFraming else geometry.framing[i]
         doubleArrayOf(f.x,f.y,f.zoom,inputs[i].level?.radians ?: 0.0,inputs[i].level?.magnification ?: 1.0)
@@ -600,6 +622,13 @@ class CameraComposition(
             source.target.observe(boxes,detection.time)
         }
         if (inputs.size==1) {
+            pan?.let {
+                it.elapsed+=dt
+                val t=ZoomTransition.progress(min(1.0,it.elapsed/it.duration))
+                singleFraming.x=it.start.x+t*(it.end.x-it.start.x)
+                singleFraming.y=it.start.y+t*(it.end.y-it.start.y)
+                if (it.elapsed>=it.duration) pan=null
+            }
             reserve=if (manualFraming) 1.0 else if (follows) min(1.2,reserve+.6*dt) else max(1.0,reserve-.6*dt)
             singleFraming.zoom=if (ownsFraming) max(1.0,max(selectedZoom,inputZoom*reserve)/source.hardwareZoom) else 1.0
         }
@@ -693,12 +722,25 @@ class CameraComposition(
         }
     }
 
-    private fun projection(index: Int,rect: RectF,mirrored: Boolean,aspect: Double=width.toDouble()/height,raw: Boolean=false): CameraProjection {
+    private fun projection(index: Int,rect: RectF,mirrored: Boolean,aspect: Double=width.toDouble()/height,raw: Boolean=false,
+                           gesture: CameraFraming?=null): CameraProjection {
         val source=inputs[index]
         val rotation=CameraOrientation.recording(source.sensor,displayRotation,source.front)
         val sw=if (rotation%180==0) source.width.toDouble() else source.height.toDouble()
         val sh=if (rotation%180==0) source.height.toDouble() else source.width.toDouble()
-        val framing=if (raw) CameraFraming() else if (inputs.size==1) singleFraming else geometry.framing[index]
+        val framing=when {
+            raw -> CameraFraming()
+            inputs.size!=1 -> geometry.framing[index]
+            gesture==null -> singleFraming
+            else -> {
+                val f=singleFraming.copy(zoom=max(1.0,gesture.zoom/source.hardwareZoom))
+                if (selectedZoom>1.0) {
+                    val center=panned(f,gesture.x,gesture.y,selectedZoom)
+                    f.x=center.x; f.y=center.y
+                }
+                f
+            }
+        }
         return CameraProjection(sw,sh,aspect*rect.width(),rect.height().toDouble(),framing,if (raw) null else source.level,mirrored,inputs.size==2 && !raw)
     }
     fun framePoint(id: String,point: CameraPoint,recordedMirror: Boolean): CameraPoint?=call {
@@ -991,7 +1033,9 @@ class CameraComposition(
                     GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
                 }
             }
-            val map=projection(index,rect,mirrored,worldAspect.toDouble(),snapshot>=0)
+            // Only the live view can look outside the shot being recorded.
+            val gesture=if (target===window && !analysis) framingPreview else null
+            val map=projection(index,rect,mirrored,worldAspect.toDouble(),snapshot>=0,gesture)
             val values=FloatArray(16)
             for (i in 0..3) {
                 val right=i%2!=0; val top=i>=2
@@ -1115,6 +1159,7 @@ class CameraComposition(
         incoming?.let(::release)
         incoming=null; onSwitch=null
         inputs.forEach(::release)
+        pan=null; framingPreview=null
         inputs.clear(); reserve=1.0; singleFraming=CameraFraming(); manualFraming=false
     }
 

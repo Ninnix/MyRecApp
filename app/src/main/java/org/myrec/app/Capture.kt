@@ -245,8 +245,8 @@ class Capture internal constructor(
     private var tapFocusMode = CaptureRequest.CONTROL_AF_MODE_OFF
     private var recovery = CameraFocus.Recovery()
     private class PreviewFocus(val session: CameraCaptureSession?, val point: CameraPoint?, val marker: PointF?,
-        val rotation: Int, val zoom: Float, val until: Long) {
-        var scanning = true
+        val rotation: Int, val zoom: Float, val box: CameraFocus.Marker=CameraFocus.Marker(SystemClock.uptimeMillis())) {
+        var scanning = false
         var replaceScan = false
     }
     @Volatile private var previewFocus: PreviewFocus? = null
@@ -264,6 +264,7 @@ class Capture internal constructor(
     private var zoomRange = Range(1f, 8f)
     private var zoomSeconds = prefs.getFloat("zoomSeconds", 0f)
     private var zoomAnimator: ValueAnimator? = null
+    @Volatile private var sensorZoom: ZoomTransition? = null
     private var zoomMenu = false
     private val effectFaces=CameraFaceTarget()
     private var dollyFollower: DollyZoomFollower?=null
@@ -647,6 +648,7 @@ class Capture internal constructor(
     }
 
     internal fun setFaceFollow(enabled: Boolean,manualPan: Boolean=false) {
+        sensorZoom = null
         if (enabled && !canFollowFace) { activity.message("Face following is unavailable on these cameras"); return }
         assistZoomAnimator?.let { assistZoomAnimator=null; it.cancel() }
         if (manualPan && dualLayout==4) {
@@ -758,14 +760,22 @@ class Capture internal constructor(
                 val reason=pair.focus(index,point)
                 if (reason!=null) ui.post { if (dualCamera===pair) activity.message(reason) }
                 else {
-                    previewFocus=PreviewFocus(null,point,marker,rotation,inputZoom,SystemClock.uptimeMillis()+1500)
+                    previewFocus=PreviewFocus(null,point,marker,rotation,inputZoom)
                     ui.post { overlay.invalidate() }
                 }
             } else if (!CameraFocus.canLock(focusMode) || !meteringSupported) {
                 val reason=if (CameraFocus.canLock(focusMode)) "This lens chooses its own focus point" else "This camera has fixed focus"
                 ui.post { if (session===target) activity.message(reason) }
             } else if (target!=null && target===session) {
-                startFocus(PreviewFocus(target,point,marker,rotation,inputZoom,SystemClock.uptimeMillis()+1500))
+                val focus=PreviewFocus(target,point,marker,rotation,inputZoom)
+                recovery=CameraFocus.Recovery()
+                if (CameraFocus.singleShot(focusMode)) startFocus(focus)
+                else {
+                    // Retarget continuous AF in place. Switching to AUTO on
+                    // every tap can make an already sharp lens scan again.
+                    previewFocus=focus
+                    updateRequest()
+                }
                 ui.post { overlay.invalidate() }
             }
         }
@@ -773,6 +783,7 @@ class Capture internal constructor(
 
     private fun startFocus(focus: PreviewFocus) {
         focus.replaceScan=previewFocus?.scanning==true || CameraFocus.singleShot(focusMode)
+        focus.scanning=true
         previewFocus=focus
         focusTrigger=CaptureRequest.CONTROL_AF_TRIGGER_START
         updateRequest()
@@ -786,13 +797,8 @@ class Capture internal constructor(
         // as well can reset lens position just after a successful scan.
         if (tapFocusMode==focusMode && !CameraFocus.singleShot(focusMode))
             focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_CANCEL
+        if (focus.point==null) previewFocus=null
         updateRequest()
-        if (focus.point!=null) cameraHandler.postDelayed({
-            if (previewFocus===focus && focus.session===session && !closed && !focusLocked) {
-                previewFocus=null
-                updateRequest()
-            }
-        },if (focusState==CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED) 3000 else 700)
     }
 
     internal fun toggleFocusPeaking() {
@@ -1071,7 +1077,7 @@ class Capture internal constructor(
             r.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             val characteristics=cameraInfo[cameraId] ?: return
             CaptureQuality.range(characteristics,captureFps)?.let { r.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-            val inputZoom=assistInputZoom ?: zoom
+            val inputZoom=assistInputZoom ?: sensorZoom?.value ?: zoom
             val previous = previewFocus
             val focus = previous?.takeIf { it.session === session && !focusLocked && abs(it.zoom - inputZoom) < .005f }
             if (focus == null && previous != null && previewFocus === previous) {
@@ -1087,6 +1093,7 @@ class Capture internal constructor(
                 else -> focusMode
             })
             if (manualFocus) r.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
+            else if (r.get(CaptureRequest.LENS_FOCUS_DISTANCE)!=null) r.set(CaptureRequest.LENS_FOCUS_DISTANCE,null)
             r.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             r.set(CaptureRequest.CONTROL_AE_LOCK, false)
             r.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE,if (faceFollowEnabled || cameraTracking()) CameraFaces.mode(characteristics) else CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF)
@@ -1134,6 +1141,23 @@ class Capture internal constructor(
             session?.setRepeatingRequest(
                 r.build(),
                 object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest,
+                                                  timestamp: Long, frameNumber: Long) {
+                        val ramp = sensorZoom ?: return
+                        if (session !== this@Capture.session || ramp.value == ramp.target) return
+                        val value = ramp.advance(timestamp)
+                        updateRequest()
+                        ui.post {
+                            if (sensorZoom !== ramp) return@post
+                            zoom = value
+                            overlay.invalidate()
+                            if (value == ramp.target) {
+                                sensorZoom = null
+                                rememberLens()
+                            }
+                        }
+                    }
+
                     override fun onCaptureCompleted(
                         session: CameraCaptureSession,
                         request: CaptureRequest,
@@ -1146,10 +1170,11 @@ class Capture internal constructor(
                         val tap = request.tag as? PreviewFocus
                         if (tap != null && (focusState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
                                 focusState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)) finishPreviewFocus(tap)
-                        if (tap==null && !focusLocked && !paused && previewFocus?.scanning!=true &&
+                        if (tap==null && !focusLocked && !paused && sensorZoom==null && previewFocus===focus && focus?.scanning!=true &&
                             !CameraFocus.singleShot(focusMode) && CameraFocus.singleShot(tapFocusMode) &&
                             recovery.scan(focusState,SystemClock.uptimeMillis())) {
-                            startFocus(PreviewFocus(session,null,null,displayRotation,inputZoom,0))
+                            startFocus(if (focus==null) PreviewFocus(session,null,null,displayRotation,inputZoom)
+                                else PreviewFocus(session,focus.point,focus.marker,focus.rotation,inputZoom,focus.box))
                         }
                         if (cameraTracking()) {
                             val faces=CameraFaces.boxes(characteristics,result,captureSize.width,captureSize.height)
@@ -1287,10 +1312,18 @@ class Capture internal constructor(
 
     private fun animateZoom(value: Float, seconds: Float) {
         val to = value.coerceIn(zoomRange.lower, zoomRange.upper)
+        sensorZoom = null
         zoomAnimator?.cancel()
         if (seconds == 0f) {
             updateZoom(to)
             rememberLens()
+            return
+        }
+        // Submit one step per camera exposure. Display callbacks can arrive
+        // four times per exposure or miss a whole frame during layout.
+        if (session != null && dualLayout == 4 && assistInputZoom == null && !dollyEnabled) {
+            ui.removeCallbacks(submitZoom)
+            if (to == zoom) updateRequest() else sensorZoom = ZoomTransition(zoom, to, seconds, captureFps)
             return
         }
         zoomAnimator =
@@ -1300,8 +1333,7 @@ class Capture internal constructor(
                 interpolator = android.view.animation.LinearInterpolator()
                 addUpdateListener {
                     val t=it.animatedFraction
-                    val progress=t*t*t*(10f+t*(-15f+6f*t))
-                    updateZoom(if (t == 1f) to else from * (to / from).pow(progress))
+                    updateZoom(if (t == 1f) to else ZoomTransition.interpolate(from, to, t.toDouble()))
                 }
                 addListener(object : AnimatorListenerAdapter() {
                     override fun onAnimationEnd(animation: Animator) { rememberLens() }
@@ -1318,8 +1350,13 @@ class Capture internal constructor(
 
     private fun updateZoom(value: Float) {
         zoom = value
+        if (manualCameraPan && value<=1f) {
+            manualCameraPan=false
+            assistInputZoom=null
+            composition?.reset()
+        }
         if (assistInputZoom != null && (faceFollowEnabled || manualCameraPan)) {
-            assistBaseZoom = trackingBase()
+            assistBaseZoom = if (manualCameraPan) 1f else trackingBase()
             assistInputZoom = assistBaseZoom
         }
         // A 120 Hz gesture can otherwise replace the same sensor request four times.
@@ -1375,6 +1412,11 @@ class Capture internal constructor(
     private fun checkAudioMode(now: Long) {
         nextAudioModeCheck = now + 250_000_000L
         val mode = audioMode()
+        // A ringing alert can leave the microphone live. Never resume a
+        // paused take, or keep it running once a call owns the audio route.
+        if (mode == AudioManager.MODE_RINGTONE && !callOwnsAudio && recording && !paused &&
+            !pendingStart && microphone.running && microphone.readings.arriving(now) &&
+            prefs.getBoolean("protectRecordingAudio",false)) return
         val inCall = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE ||
             mode == AudioManager.MODE_CALL_SCREENING
         if (inCall == callOwnsAudio) return
@@ -1853,8 +1895,10 @@ class Capture internal constructor(
         overlay.invalidate()
     }
 
+    internal var supportsNativeHdr: (CameraCharacteristics?) -> Boolean = HdrRecorder::supported
+
     private fun nativeHdrReason(ids: List<String>): String? {
-        if (ids.isEmpty() || ids.any { !HdrRecorder.supported(cameraInfo[it]) })
+        if (ids.isEmpty() || ids.any { !supportsNativeHdr(cameraInfo[it]) })
             return "HDR recording is unavailable for this camera setup"
         HdrGraphics.support.reason?.let { return it }
         if (dualLayout==4) {
@@ -2256,6 +2300,7 @@ class Capture internal constructor(
             overlay.invalidate()
             return
         }
+        sensorZoom = null
         zoomAnimator?.cancel()
         rememberLens()
         requestedZoom = preset
@@ -2415,7 +2460,7 @@ class Capture internal constructor(
         val candidates=cameraPairs.candidates.filter { id in it }
         val next=candidates.firstOrNull { other in it && other!=id } ?: candidates.firstOrNull { it.toSet()==current.toSet() } ?: candidates.firstOrNull() ?: return
         if (recording && !cameraPairs.confirmed(next)) { activity.message("Try this camera pair before starting a take"); return }
-        if (hdr && next.any { !HdrRecorder.supported(cameraInfo[it]) }) { activity.message("This camera combination does not support HDR"); return }
+        if (hdr && next.any { !supportsNativeHdr(cameraInfo[it]) }) { activity.message("This camera combination does not support HDR"); return }
         if (recording && softwareHdr && !softwareHdrAvailable(next)) {
             activity.message("This camera pair cannot protect highlights in Software HDR"); return
         }
@@ -2856,6 +2901,25 @@ class Capture internal constructor(
         u.add(body,u.text("Fit shows the complete recorded frame. Turn it off to fill the display. Two cameras always show the full frame.",10f,Color.LTGRAY))
         setting("Max angle · %.1f°".format(horizonDegrees)) { horizonSettings() }
         setting("Reset framing") { composition?.reset(); rememberLayout(); overlay.invalidate() }
+        u.divider(body)
+        u.add(body,u.text("Interruptions",10f,Color.LTGRAY,true))
+        val guide=u.text("Before recording, open Quick Settings and turn on Do Not Disturb. Your phone’s exceptions determine which calls and alerts can get through. Turn it off again after the take.",10f,Color.LTGRAY)
+        guide.visibility=View.GONE
+        u.add(body,u.disclosure("Set up Do Not Disturb",false) {
+            guide.visibility=if (guide.visibility==View.VISIBLE) View.GONE else View.VISIBLE
+            if (guide.visibility==View.VISIBLE) guide.post { guide.requestRectangleOnScreen(Rect(0,0,guide.width,guide.height)) }
+        },36f)
+        u.add(body,guide)
+        u.add(body,Switch(activity).apply {
+            text="Protect recording audio"
+            setTextColor(Color.WHITE)
+            isEnabled=!recording
+            isChecked=prefs.getBoolean("protectRecordingAudio",false)
+            setOnCheckedChangeListener { _,enabled ->
+                if (!recording) prefs.edit().putBoolean("protectRecordingAudio",enabled).apply()
+            }
+        },38f)
+        u.add(body,u.text("Keep recording while a call rings if the microphone stays available. Answering a call or losing the microphone pauses the take.",10f,Color.LTGRAY))
         moreDialog = dialog
         dialog.setOnDismissListener { moreDialog = null }
         dialog.show()
@@ -2916,6 +2980,7 @@ class Capture internal constructor(
                 val desired=min(zoomRange.upper.toDouble(),max(applied,min(2.0,.7/height*applied)))
                 if (desired>applied*1.05) {
                     dollyPreparing=time+1.15
+                    sensorZoom = null
                     zoomAnimator?.cancel()
                     zoomAnimator=ValueAnimator.ofFloat(zoom,desired.toFloat()).apply {
                         duration=800;addUpdateListener { zoom=it.animatedValue as Float;assistInputZoom=null;updateRequest() };start()
@@ -3314,6 +3379,7 @@ class Capture internal constructor(
 
     // Serialize device release and open so a rapid switch cannot overtake close.
     private fun releaseDevices() {
+        sensorZoom = null
         finishSwitch()
         ui.removeCallbacks(submitZoom)
         val oldSession=session
@@ -3344,6 +3410,7 @@ class Capture internal constructor(
         if (!imageWorker.isShutdown) imageWorker.execute { trackedFrame?.recycle();trackedFrame=null;frameWork.close() }
         rememberLayout()
         assistZoomAnimator?.let { assistZoomAnimator=null; it.cancel() }
+        sensorZoom = null
         zoomAnimator?.cancel()
         rememberLens()
         updateLight(false)
@@ -3686,18 +3753,24 @@ class Capture internal constructor(
             c.save()
             c.scale(s, s)
             hits.clear()
-            previewFocus?.takeIf { it.session === session && it.rotation == displayRotation &&
-                SystemClock.uptimeMillis() < it.until }?.marker?.let {
+            previewFocus?.takeIf { it.session === session && it.rotation == displayRotation }?.let { target ->
+                val marker=target.marker ?: return@let
+                val alpha=target.box.alpha(SystemClock.uptimeMillis(),focusState)
+                if (alpha==0) return@let
+                if (alpha==255) postInvalidateDelayed(50) else postInvalidateOnAnimation()
                 c.save()
                 c.clipRect(texture.left / s, texture.top / s, texture.right / s, texture.bottom / s)
-                val x = it.x / s
-                val y = it.y / s
+                val x = marker.x / s
+                val y = marker.y / s
+                val dp=resources.displayMetrics.density/s
+                val radius=24*dp
                 paint.style = Paint.Style.STROKE
-                paint.strokeWidth = 1.3f
-                paint.color = Color.rgb(255, 205, 67)
-                paint.setShadowLayer(1.5f, 0f, .5f, Color.BLACK)
-                c.drawRoundRect(x - 13, y - 13, x + 13, y + 13, 2f, 2f, paint)
+                paint.strokeWidth = 1.5f*dp
+                paint.color = Color.argb(alpha,255,205,67)
+                paint.setShadowLayer(dp, 0f, 0f, Color.argb(alpha,0,0,0))
+                c.drawRoundRect(x-radius,y-radius,x+radius,y+radius,3*dp,3*dp,paint)
                 paint.clearShadowLayer()
+                paint.alpha = 255
                 paint.style = Paint.Style.FILL
                 c.restore()
             }
@@ -3883,7 +3956,7 @@ class Capture internal constructor(
                         if (portrait) 212f else 346f,
                         bottom + if (portrait) 33 else 25,
                     ),
-                    "%.1f×".format(java.util.Locale.US, zoom),
+                    "%.1f×".format(java.util.Locale.US, pinchTarget ?: zoom),
                     "zoom",
                     if (zoomMenu) Color.YELLOW else Color.WHITE,
                 )
@@ -3968,6 +4041,93 @@ class Capture internal constructor(
             c.restore()
         }
 
+        private var pinchTarget: Float? = null
+        private var pinchStart=0f
+        private var pinchZoom=1f
+        private var pinchX=0f
+        private var pinchY=0f
+        private var wideInput=false
+
+        private fun widenInput() {
+            if (manualCameraPan || faceFollowEnabled || dollyEnabled) return
+            setZoom(zoom,true)
+            wideInput=true
+            manualCameraPan=true
+            assistBaseZoom=1f
+            assistInputZoom=1f
+            updateRequest()
+        }
+
+        private fun cancelPinch() {
+            composition?.framingPreview=null
+            if (wideInput && manualCameraPan && zoomSeconds>0f) setFaceFollow(false)
+            wideInput=false
+            pinchTarget=null
+            pinchStart=0f
+        }
+
+        private fun span(e: MotionEvent) = hypot(e.getX(1)-e.getX(0),e.getY(1)-e.getY(0))
+
+        // ScaleGestureDetector drops the last part of a closing pinch below
+        // its minimum span. Use the original distance even at the zoom limit
+        // so easing finger pressure before release does not zoom back in.
+        private fun pinch(e: MotionEvent) {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    cancelPinch()
+                    pinchStart=if (e.pointerCount==2) span(e) else 0f
+                    pinchZoom=zoom
+                    pinchX=touchX
+                    pinchY=touchY
+                }
+                MotionEvent.ACTION_MOVE -> if (e.pointerCount==2 && pinchStart>slop) {
+                    val distance=span(e)
+                    if (!composing && pinchZoom>1f && !dollyEnabled) {
+                        val dx=(e.getX(0)+e.getX(1))/2-pinchX
+                        val dy=(e.getY(0)+e.getY(1))/2-pinchY
+                        if (!panStarted && hypot(dx,dy)>slop*2) {
+                            panStarted=true
+                            widenInput()
+                        }
+                        if (panStarted) {
+                            panX=dx/texture.width; panY=dy/texture.height
+                            if (zoomSeconds==0f) {
+                                composition?.pan(panX,panY,pinchZoom,0f)
+                                pinchX+=dx; pinchY+=dy
+                            } else composition?.framingPreview=CameraFraming(panX.toDouble(),panY.toDouble(),pinchZoom.toDouble())
+                        }
+                    }
+                    if (pinchTarget==null) {
+                        if (abs(distance-pinchStart)<slop*2) return
+                        removeCallbacks(singleZoomTap)
+                        zoomPreset=null
+                        if (sensorZoom!=null || zoomAnimator?.isRunning==true) setZoom(zoom,true)
+                    }
+                    val minimum=if (pinchZoom>=1f) 1f else zoomRange.lower
+                    val target=(pinchZoom*distance/pinchStart).coerceIn(minimum,zoomRange.upper)
+                    pinchTarget=target
+                    if (zoomSeconds==0f) updateZoom(target) else {
+                        if (!recording && target<pinchZoom && pinchZoom>1f) widenInput()
+                        if (!composing) composition?.framingPreview=CameraFraming(panX.toDouble(),panY.toDouble(),target.toDouble())
+                        invalidate()
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    composition?.framingPreview=null
+                    wideInput=false
+                    if (!composing && panStarted && zoomSeconds>0f)
+                        composition?.pan(panX,panY,pinchZoom,zoomSeconds)
+                    val target=pinchTarget
+                    pinchStart=0f
+                    pinchTarget=null
+                    if (target!=null) {
+                        if (zoomSeconds==0f) rememberLens() else setZoom(target)
+                        invalidate()
+                    }
+                }
+            }
+        }
+
         private val scale =
             ScaleGestureDetector(
                 activity,
@@ -3975,7 +4135,7 @@ class Capture internal constructor(
                     private var insetPinch=false
                     private var insetAxis=0
                     override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
-                        if (dualCamera!=null && pictureSlot==null) return false
+                        if (pictureSlot==null) return false
                         insetPinch=dualMenu && (dualLayout==0 || dualLayout==5) && pictureSlot==1
                         insetAxis=if (d.currentSpanX>=d.currentSpanY*2.4f) 1 else if (d.currentSpanY>=d.currentSpanX*2.4f) 2 else 0
                         return true
@@ -3993,7 +4153,7 @@ class Capture internal constructor(
                                 d.scaleFactor,
                                 pictureSlot,
                             )
-                        } else setZoom(zoom * d.scaleFactor, true)
+                        }
                         return true
                     }
                 },
@@ -4049,6 +4209,7 @@ class Capture internal constructor(
                 return true
             }
             if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                pinchTarget=null
                 touchX = e.x
                 touchY = e.y
                 downX = e.x
@@ -4075,7 +4236,7 @@ class Capture internal constructor(
                 composing =
                     !resizingLight &&
                         composition != null &&
-                        (if (dualLayout==4) faceFollowEnabled || manualCameraPan else dualLayout!=0 && dualLayout!=5 || dualMenu) &&
+                        (if (dualLayout==4) faceFollowEnabled else dualLayout!=0 && dualLayout!=5 || dualMenu) &&
                         e.x >= texture.left &&
                         e.x < texture.right &&
                         e.y >= texture.top &&
@@ -4117,6 +4278,9 @@ class Capture internal constructor(
                 panX=0f; panY=0f; panStarted=false
             }
             if (e.actionMasked == MotionEvent.ACTION_CANCEL) {
+                cancelPinch()
+                scale.onTouchEvent(e)
+                invalidate()
                 draggingDivider=false
                 pictureSlot=null
                 if (resizingLight) prefs.edit().putFloat("lightWidth", lightWidth).apply()
@@ -4197,7 +4361,7 @@ class Capture internal constructor(
                     invalidate()
                 }
             }
-            scale.onTouchEvent(e)
+            if (dualCamera==null) pinch(e) else scale.onTouchEvent(e)
             if (e.actionMasked==MotionEvent.ACTION_UP && moved && composition!=null) rememberLayout()
             if (e.actionMasked != MotionEvent.ACTION_UP || scale.isInProgress || moved) return true
             val x = e.x / s
@@ -4208,7 +4372,9 @@ class Capture internal constructor(
                     tapPreview(e.x, e.y)
                 return true
             }
-            activateControl(id)
+            if (id=="zoomTime" && e.eventTime-e.downTime<ViewConfiguration.getLongPressTimeout())
+                activity.message("Swipe up/down to change zoom time")
+            else activateControl(id)
             performClick()
             return true
         }
@@ -4259,13 +4425,19 @@ class Capture internal constructor(
                                 return
                             }
                             previewFocus = null
+                            val manual=manualFocus
                             focusLocked = !focusLocked
                             manualFocus = false
                             rememberLens()
                             cameraHandler.post {
-                                focusTrigger =
-                                    if (focusLocked) CaptureRequest.CONTROL_AF_TRIGGER_START
-                                    else CaptureRequest.CONTROL_AF_TRIGGER_CANCEL
+                                recovery=CameraFocus.Recovery()
+                                // Manual focus switches AF off. There is no
+                                // running scan or hardware lock to cancel.
+                                focusTrigger=when {
+                                    focusLocked || CameraFocus.singleShot(focusMode) -> CaptureRequest.CONTROL_AF_TRIGGER_START
+                                    manual -> CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+                                    else -> CaptureRequest.CONTROL_AF_TRIGGER_CANCEL
+                                }
                                 updateRequest()
                             }
                         }

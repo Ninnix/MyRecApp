@@ -32,15 +32,22 @@ object ReliabilityTests {
             }
             "save-arm" -> saveArm(i, a, main)
             "save-check" -> test("restart restores the committed edit and attaches the sealed recording exactly once") { saveCheck(a) }
-            "capture-arm" -> onCapture(a,main) { capture ->
-                waitFor("Camera did not start") {
-                    main { if (capture.readyToRecord && !capture.recording) capture.start() }
-                    capture.elapsedSeconds()>4
+            "capture-arm", "paused-arm" -> onCapture(a,main) { capture ->
+                waitFor("Camera and microphone did not start") {
+                    var ready=false
+                    main { ready=capture.readyToRecord && capture.microphoneReceiving && capture.microphoneInput!=null }
+                    ready
+                }
+                main { capture.start() }
+                waitFor("No encoded recording") { capture.elapsedSeconds()>4 }
+                if (phase=="paused-arm") {
+                    main { capture.pause() }
+                    waitFor("Recording did not pause") { capture.paused }
                 }
                 val journals=a.store.media.listFiles().orEmpty().filter { it.name.endsWith(".samples") }
                 check(journals.size==2 && journals.all { it.length()>4096 })
                 check(a.store.needsRecordingRemux())
-                armed(i,"capture-arm")
+                armed(i,phase)
             }
             "capture-check" -> test("an active take survives process death with decodable picture and sound and attaches once") {
                 waitFor("Interrupted capture remux timed out") { a.startupComplete }
@@ -281,6 +288,39 @@ object ReliabilityTests {
                 main { capture.stop() }
                 take(0)
             }
+            for (protect in listOf(false,true)) test("ringing and answered calls preserve the take until manual resume, protection=$protect") {
+                main { a.captureSettings.edit().putBoolean("protectRecordingAudio",protect).apply() }
+                start()
+                val mode=capture.audioMode
+                try {
+                    main { capture.audioMode={ android.media.AudioManager.MODE_RINGTONE } }
+                    if (protect) {
+                        val before=capture.elapsedSeconds()
+                        waitFor("Ringing interrupted a live microphone") { state {
+                            capture.microphoneReceiving && capture.elapsedSeconds()>before+.7
+                        } }
+                    } else waitFor("Ringing did not interrupt the take") { state { capture.paused } }
+                    main { capture.audioMode={ android.media.AudioManager.MODE_IN_CALL } }
+                    waitFor("An answered call must pause recording") { state { capture.paused } }
+                    val at=capture.elapsedSeconds()
+                    Thread.sleep(500)
+                    main { capture.pause(); check(capture.paused) }
+                    main { capture.audioMode={ android.media.AudioManager.MODE_NORMAL } }
+                    waitFor("Microphone did not return after the call") { state { capture.microphoneReceiving } }
+                    main {
+                        check(capture.paused && kotlin.math.abs(capture.elapsedSeconds()-at)<.05)
+                        capture.pause()
+                    }
+                    waitFor("Take did not resume") { state { capture.elapsedSeconds()>at+.7 } }
+                    main { capture.stop() }
+                    take(if (protect) 2 else 1)
+                } finally {
+                    main {
+                        capture.audioMode=mode
+                        a.captureSettings.edit().remove("protectRecordingAudio").apply()
+                    }
+                }
+            }
             test("storage reserve prevents a new take and safely finalizes an active take") {
                 var bytes = MediaStorage.RESERVE - 1
                 main {
@@ -290,7 +330,7 @@ object ReliabilityTests {
                 }
                 start()
                 main { bytes = MediaStorage.RESERVE + 1 }
-                take(1)
+                take(3)
                 main { capture.mediaStorage = MediaStorage() }
             }
             test("critical thermal pressure finalizes the recording with picture and sound") {
@@ -298,7 +338,7 @@ object ReliabilityTests {
                 main { capture.thermalStatus = { heat } }
                 start()
                 main { heat = PowerManager.THERMAL_STATUS_CRITICAL }
-                take(2)
+                take(4)
             }
         }
     }

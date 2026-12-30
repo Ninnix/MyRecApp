@@ -22,12 +22,30 @@ object FocusControlsTest {
         test("continuous autofocus recovers once per sustained loss without repeated hunting") {
             val recovery=CameraFocus.Recovery()
             val lost=CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED
-            check(!recovery.scan(lost,100) && !recovery.scan(lost,550))
-            check(!recovery.scan(CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN,600))
-            check(!recovery.scan(lost,700) && recovery.scan(lost,1200))
+            check(!recovery.scan(lost,100) && !recovery.scan(lost,299))
+            check(!recovery.scan(CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN,300))
+            check(!recovery.scan(lost,700) && recovery.scan(lost,900))
             check(!recovery.scan(lost,7000) && !recovery.scan(lost,9000))
             check(!recovery.scan(CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED,9100))
             check(!recovery.scan(lost,9200) && recovery.scan(lost,9700))
+            val cold=CameraFocus.Recovery()
+            val idle=CaptureResult.CONTROL_AF_STATE_INACTIVE
+            check(!cold.scan(idle,0) && !cold.scan(idle,499) && cold.scan(idle,500))
+            check(!cold.scan(lost,600) && !cold.scan(lost,1200))
+            val scanning=CameraFocus.Recovery()
+            val active=CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
+            check(!scanning.scan(active,0) && !scanning.scan(active,999) && scanning.scan(active,1000))
+            check(!scanning.scan(active,2500))
+        }
+        test("focus marker waits for the lens to settle and fades even if a scan stalls") {
+            val marker=CameraFocus.Marker(0)
+            val focused=CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
+            val moving=CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
+            check(marker.alpha(849,focused)==255 && marker.alpha(850,moving)==255)
+            check(marker.alpha(1000,focused)==255 && marker.alpha(1110,focused) in 120..135)
+            check(marker.alpha(1220,moving)==0)
+            val stalled=CameraFocus.Marker(100)
+            check(stalled.alpha(4099,moving)==255 && stalled.alpha(4320,moving)==0)
         }
         test("focus peaking matches reference display gradients and rejects blurred ramps") {
             val w = 79; val h = 31
@@ -71,6 +89,7 @@ object FocusControlsTest {
         val targetable = (lens.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0 && CameraFocus.canLock(continuous)
         val other = cameras.firstOrNull { it != back }
         lateinit var capture: Capture
+        val opened=SystemClock.elapsedRealtime()
         onMain {
             a.showCapture()
             capture = (0 until a.root.childCount).map { a.root.getChildAt(it) }.filterIsInstance<Capture>().single()
@@ -107,6 +126,13 @@ object FocusControlsTest {
         }
         try {
             waitFor("Camera did not open when the preview became available") { capture.readyToRecord && capture.latestResult != null }
+            if (targetable && !CameraFocus.singleShot(continuous)) {
+                val start=SystemClock.elapsedRealtime()
+                while (capture.focusState!=CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED &&
+                    SystemClock.elapsedRealtime()-start<2000) Thread.sleep(10)
+                val time=SystemClock.elapsedRealtime()-opened
+                i.sendStatus(0,android.os.Bundle().apply { putString("stream","Rear camera ready in ${start-opened} ms, AF state ${capture.focusState} at $time ms\n") })
+            }
             if (targetable) test("preview taps move the hardware focus region in portrait and landscape") {
                 val originalOrientation = a.requestedOrientation
                 try {
@@ -128,12 +154,11 @@ object FocusControlsTest {
                         val first = checkNotNull(region())
                         onMain {
                             val p = capture.getChildAt(0)
-                            val scale = min(capture.width, capture.height) / 294f
                             val image = Bitmap.createBitmap(capture.width, capture.height, Bitmap.Config.ARGB_8888)
                             try {
                                 capture.getChildAt(1).draw(Canvas(image))
                                 val x = (p.left + p.width * .28).roundToInt()
-                                val y = (p.top + p.height * .34 - 13 * scale).roundToInt()
+                                val y = (p.top + p.height * .34 - 24 * a.resources.displayMetrics.density).roundToInt()
                                 check((y - 4..y + 4).any { Color.red(image.getPixel(x,it)) == 255 &&
                                     Color.green(image.getPixel(x,it)) == 205 }) { "Missing focus box near the tap" }
                             } finally { image.recycle() }
@@ -150,8 +175,11 @@ object FocusControlsTest {
                     }
                 } finally { onMain { a.requestedOrientation = originalOrientation } }
             }
-            if (targetable) test("tap focus returns to continuous operation without leaving a stale region") {
+            if (targetable) test("tap focus survives marker dismissal and clears when the crop changes") {
+                onMain { capture.setZoom(1.1f,true) }
                 waitFor { region()==null && capture.latestResult!=null }
+                onMain { capture.setZoom(1f,true) }
+                waitFor { capture.latestResult?.let { abs(CameraFaces.zoom(lens,it)-1)<.01 }==true }
                 val log=java.util.concurrent.CopyOnWriteArrayList<String>()
                 val start=SystemClock.elapsedRealtime()
                 capture.sensorTimeObserver={ _,_ ->
@@ -163,9 +191,72 @@ object FocusControlsTest {
                 try {
                     onMain { previewTap(.44,.42) }
                     waitFor { log.isNotEmpty() }
-                    waitFor { region()==null && capture.latestResult?.request?.get(CaptureRequest.CONTROL_AF_MODE)==continuous }
+                    val target=checkNotNull(region())
+                    Thread.sleep(3300)
+                    check(region()==target && capture.latestResult?.request?.get(CaptureRequest.CONTROL_AF_MODE)==continuous)
                     File(a.getExternalFilesDir(null),"focus-timing.csv").writeText("elapsed_ms,mode,state\n"+log.joinToString("\n"))
+                    if (!CameraFocus.singleShot(continuous)) {
+                        check(log.first().split(',')[1].toInt()==continuous) { "Tap restarted autofocus" }
+                        val focused=log.firstOrNull { it.endsWith(",${CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED}") ||
+                            it.endsWith(",${CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED}") }
+                        val timing=focused?.substringBefore(',')?.plus(" ms") ?: "unconfirmed"
+                        i.sendStatus(0,android.os.Bundle().apply { putString("stream","Tap region ${log.first().substringBefore(',')} ms, first focused result $timing\n") })
+                    }
                 } finally { capture.sensorTimeObserver=null }
+                onMain { capture.setZoom(1.1f,true) }
+                waitFor { region()==null }
+                onMain { capture.setZoom(1f,true) }
+                waitFor { capture.latestResult?.let { abs(CameraFaces.zoom(lens,it)-1)<.01 }==true }
+                Thread.sleep(250)
+            }
+            if (targetable && capture.focusAdjustable && !CameraFocus.singleShot(continuous)) {
+                // Compare the same stationary scene at three lens positions.
+                // A focused result alone cannot tell us whether detail returned.
+                fun detail(): Double {
+                    lateinit var b: Bitmap
+                    onMain { b=checkNotNull(capture.cameraFrame(480,480)) }
+                    val pixels=IntArray(b.width*b.height)
+                    b.getPixels(pixels,0,b.width,0,0,b.width,b.height)
+                    val w=b.width
+                    b.recycle()
+                    var sum=0.0
+                    for (y in 120 until 360) for (x in 120 until 360) {
+                        val k=y*w+x
+                        val g=Color.green(pixels[k])
+                        val dx=g-Color.green(pixels[k+1])
+                        val dy=g-Color.green(pixels[k+w])
+                        sum+=dx*dx+dy*dy
+                    }
+                    return sqrt(sum/(240*240))
+                }
+                val sharp=detail()
+                val position=if (capture.focusPosition>.5f) 0f else 1f
+                onMain { capture.setFocusPosition(position,false) }
+                waitFor { capture.latestResult?.get(CaptureResult.CONTROL_AF_MODE)==CaptureRequest.CONTROL_AF_MODE_OFF }
+                Thread.sleep(500)
+                val blurred=detail()
+                val start=SystemClock.elapsedRealtime()
+                onMain {
+                    val button=checkNotNull(capture.controlBounds("focus"))
+                    tap(button.centerX(),button.centerY())
+                }
+                waitFor { !capture.focusIsLocked && capture.latestResult?.get(CaptureResult.CONTROL_AF_MODE)==continuous }
+                if (sharp>blurred*1.25 && sharp>2.0) test("autofocus restores preview detail after manual defocus") {
+                    var current=detail()
+                    val states=mutableListOf<Int?>()
+                    while (current<sharp*.85 && SystemClock.elapsedRealtime()-start<2500) {
+                        if (states.lastOrNull()!=capture.focusState) states.add(capture.focusState)
+                        Thread.sleep(50)
+                        current=detail()
+                    }
+                    val time=SystemClock.elapsedRealtime()-start
+                    i.sendStatus(0,android.os.Bundle().apply {
+                        putString("stream","Preview detail $sharp, defocused $blurred, then $current after $time ms, AF $states\n")
+                    })
+                    check(current>=sharp*.85 && time<=2500) { "Preview remained blurred, position=${capture.focusPosition} AF=$states" }
+                } else i.sendStatus(0,android.os.Bundle().apply {
+                    putString("stream","SKIP scene lacks measurable focus contrast ($sharp to $blurred)\n")
+                })
             }
             test("each camera restores its own zoom and manual lens state across switches and reopen") {
                 onMain {
@@ -233,6 +324,36 @@ object FocusControlsTest {
                 val clip = a.editor.project.clips.single()
                 check(clip.effects.none { it.kind.contains("Peaking", true) } && File(clip.path).length() > 1000)
                 VideoDecoder(clip.path).use { decoder -> (decoder.frame(.4, 160, 90) ?: error("No recorded frame")).recycle() }
+            }
+            val front=cameras.firstOrNull {
+                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT
+            }
+            if (front!=null) test("front focus peaking draws red edges over a live monochrome effect") {
+                switch(front)
+                val frame=Capture::class.java.getDeclaredField("liveFrame").apply { isAccessible=true }
+                val live=Capture::class.java.getDeclaredField("liveEffects").apply { isAccessible=true }
+                val generation=Capture::class.java.getDeclaredField("effectGeneration").apply { isAccessible=true }
+                onMain {
+                    if (prefs.getBoolean("focusPeaking",false)) capture.toggleFocusPeaking()
+                    live.set(capture,mutableListOf(Effect.create("Mono"),Effect.create("Letterbox").apply { setNumber("margin",.2f) }))
+                    generation.setInt(capture,generation.getInt(capture)+1)
+                }
+                fun edges(enabled: Boolean): Boolean {
+                    val b=frame.get(capture) as? Bitmap ?: return false
+                    var count=0
+                    var bright=0
+                    for (y in 0 until b.height) for (x in 0 until b.width step 7) {
+                        val rgb=b.getPixel(x,y)
+                        if (Color.green(rgb)>40) bright++
+                        if (Color.red(rgb)-Color.green(rgb)>100) count++
+                    }
+                    return bright>50 && if (enabled) count>10 else count==0
+                }
+                waitFor("Missing monochrome preview") { edges(false) }
+                onMain { capture.toggleFocusPeaking() }
+                waitFor("No focus highlights on live effect") { edges(true) }
+                onMain { capture.toggleFocusPeaking() }
+                waitFor("Focus highlights remained after disabling peaking") { edges(false) }
             }
         } finally {
             onMain {

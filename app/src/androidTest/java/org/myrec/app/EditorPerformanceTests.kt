@@ -8,6 +8,7 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.PixelCopy
 import java.io.File
 import java.nio.ByteBuffer
@@ -117,6 +118,44 @@ object EditorPerformanceTests {
                 }
             } finally { main { index.close() } }
         }
+        until("Editor window was not shown") { a.hasWindowFocus() && a.editorView.isShown }
+        for (caption in listOf(false,true)) test("filmstrip remains visible during cut and undo, captions=$caption") {
+            val clip=ProjectStore.inspect(source)
+            val project=Project(name="Filmstrip",clips=mutableListOf(clip))
+            if (caption) SubtitlesDraft.attach(project,"cut",listOf(
+                SubtitleWord(text="Rome",start=.1,end=.8),SubtitleWord(text="Venice",start=1.2,end=1.8)
+            ),setOf(clip.id))
+            else clip.effects.add(Effect(kind="Mono"))
+            val view=a.editorView
+            lateinit var bitmap: Bitmap
+            main {
+                a.editor.load(project)
+                a.editor.cursor=1.0
+                a.editor.scale=10.0
+                bitmap=Bitmap.createBitmap(view.width,view.height,Bitmap.Config.ARGB_8888)
+            }
+            fun visible(): Boolean {
+                view.draw(android.graphics.Canvas(bitmap))
+                return a.editor.project.clips.filter { it.video }.all {
+                    val r=view.clipBounds(it.id) ?: return@all false
+                    var bright=0
+                    for (y in 1..8) for (x in 1..24) {
+                        val p=bitmap.getPixel((r.left+r.width()*x/25).toInt(),(r.top+r.height()*y/9).toInt())
+                        if (maxOf(Color.red(p),Color.green(p),Color.blue(p))>110) bright++
+                    }
+                    bright>24
+                }
+            }
+            try {
+                until("Initial thumbnails did not render",::visible)
+                main {
+                    check(a.editor.split())
+                    check(visible()) { "Cut cleared the filmstrip" }
+                }
+                repeat(6) { Thread.sleep(25);main { check(visible()) } }
+                main { a.editor.undo();check(visible()) }
+            } finally { bitmap.recycle() }
+        }
         fun screen(): List<Int> {
             val image=Bitmap.createBitmap(80,45,Bitmap.Config.ARGB_8888)
             try {
@@ -164,6 +203,75 @@ object EditorPerformanceTests {
             main { a.editorView.fullscreen = false; a.playback.play() }
             until("Replay did not start at the beginning") { a.playback.playing && a.editor.cursor in .02.. .6 }
             main { a.playback.pause() }
+        }
+        val endingSource = File(a.store.media, "playback-ending.mp4")
+        i.context.assets.open(endingSource.name).use { input -> endingSource.outputStream().use { input.copyTo(it) } }
+        fun tap(id: String, label: String) {
+            val view = a.editorView
+            until("Missing $label") { view.controlBounds(id) != null }
+            main {
+                val nodes = view.accessibilityNodeProvider.findAccessibilityNodeInfosByText(label, -1)
+                check(nodes.orEmpty().any { it.contentDescription == label && it.isClickable && it.isVisibleToUser }) { label }
+                val bounds = checkNotNull(view.controlBounds(id))
+                val now = SystemClock.uptimeMillis()
+                for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                    val event = MotionEvent.obtain(now,now+30,action,bounds.centerX(),bounds.centerY(),0)
+                    view.dispatchTouchEvent(event)
+                    event.recycle()
+                }
+            }
+            Thread.sleep(80)
+        }
+        for (ending in listOf("source","mono","audio")) test("one-frame $ending tail appears at stop, step and replay") {
+            val project = Project(width=384,height=216,fps=30)
+            project.clips.add(Clip(path=endingSource.path,sourceOut=4.0))
+            val tail=Clip(path=endingSource.path,start=4.0,sourceIn=6-1.0/30,sourceOut=6.0,
+                video=ending!="audio",linked=ending!="audio")
+            if (ending=="mono") tail.effects.add(Effect(kind="Mono"))
+            project.clips.add(tail)
+            main {
+                a.editor.load(project)
+                a.editorView.resetScroll()
+                a.playback.seek(0.0)
+            }
+            until("Missing initial red frame") {
+                val b=a.editorView.bitmap
+                b!=null && Color.red(b.getPixel(b.width/2,b.height/2))>230 && a.editor.cursor==0.0
+            }
+            check(abs(project.duration-4.03333333)<1e-6)
+            fun picture(time: Double) {
+                main { check(!a.playback.playing && a.editor.cursor==time) }
+                val pixels=screen()
+                val r=pixels.map { Color.red(it) }.average()
+                val g=pixels.map { Color.green(it) }.average()
+                val b=pixels.map { Color.blue(it) }.average()
+                check(when (ending) {
+                    "source" -> g>170 && g-maxOf(r,b)>100
+                    "mono" -> minOf(r,g,b)>100 && maxOf(r,g,b)-minOf(r,g,b)<10
+                    else -> maxOf(r,g,b)<10
+                }) { "$ending at $time RGB $r $g $b" }
+            }
+            tap("play","Play")
+            until("Did not reach the one-frame tail") { !a.playback.playing && a.editor.cursor==project.duration }
+            // Sample before any other gesture can trigger a replacement draw.
+            Thread.sleep(100)
+            picture(project.duration)
+            tap("fullscreen","Full preview")
+            until("Full preview did not open") { a.editorView.fullscreen }
+            picture(project.duration)
+            tap("fullscreen","Exit full preview")
+            tap("previous","Previous edit")
+            picture(4.0)
+            tap("next","Next edit")
+            picture(project.duration)
+            tap("play","Play")
+            until("Replay did not return to zero") { a.playback.playing && a.editor.cursor in .02.. .6 }
+            Thread.sleep(320)
+            tap("play","Pause playback")
+            main { check(!a.playback.playing && a.editor.cursor<2) }
+            until("Replay did not hand off to the paused frame") {
+                a.editorView.directPreview?.showing==false && a.editorView.bitmap!=null
+            }
         }
         test("direct SDR draws live frames and hands off to bitmap on pause and edited footage") {
             val clip=ProjectStore.inspect(source)

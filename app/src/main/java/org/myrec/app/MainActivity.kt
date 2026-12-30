@@ -1768,6 +1768,7 @@ class MainActivity : Activity() {
         editor.project.height = h
     }
 
+    internal var exportChime: () -> Unit = ExportSound::play
     internal var movieWriter: (File, () -> Boolean) -> Uri = ::writeMovie
 
     private fun writeMovie(file: File, cancelled: () -> Boolean): Uri {
@@ -1832,7 +1833,7 @@ class MainActivity : Activity() {
             } catch (e: ActivityNotFoundException) { message("No app is available to open this video") }
         }
         if (!movie.reused) {
-            ExportSound.play()
+            exportChime()
             root.performHapticFeedback(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.VIRTUAL_KEY)
         }
     }

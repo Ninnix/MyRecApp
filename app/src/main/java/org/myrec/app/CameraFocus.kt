@@ -26,20 +26,38 @@ object CameraFocus {
     fun singleShot(mode: Int) = mode == CaptureRequest.CONTROL_AF_MODE_AUTO ||
         mode == CaptureRequest.CONTROL_AF_MODE_MACRO
 
+    // The box is feedback for the tap. Its dismissal must not move focus.
+    class Marker(private val start: Long) {
+        private var fade = -1L
+        fun alpha(now: Long, state: Int?): Int {
+            val adjusting = state == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN ||
+                state == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN
+            if (fade < 0 && (!adjusting || now - start >= 4000) && now - start >= 850)
+                fade = min(now, start + 4000)
+            return if (fade < 0) 255 else (255 - (now - fade) * 255 / 220).coerceIn(0,255).toInt()
+        }
+    }
+
     // A blank wall should not send the lens hunting indefinitely. Arm one
     // recovery scan per loss of focus, after giving continuous AF time to react.
     class Recovery {
-        private var lostAt = 0L
+        private var lostAt = -1L
+        private var previous: Int? = null
         private var armed = true
 
         fun scan(state: Int?, now: Long): Boolean {
             if (state == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED) armed = true
-            if (state != CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED || !armed) {
-                lostAt = 0L
-                return false
+            if (state != previous) {
+                previous = state
+                lostAt = now
             }
-            if (lostAt == 0L) lostAt = now
-            if (now - lostAt < 500) return false
+            val wait = when (state) {
+                CaptureResult.CONTROL_AF_STATE_PASSIVE_UNFOCUSED -> 200
+                CaptureResult.CONTROL_AF_STATE_INACTIVE -> 500
+                CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN -> 1000
+                else -> return false
+            }
+            if (!armed || now - lostAt < wait) return false
             armed = false
             return true
         }

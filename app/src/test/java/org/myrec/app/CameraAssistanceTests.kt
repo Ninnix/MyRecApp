@@ -5,6 +5,22 @@ import kotlin.math.*
 object CameraAssistanceTests {
     fun run(test: (String,()->Unit)->Unit) {
         fun near(a: Double,b: Double,tolerance: Double=1e-7) { check(abs(a-b)<tolerance) { "$a != $b" } }
+        test("zoom uses exposure times and never skips a step after a stalled callback") {
+            for (fps in listOf(24,30,60)) for ((from,to) in listOf(6f to 1f, 1f to 6f, 2f to .5f)) {
+                val ramp = ZoomTransition(from,to,1f,fps)
+                var time = 1_000_000_000L
+                repeat(fps) { frame ->
+                    val before = ramp.value
+                    time += (if (frame == fps / 2) 3 else 1) * 1_000_000_000L / fps
+                    val value = ramp.advance(time)
+                    check(ramp.advance(time) == value)
+                    check(abs(ln(value / before)) <= abs(ln(to / from)) * 1.875 / fps + 1e-5)
+                }
+                check(ramp.value == to)
+                val reverse = ZoomTransition(to,from,0f,fps)
+                check(reverse.advance(time) == from)
+            }
+        }
         test("camera recovery prefers the original lens and never substitutes one during a take") {
             val cameras = mapOf("rear" to 1, "selfie" to 0, "wide" to 0)
             fun choose(ids: Map<String, Int>, recording: Boolean = false, failed: Boolean = false) =

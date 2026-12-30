@@ -15,7 +15,7 @@ object CaptureCompatibilityTest {
         val manager = a.getSystemService(CameraManager::class.java)
         val unsupported = manager.cameraIdList.filter { !HdrRecorder.supported(manager, it) }
         if (unsupported.isEmpty()) i.sendStatus(0, android.os.Bundle().apply {
-            putString("stream", "SKIP HDR fallback controls require a camera without native HDR capture\n")
+            putString("stream", "SKIP physical SDR-only lens unavailable. Testing fallback with native HDR disabled\n")
         })
         onMain { a.showCapture() }
         val capture = (0 until a.root.childCount).map { a.root.getChildAt(it) }.filterIsInstance<Capture>().single()
@@ -23,11 +23,14 @@ object CaptureCompatibilityTest {
             val deadline = SystemClock.uptimeMillis() + 12000
             while (SystemClock.uptimeMillis() < deadline) {
                 var ready = false
-                onMain { ready = capture.readyToRecord }
+                onMain {
+                    ready = capture.readyToRecord && capture.latestResult != null &&
+                        capture.microphoneInput != null && capture.microphoneReceiving
+                }
                 if (ready) return
                 Thread.sleep(100)
             }
-            error("SDR camera did not become ready")
+            error("SDR camera or microphone did not become ready: ${a.lastMessage}")
         }
         fun tap(id: String) {
             onMain {
@@ -60,35 +63,22 @@ object CaptureCompatibilityTest {
         }
         try {
             ready()
-            for (id in unsupported) {
-                onMain { capture.switchCamera(id) }
-                ready()
-                val software=SoftwareHdr.exposureSteps(manager.getCameraCharacteristics(id))<0
-                test("camera $id offers the available HDR fallback and returns to SDR") {
-                    tap("settings")
-                    val name=if (software) "Software HDR" else "HDR"
-                    val hdr=control(name)
-                    check(hdr.isEnabled==software && !hdr.isSelected)
-                    check(control("SDR").isSelected)
-                    if (software) {
-                        check(hdr.performAction(AccessibilityNodeInfo.ACTION_CLICK))
-                        control(name,true)
-                        check(control("SDR",false).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-                        control("SDR",true)
-                    } else {
-                        onMain { capture.setHdr(true) }
-                        control("SDR",true)
-                    }
-                    check(control("Camera settings done").performAction(AccessibilityNodeInfo.ACTION_CLICK))
-                    check(!capture.softwareHdr)
-                    ready()
-                }
-            }
             test("SDR recording rejects a mid-take HDR change and remains playable") {
                 onMain { a.editor.load(Project(name = "Unsupported HDR check")); capture.start() }
                 val deadline=SystemClock.uptimeMillis()+20000
-                while (capture.recording && capture.elapsedSeconds()<2.0 && SystemClock.uptimeMillis()<deadline) Thread.sleep(100)
-                check(capture.recording && capture.elapsedSeconds()>=2.0) { "No two seconds of camera frames: ${a.lastMessage}" }
+                // start() can queue the request while the encoders warm up.
+                var started = false
+                var elapsed = 0.0
+                while (SystemClock.uptimeMillis() < deadline) {
+                    onMain {
+                        if (started) check(capture.recording) { "Recording stopped early: ${a.lastMessage}" }
+                        started = capture.recording
+                        if (started) elapsed = capture.elapsedSeconds()
+                    }
+                    if (elapsed >= 2.0) break
+                    Thread.sleep(30)
+                }
+                check(elapsed >= 2.0) { "No two seconds of camera frames: ${a.lastMessage}" }
                 onMain { capture.setHdr(true) }
                 check(capture.recording && !capture.paused)
                 Thread.sleep(500)
@@ -114,8 +104,41 @@ object CaptureCompatibilityTest {
                     (decoder.frame(.3, 160, 90) ?: error("SDR recording cannot be decoded")).recycle()
                 }
             }
+            // Run the cold start first. Opening Settings would give the
+            // encoder and microphone time to warm up before the first tap.
+            val simulated=unsupported.isEmpty()
+            if (simulated) onMain { capture.supportsNativeHdr={ false } }
+            val lenses=if (simulated) listOf(CameraLenses.available(manager).first { it.zoom==1f }.id) else unsupported
+            for (id in lenses) {
+                onMain { capture.switchCamera(id) }
+                ready()
+                val software=SoftwareHdr.exposureSteps(manager.getCameraCharacteristics(id))<0
+                test("camera $id offers the available HDR fallback and returns to SDR, simulated=$simulated") {
+                    tap("settings")
+                    val name=if (software) "Software HDR" else "HDR"
+                    val hdr=control(name)
+                    check(hdr.isEnabled==software && !hdr.isSelected)
+                    check(control("SDR").isSelected)
+                    if (software) {
+                        check(hdr.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                        control(name,true)
+                        check(control("SDR",false).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                        control("SDR",true)
+                    } else {
+                        onMain { capture.setHdr(true) }
+                        control("SDR",true)
+                    }
+                    check(control("Camera settings done").performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                    check(!capture.softwareHdr)
+                    ready()
+                }
+            }
         } finally {
-            onMain { if (capture.recording) capture.stop(); capture.suspendCamera() }
+            onMain {
+                capture.supportsNativeHdr=HdrRecorder::supported
+                if (capture.recording) capture.stop()
+                capture.suspendCamera()
+            }
         }
         test("software HDR adapts locally over time and matches the recording") {
             SoftwareHdrTest.run(a,onMain)

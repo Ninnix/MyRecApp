@@ -41,6 +41,8 @@ suite.add_argument('--capture-controls',action='store_true')
 suite.add_argument('--capture-compatibility',action='store_true')
 suite.add_argument('--capture-endurance',action='store_true')
 suite.add_argument('--zoom-cadence',action='store_true')
+suite.add_argument('--zoom-presets',action='store_true')
+suite.add_argument('--zoom-gestures',action='store_true')
 suite.add_argument('--capture-cadence',action='store_true')
 suite.add_argument('--capture-motion',action='store_true')
 suite.add_argument('--capture-rates',action='store_true')
@@ -107,7 +109,8 @@ for permission in ['android.permission.CAMERA','android.permission.RECORD_AUDIO'
  subprocess.run([adb,'shell','pm','grant',app,permission],check=True)
 def capture_settings():
  result=subprocess.run([adb,'exec-out','run-as',app,'cat','shared_prefs/capture.xml'],capture_output=True)
- return hashlib.sha256(result.stdout).hexdigest() if result.returncode==0 else None
+ if result.returncode:sys.exit('Cannot verify recording preferences: '+result.stderr.decode(errors='replace').strip())
+ return hashlib.sha256(result.stdout).hexdigest()
 original_capture_settings=capture_settings()
 subprocess.run([adb,'shell','cmd','statusbar','collapse'],check=True)
 command=[adb,'shell','am','instrument','-w']
@@ -146,10 +149,11 @@ if args.tool_workspaces:command+=['-e','suite','tool-workspaces']
 if args.capture_controls:command+=['-e','suite','capture-controls']
 if args.capture_compatibility:command+=['-e','suite','capture-compatibility']
 if args.capture_endurance:command+=['-e','suite','capture-endurance']
-timing=next((name for name in ('export-timing','camera-entry','camera-quality','camera-start','capture-motion','capture-rates','capture-cadence')
+timing=next((name for name in ('export-timing','camera-entry','camera-quality','camera-start','capture-motion','capture-rates','capture-cadence','zoom-cadence')
              if getattr(args,name.replace('-','_'))),None)
 if timing:command+=['-e','suite',timing]
-if args.zoom_cadence:command+=['-e','suite','zoom-cadence']
+if args.zoom_presets:command+=['-e','suite','zoom-presets']
+if args.zoom_gestures:command+=['-e','suite','zoom-gestures']
 if args.capture_focus:command+=['-e','suite','capture-focus']
 if args.showcase:command+=['-e','suite','showcase']
 if args.hdr_scene:command+=['-e','suite','hdr-scene']
@@ -175,13 +179,13 @@ if args.orientation:command+=['-e','suite','orientation']
 if args.timeline:command+=['-e','suite','timeline']
 session=str(uuid.uuid4())
 command+=['-e','testSessionId',session,app+'.test/org.myrec.app.DeviceTests']
-if args.remaining_parity or args.hdr_color_parity or args.text or args.existing_effects or args.effect_audit or args.background_effects or args.responsive_layout or args.camera_assistance or args.originals or args.movie_exports or args.preview:
+if args.editor_performance or args.remaining_parity or args.hdr_color_parity or args.text or args.existing_effects or args.effect_audit or args.background_effects or args.responsive_layout or args.camera_assistance or args.originals or args.movie_exports or args.preview:
  subprocess.run([adb,'shell','am','start','-W','-f','0x10008000','-n',activity,'--ez','testSession','true','--es','testSessionId',session],check=True,stdout=subprocess.DEVNULL)
 process=subprocess.Popen(command,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
 try:
  output,_=process.communicate(timeout=6)
 except subprocess.TimeoutExpired:
- if args.remaining_parity or args.hdr_color_parity or args.text or args.existing_effects or args.effect_audit or args.background_effects or args.camera_assistance or args.microphone or args.responsive_layout or args.stabilization or args.media_editing or args.tool_workspaces or args.live_rotation or timing or args.capture_endurance or args.originals or args.covers or args.movie_exports or args.capture_focus or args.capture_compatibility or args.showcase or args.camera_preview or args.camera_recovery or args.capture_controls or args.hdr_full or args.scene or args.restoration or args.time_effects or args.hdr_pipeline or args.audio_editing or args.preview or args.effect_contracts or args.storage_ui or args.references or args.exports or args.studio:
+ if args.editor_performance or args.remaining_parity or args.hdr_color_parity or args.text or args.existing_effects or args.effect_audit or args.background_effects or args.camera_assistance or args.microphone or args.responsive_layout or args.stabilization or args.media_editing or args.tool_workspaces or args.live_rotation or timing or args.capture_endurance or args.originals or args.covers or args.movie_exports or args.capture_focus or args.capture_compatibility or args.showcase or args.camera_preview or args.camera_recovery or args.capture_controls or args.hdr_full or args.scene or args.restoration or args.time_effects or args.hdr_pipeline or args.audio_editing or args.preview or args.effect_contracts or args.storage_ui or args.references or args.exports or args.studio:
   def shell(*words):return subprocess.run([adb,'shell',*words],text=True,stdout=subprocess.PIPE,check=True).stdout
   awake='mWakefulness=Awake' in shell('dumpsys','power')
   unlocked='showing=false' in shell('dumpsys','window','policy')
@@ -195,7 +199,7 @@ except subprocess.TimeoutExpired:
 result=subprocess.CompletedProcess(command,process.returncode,output)
 print(result.stdout,flush=True)
 restore=subprocess.run([adb,'shell','am','start','-S','-W','-f','0x10008000','-n',activity],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
-if restore.returncode:print('Could not return to the normal app:',restore.stderr.strip(),flush=True)
+if restore.returncode:sys.exit('Could not return to the normal app: '+restore.stderr.strip())
 settings_unchanged=capture_settings()==original_capture_settings
 if settings_unchanged:print('Normal recording preferences unchanged',flush=True)
 else:print('FAIL Normal recording preferences changed during the isolated test',flush=True)
@@ -220,6 +224,9 @@ if args.microphone:name='microphone-test.txt'
 if args.responsive_layout:name='responsive-layout-test.txt'
 if args.hdr_graphics:name='hdr-graphics-test.txt'
 if args.stabilization:name='stabilization-test.txt'
+if args.transition_parity:name='transition-parity-test.txt'
+if args.zoom_presets:name='zoom-presets-test.txt'
+if args.zoom_gestures:name='zoom-gestures-test.txt'
 (root/'artifacts'/name).write_text(result.stdout)
 if not settings_unchanged or result.returncode or any(text in result.stdout for text in ['FAIL ', 'Process crashed', 'INSTRUMENTATION_FAILED']) or 'PASS ' not in result.stdout:sys.exit(1)
 if timing or args.hdr_playback:
@@ -227,6 +234,6 @@ if timing or args.hdr_playback:
  subprocess.run([adb,'pull',external+report,str(root/'artifacts'/report)],check=True)
 elif args.parity:
  subprocess.run([adb,'pull',external+'parity-screens/.',str(root/'artifacts/parity/android')],check=True)
-elif not args.audio_performance and not args.background_hexagon and not args.background_performance and not args.recorded_backgrounds and not args.remaining_parity and not args.hdr_color_parity and not args.text and not args.existing_effects and not args.effect_audit and not args.background_effects and not args.camera_assistance and not args.microphone and not args.hdr_graphics and not args.responsive_layout and not args.stabilization and not args.capture_endurance and not args.originals and not args.covers and not args.movie_exports and not args.capture_focus and not args.showcase and not args.capture_compatibility and not args.hdr_full and not args.scene and not args.restoration and not args.time_effects and not args.hdr_pipeline and not args.audio_editing and not args.preview and not args.effect_contracts and not args.storage_ui and not args.archives and not args.storage and not args.media_editing and not args.tool_workspaces and not args.capture_controls and not args.live_rotation and not args.playback and not args.camera_preview and not args.camera_recovery and not args.references and not args.hdr_scene and not args.hdr_color and not args.new_ui and not args.composition and not args.camera_gaps and not args.gaps and not args.speech and not args.speech_hexagon and not args.editor_performance and not args.exports and not args.studio and not args.orientation and not args.timeline:
+elif 'suite' not in command:
  subprocess.run([adb,'pull',external+'test-screens/.',str(root/'artifacts/screens')],check=True)
  subprocess.run([adb,'pull',external+'test-export.mp4',str(root/'artifacts/test-export.mp4')],check=True)

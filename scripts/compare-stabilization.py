@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -109,6 +110,7 @@ def main():
     parser.add_argument('--seconds', type=float, default=8)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--myrec-library', type=Path)
+    parser.add_argument('--verify', action='store_true', help="Run YouRec's motion tests against both trackers")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as scratch:
         folder = Path(scratch)
@@ -120,6 +122,15 @@ def main():
             lib = folder / 'myrec.so'
             subprocess.run(['cc', '-std=c11', '-O3', '-shared', '-fPIC',
                             str(ROOT / 'app/src/main/c/stabilize.c'), '-lm', '-o', str(lib)], check=True)
+        if args.verify:
+            adapter = folder / 'adapter.o'
+            subprocess.run(['cc', '-std=c11', '-O3', '-I', ROOT / 'app/src/main/c', '-I', REFERENCE / 'YouRec',
+                            '-c', ROOT / 'app/src/test/c/yourec-motion.c', '-o', adapter], check=True)
+            for name, objects in [('YouRec', [ref]), ('MyRec', [adapter, lib.resolve()])]:
+                print(name, file=sys.stderr, flush=True)
+                subprocess.run(['c++', '-std=c++17', '-O3', REFERENCE / 'Tests/StabilizationMotionTests.cpp',
+                                *objects, '-o', folder / name], check=True)
+                subprocess.run([folder / name], check=True, stdout=sys.stderr)
         android, reference = android_tracker(lib.resolve()), reference_tracker(ref)
         clips = []
         first_scene = None

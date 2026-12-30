@@ -53,15 +53,19 @@ object CaptureControlsTest {
             while (SystemClock.uptimeMillis() < deadline) {
                 visible.clear()
                 val nodes = java.util.ArrayDeque<android.view.accessibility.AccessibilityNodeInfo>()
+                var scroll: android.view.accessibility.AccessibilityNodeInfo?=null
                 instrumentation.uiAutomation.rootInActiveWindow?.let { nodes.add(it) }
                 while (nodes.isNotEmpty()) {
                     val node = nodes.removeFirst()
+                    if (node.isScrollable) scroll=node
                     visible.append("${node.text} / ${node.contentDescription} (click=${node.isClickable}, enabled=${node.isEnabled})\n")
                     val matches=node.contentDescription?.toString()==title || node.text?.toString()?.equals(title,true)==true ||
                         (title=="HDR" && node.contentDescription?.toString()=="Software HDR")
                     if (matches && (!clickable || node.isClickable) && node.isEnabled == enabled && (!range || node.rangeInfo!=null)) return node
                     for (i in 0 until node.childCount) node.getChild(i)?.let { nodes.add(it) }
                 }
+                if (title=="Protect recording audio" || title=="Set up Do Not Disturb")
+                    scroll?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
                 Thread.sleep(100)
             }
             instrumentation.uiAutomation.takeScreenshot()?.let { image ->
@@ -98,7 +102,7 @@ object CaptureControlsTest {
             }
             return bounds ?: error("Missing $id control")
         }
-        fun tap(id: String, vertical: Float = .5f) {
+        fun tap(id: String, vertical: Float = .5f, horizontal: Float = .5f) {
             if (id == "torch") {
                 onMain { check(capture.controlBounds("torch") == null) }
                 tap("settings")
@@ -110,7 +114,7 @@ object CaptureControlsTest {
             onMain {
                 val now = SystemClock.uptimeMillis()
                 for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
-                    val e = MotionEvent.obtain(now, now + 30, action, r.centerX(), r.top + r.height() * vertical, 0)
+                    val e = MotionEvent.obtain(now, now + 30, action, r.left + r.width() * horizontal, r.top + r.height() * vertical, 0)
                     capture.dispatchTouchEvent(e)
                     e.recycle()
                 }
@@ -186,6 +190,10 @@ object CaptureControlsTest {
                 }
                 tap("zoom")
                 tap("z:2.0"); settled(2f)
+                tap("zoomTime")
+                val hint="Swipe up/down to change zoom time"
+                control(hint,clickable=false)
+                check(capture.currentZoom==2f && prefs.getFloat("zoomSeconds",0f)==0f)
                 val timer = controlRect("zoomTime")
                 drag(timer.centerX(), timer.centerY(), timer.centerX(), timer.centerY() - 32 * a.resources.displayMetrics.density)
                 check(prefs.getFloat("zoomSeconds", 0f) == 1f)
@@ -194,8 +202,42 @@ object CaptureControlsTest {
                 tap("z:1.0"); settled(1f)
                 tap("zoom"); tap("zoom")
                 controlRect("zoomTime")
+                check(instrumentation.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText(hint).isEmpty())
                 check(prefs.getFloat("zoomSeconds", 0f) == 1f)
                 tap("zoom")
+            }
+            test("off-center flip taps switch the active camera and restore the rear lens") {
+                for (frontFacing in listOf(true,false)) {
+                    val corner=if (frontFacing) .22f else .78f
+                    tap("flip",corner,corner)
+                    val deadline=SystemClock.uptimeMillis()+12000
+                    var ready=false
+                    while (!ready && SystemClock.uptimeMillis()<deadline) {
+                        onMain { ready=capture.front==frontFacing && capture.readyToRecord && capture.latestResult!=null }
+                        if (!ready) Thread.sleep(40)
+                    }
+                    check(ready) { "Camera did not flip front=$frontFacing" }
+                }
+            }
+            test("audio playback and alert protection survive reopening More settings") {
+                fun open() { tap("settings");click("More settings") }
+                val playback="Allow audio playback"
+                val protect="Protect recording audio"
+                open()
+                check(!control(playback).isChecked)
+                click(playback)
+                click("Set up Do Not Disturb")
+                check(instrumentation.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Quick Settings").any { it.isVisibleToUser })
+                check(!control(protect).isChecked)
+                click(protect)
+                click("Done")
+                open()
+                check(control(playback).isChecked)
+                click(playback)
+                check(control(protect).isChecked)
+                click(protect)
+                click("Done")
+                check(!prefs.getBoolean("allowAudioPlayback",true) && !prefs.getBoolean("protectRecordingAudio",true))
             }
             val words = (1..80).joinToString("\n") { "Line $it" }
             onMain {
@@ -230,6 +272,13 @@ object CaptureControlsTest {
                 tap("record", .7f)
                 Thread.sleep(1200)
                 check(capture.recording && position() in .02.. .22)
+                onMain { reader.scrollTo(0,(reader.getChildAt(0).height-reader.height)/2) }
+                val start=SystemClock.uptimeMillis()
+                val seek=position()
+                Thread.sleep(950)
+                val advance=position()-seek
+                val expected=(SystemClock.uptimeMillis()-start)/12000.0
+                check(abs(seek-.5)<.01 && abs(advance-expected)<.025) { "Teleprompter advanced $advance, expected $expected" }
                 tap("pause")
                 val paused = position()
                 Thread.sleep(650)
@@ -271,6 +320,11 @@ object CaptureControlsTest {
                     render("$name-toolbar").recycle()
                     tap("settings")
                     control("SDR"); control("More settings")
+                    val stable=control("Stabilize")
+                    val before=stable.isSelected
+                    check(stable.isLongClickable && stable.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_LONG_CLICK))
+                    Thread.sleep(200)
+                    check("stabilization" in a.lastMessage.lowercase() && control("Stabilize").isSelected==before)
                     check(control("Use two cameras", canTryPair).isChecked.not())
                     instrumentation.uiAutomation.takeScreenshot()?.let { image ->
                         File(folder, "$name-camera-settings.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -320,7 +374,7 @@ object CaptureControlsTest {
                 }
                 test("$name recording marks remain opposite pause and survive saving") {
                     onMain { a.editor.load(Project(name = "Recording marks check")) }
-                    tap("record")
+                    tap("record",.35f,.13f)
                     Thread.sleep(900)
                     check(capture.recording)
                     tap("settings")
@@ -340,7 +394,7 @@ object CaptureControlsTest {
                     tap("mark")
                     tap("pause")
                     Thread.sleep(500)
-                    tap("record")
+                    tap("record",.35f,.87f)
                     awaitSave()
                     val clip = a.editor.project.clips.single()
                     check(clip.marks.size == 2)
@@ -573,9 +627,9 @@ object CaptureControlsTest {
                     check(moved.left < larger.left - texture.width * .1f)
                     check(abs(moved.width() - larger.width()) < 2)
                     check(!capture.front)
-                    tap("flip")
+                    tap("flip",.2f,.2f)
                     check(capture.front)
-                    tap("flip")
+                    tap("flip",.8f,.8f)
                     check(!capture.front)
                     onMain { capture.setDualLayout(5) }
                     Thread.sleep(250)

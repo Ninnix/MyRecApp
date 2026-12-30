@@ -66,6 +66,58 @@ object ToolWorkspaceTests {
                 }
                 snapshot("$name-editor")
             }
+            test("$name large text pause controls, accessible crop and effect range actions") {
+                val resources=a.resources
+                val original=android.content.res.Configuration(resources.configuration)
+                try {
+                    onMain {
+                        resources.updateConfiguration(android.content.res.Configuration(original).apply { fontScale=2f },resources.displayMetrics)
+                        a.editor.select(a.editor.project.clips.single())
+                        a.panels.pauses()
+                    }
+                    instrumentation.waitForIdleSync()
+                    onMain {
+                        check(find(a.root,"Find pauses")?.isClickable==true)
+                        for (id in listOf("Minimum pause","Keep before","Keep after")) {
+                            val bar=slider(id)
+                            check(bar.isEnabled && bar.width>0 && bar.isShown)
+                        }
+                        a.panels.cancel()
+                        a.panels.effect("Crop")
+                    }
+                    instrumentation.waitForIdleSync()
+                    onMain {
+                        val bar=slider("Crop zoom")
+                        val old=bar.progress
+                        check(bar.performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD,null))
+                        check(bar.progress>old)
+                        a.panels.cancel()
+                        check(!a.editor.canUndo)
+                    }
+                    val fx=Effect(kind="Mono",from=.5,to=2.5)
+                    val project=before.duplicate().apply { clips.single().effects.add(fx) }
+                    for ((label,at) in listOf("Go to start" to .5,"Go to end" to 2.5)) {
+                        onMain {
+                            a.editor.load(project)
+                            a.editor.cursor=1.5
+                            a.panels.effectTiming(fx.id)
+                        }
+                        instrumentation.waitForIdleSync()
+                        val root=instrumentation.uiAutomation.rootInActiveWindow
+                        val item=root.findAccessibilityNodeInfosByText(label).first { it.isVisibleToUser }
+                        check(item.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+                        instrumentation.waitForIdleSync()
+                        onMain { check(a.editor.cursor==at && !a.editor.canUndo) }
+                    }
+                } finally {
+                    onMain {
+                        a.panels.close()
+                        resources.updateConfiguration(original,resources.displayMetrics)
+                        a.editor.load(before.duplicate())
+                        a.editor.cursor=0.0
+                    }
+                }
+            }
             test("$name Text offers duration presets and all seven appearance tabs with a cancellable draft") {
                 onMain { a.editor.cursor = 0.0; a.panels.effect("Text"); (find(a.root, "Title text") as EditText).setText("The Sicilian Coast") }
                 Thread.sleep(200)

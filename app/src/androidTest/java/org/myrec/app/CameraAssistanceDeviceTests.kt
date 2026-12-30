@@ -101,19 +101,21 @@ object CameraAssistanceDeviceTests {
                     tap("zoom")
                 }
             }
-            test("real front camera negotiates full-view face following and records its framing") {
-                main { capture.setHdr(false); capture.switchCamera(front) }
+            for (stable in listOf(false,true)) test("front camera records 2× face following and manual pan, stabilization=$stable") {
+                main { capture.setHdr(false); capture.setStabilization(stable); capture.switchCamera(front) }
                 waitFor("Front camera did not become ready") { capture.readyToRecord && capture.front }
                 main { capture.setZoom(2f,true); capture.setFaceFollow(true) }
                 waitFor("Camera face detection did not become active") { (capture.latestResult?.get(CaptureResult.STATISTICS_FACE_DETECT_MODE) ?: 0)>0 }
                 waitFor("The full-view tracking crop did not become active") { compositor().assistanceState().firstOrNull()?.get(2)?.let { it>1.2 }==true }
                 val before=a.editor.project.clips.size
+                waitFor("Face-follow microphone unavailable") { capture.microphoneReceiving && capture.microphoneInput!=null }
                 main { capture.start() }
                 waitFor("Face-follow take did not start") { capture.recording && !capture.paused }
                 var count=0
                 repeat(50) { count=max(count,capture.latestResult?.get(CaptureResult.STATISTICS_FACES)?.count { it.score>=50 } ?: 0); Thread.sleep(40) }
                 val status=compositor().followStatus
                 val framing=compositor().assistanceState().first()
+                check(capture.currentZoom==2f && capture.faceFollowEnabled)
                 report.put("liveFaces",count).put("followStatus",status).put("frontFraming",JSONArray(framing.toList()))
                 if (count>0) check(status!="Looking for a face") { "Camera detected a face but the framing did not see it" }
                 main {
@@ -140,7 +142,7 @@ object CameraAssistanceDeviceTests {
                 check(a.editor.project.clips.size==before+1)
                 val clip=a.editor.project.clips.last()
                 check(clip.duration>1.5)
-                VideoDecoder(clip.path).use { decoder -> check(decoder.frame(.5,180,320)!=null) }
+                VideoDecoder(clip.path).use { decoder -> checkNotNull(decoder.frame(.5,180,320)).recycle() }
             }
             test("rear horizon assistance receives motion and uses bounded fixed overscan") {
                 main { capture.setFaceFollow(false); capture.switchCamera(rear) }

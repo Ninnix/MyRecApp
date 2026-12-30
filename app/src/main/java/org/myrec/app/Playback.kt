@@ -29,6 +29,9 @@ class Playback(
     private val ui = Handler(Looper.getMainLooper())
     private val video = Executors.newSingleThreadExecutor()
     private val audio = Executors.newSingleThreadExecutor()
+    private val ending = Executors.newSingleThreadExecutor()
+    @Volatile private var endingRequest: Any? = null
+    private var endingFrame: Bitmap? = null
     @Volatile private var preparationEpoch = 0
     private var activePreparationEpoch = 0
     private val frames = Frames(cancelled = { closed || activePreparationEpoch != preparationEpoch }) { progress -> ui.post { onAnalysis(progress) } }
@@ -80,6 +83,7 @@ class Playback(
                     (Studio.signature(before) != Studio.signature(after) ||
                         before.clips.map { it.id } != after.clips.map { it.id }))
             field = value
+            discardEnding()
             videoSnapshot = null
             if (value != null) hideSurface()
             if (restart) {
@@ -100,6 +104,7 @@ class Playback(
 
     fun inspect(zoom: Float) {
         if (inspectionZoom == zoom) return
+        discardEnding()
         inspectionZoom = zoom
         ui.removeCallbacks(refreshInspection)
         if (!playing) ui.postDelayed(refreshInspection, 85)
@@ -113,18 +118,27 @@ class Playback(
             val project = currentProject
             val elapsed = (frameTimeNanos - baseClock).coerceAtLeast(0)
             val time = baseTime + elapsed / 1e9 * playbackRate
-            val end = min(until, project.duration)
+            val duration = project.duration
+            val end = min(until, duration)
             if (time >= end) {
                 if (review != null) {
                     pause()
                     return
                 }
                 editor.cursor = end
-                pause()
-                refresh()
+                val last = endingFrame
+                endingFrame = null
+                pause(atEnd = true)
+                if (last == null) refresh() else {
+                    video.execute { closeDirect() }
+                    hideSurface()
+                    onFrame(last)
+                }
                 return
             }
             editor.cursor = review?.playhead(time) ?: time
+            if (review == null && end == duration && end - time <= playbackRate * 1.25)
+                prepareEnding(project, end)
             // Let the playhead follow the display. Decode once per project frame,
             // skipping expired slots when the renderer falls behind.
             val rate = project.fps.coerceIn(1,60)
@@ -142,12 +156,47 @@ class Playback(
         }
     }
 
+    private fun discardEnding() {
+        endingRequest = null
+        endingFrame?.recycle()
+        endingFrame = null
+    }
+
+    // A one-frame cut can require a seek through a whole GOP. Decode it
+    // while the preceding shot is still playing, off the live decoder.
+    private fun prepareEnding(project: Project, end: Double) {
+        if (endingRequest != null || inspectionZoom > 1f || previewProject != null) return
+        val snapshot = videoSnapshot ?: project.duplicate().also { videoSnapshot = it }
+        val request = Any().also { endingRequest = it }
+        val last = snapshot.active(snapshot.pictureTime(end)).singleOrNull() ?: return
+        if (end - last.start > 1.0 / snapshot.fps.coerceAtLeast(1) + 1e-6) return
+        val original = originalStabilization
+        val scale = 768.0 / max(snapshot.width, snapshot.height)
+        ending.execute {
+            if (endingRequest !== request) return@execute
+            val bitmap = try {
+                Frames(cancelled = { endingRequest !== request }).use {
+                    it.render(snapshot, end, max(2, (snapshot.width * scale).toInt()),
+                        max(2, (snapshot.height * scale).toInt()), originalStabilization = original, preview = true)
+                }
+            } catch (_: Exception) {
+                // A device with a single decoder can still render after pause.
+                return@execute
+            }
+            ui.post {
+                if (endingRequest === request) endingFrame = bitmap else bitmap.recycle()
+            }
+        }
+    }
+
     fun refresh(project: Project = currentProject) {
+        discardEnding()
         videoSnapshot = null
         enqueue(project, editor.cursor)
     }
 
     fun cancelPreparation() {
+        discardEnding()
         preparationEpoch++
         copyAfterRender = null
     }
@@ -401,7 +450,10 @@ class Playback(
         }
     }
 
-    fun pause() {
+    fun pause() = pause(atEnd = false)
+
+    private fun pause(atEnd: Boolean) {
+        discardEnding()
         val restore = review
         if (restore != null) {
             review = null
@@ -426,10 +478,9 @@ class Playback(
             track?.flush()
         } catch (_: Exception) {}
         track = null
-        if ((directRequested || restoreDetail || restore != null) && !closed) {
-            directRequested=false
-            refresh()
-        }
+        val needsFrame = directRequested || restoreDetail || restore != null
+        directRequested = false
+        if (needsFrame && !closed && !atEnd) refresh()
         onTick()
     }
 
@@ -518,5 +569,6 @@ class Playback(
         video.execute { closeDirect();frames.close() }
         video.shutdown()
         audio.shutdown()
+        ending.shutdown()
     }
 }

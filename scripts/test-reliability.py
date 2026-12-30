@@ -56,8 +56,10 @@ def main():
     if args.device_checks:
         phases.insert(0, 'exercise')
     if args.active_take:
-        phases = ['capture-arm', 'capture-check', 'capture-check']
+        phases = ['capture-arm', 'capture-check', 'capture-check', 'paused-arm', 'capture-check', 'capture-check']
     for index, phase in enumerate(phases, 1):
+        if phase == 'paused-arm':
+            session = 'reliability-' + str(uuid4())
         run(phase, args.output / f'{index:02d}-{phase}.log', kill=phase.endswith('-arm'))
     print(f'PASS recovery after {sum(phase.endswith("-arm") for phase in phases)} external force-stops. Logs in {args.output}', flush=True)
 
