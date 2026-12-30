@@ -122,6 +122,9 @@ class CameraComposition(
         var exposureHistory: CameraExposureMap.History? = null
         var receivedTimestamp=0L
         var receivedTime=Long.MIN_VALUE
+        var zoomStep: ZoomStep?=null
+        var reference: IntArray?=null
+        var correction: LensCorrection?=null
         val faces=java.util.ArrayDeque<Faces>()
         var target=CameraFaceTarget()
         var horizon=HorizonEstimate()
@@ -429,9 +432,101 @@ class CameraComposition(
             source.pending.addLast(frame)
             if (!pairFrames()) return
             pairedFrames++
-        } else updateAssistance(source)
+        } else {
+            updateAssistance(source)
+            updateZoom(source)
+        }
         compose()
         incoming?.let { if (it.frame.time!=Long.MIN_VALUE) takeOver(it) }
+    }
+
+    internal fun zoomStep(id: String, step: ZoomStep) {
+        handler.post {
+            val source=inputs.singleOrNull() ?: return@post
+            if (closed || incoming!=null || source.id!=id || source.front ||
+                source.receivedTimestamp>=step.after || step.second(source.receivedTimestamp)) return@post
+            source.reference=null
+            source.zoomStep=step
+            updateZoom(source)
+        }
+    }
+
+    private fun updateZoom(source: Input) {
+        val stamp=source.receivedTimestamp
+        source.correction?.let { if (stamp-it.time>=LensCorrection.DURATION) source.correction=null }
+        val step=source.zoomStep ?: return
+        val period=1_000_000_000L/source.maximumFps.coerceAtLeast(1)
+        if (stamp>step.after && !step.second(stamp)) {
+            source.reference=null
+            source.zoomStep=null
+            return
+        }
+        // Some cameras recenter the last ultrawide picture one exposure
+        // before reporting the main lens. Register both sides of the switch.
+        if (step.crossesWide && stamp>=step.before-period*3/2 && source.rotation>=0) {
+            val before=source.reference
+            val w=if (source.rotation%180==0) source.width else source.height
+            val h=if (source.rotation%180==0) source.height else source.width
+            val sw=if (w>h) 160 else 90
+            val sh=if (w>h) 90 else 160
+            val zoom=when {
+                step.first(stamp) -> step.from
+                step.second(stamp) -> step.to
+                else -> step.previous
+            }
+            val crop=maxOf(step.previous,step.from,step.to).toDouble()/zoom
+            val pixels=try { readFrame(0,sw,sh,crop) } catch (_: RuntimeException) { null }
+            val luma=pixels?.let { image ->
+                val data=IntArray(sw*sh)
+                image.getPixels(data,0,sw,0,0,sw,sh)
+                image.recycle()
+                for (i in data.indices) {
+                    val p=data[i]
+                    data[i]=(p shr 16 and 255)+2*(p shr 8 and 255)+(p and 255)
+                }
+                data
+            }
+            if (before!=null && luma!=null && (step.first(stamp) || step.second(stamp))) {
+                val fix=LensCorrection.measure(stamp,before,luma,sw,sh,crop,source.correction)
+                if (fix!=null) source.correction=fix
+            }
+            source.reference=if (step.second(stamp)) null else luma
+        }
+        if (step.missingFrame(source.maximumFps) && (encoder==EGL14.EGL_NO_SURFACE || source.maximumFps<=fps)) {
+            val half=(step.after-step.before)/2
+            if (step.first(stamp) && step.ratio>1) {
+                handler.postDelayed({
+                    if (!closed && inputs.singleOrNull()===source && source.zoomStep===step &&
+                        source.receivedTimestamp==stamp) {
+                        try { intermediate(source,half,sqrt(step.ratio)) }
+                        catch (e: Throwable) { failure(e) }
+                    }
+                },half/1_000_000L)
+            } else if (step.second(stamp) && step.ratio<1) {
+                intermediate(source,-half,sqrt(1/step.ratio))
+            }
+        }
+        if (step.second(stamp)) source.zoomStep=null
+    }
+
+    // A missing exposure has no new scene detail. Take the intermediate
+    // framing from the wider image, keeping both real timestamps intact.
+    private fun intermediate(source: Input, offset: Long, scale: Double) {
+        val time=source.frame.time
+        val framing=singleFraming
+        val correction=source.correction
+        val middle=correction?.framing(framing,source.receivedTimestamp+offset) ?: framing
+        try {
+            source.correction=null
+            singleFraming=middle.magnified(scale)
+            source.frame.time=time+offset
+            if (time>=encoderStartedAt) encodeFrame()
+            if (!waiting) render()
+        } finally {
+            source.correction=correction
+            singleFraming=framing
+            source.frame.time=time
+        }
     }
 
     private fun takeOver(source: Input) {
@@ -630,7 +725,10 @@ class CameraComposition(
                 if (it.elapsed>=it.duration) pan=null
             }
             reserve=if (manualFraming) 1.0 else if (follows) min(1.2,reserve+.6*dt) else max(1.0,reserve-.6*dt)
-            singleFraming.zoom=if (ownsFraming) max(1.0,max(selectedZoom,inputZoom*reserve)/source.hardwareZoom) else 1.0
+            // The tracking reserve belongs to the visible shot. A switch
+            // to a wider sensor must not release it before the lens arrives.
+            val base=if (follows) max(inputZoom,min(1.0,selectedZoom)) else inputZoom
+            singleFraming.zoom=if (ownsFraming) max(1.0,max(selectedZoom,base*reserve)/source.hardwareZoom) else 1.0
         }
         if (follows) {
             val region=regions().getOrNull(if (swapped && inputs.size==2) 1-index else index) ?: return
@@ -697,7 +795,7 @@ class CameraComposition(
         readFrame(-1,w,h)?.also { backgroundStamp=stamp }
     }
 
-    private fun readFrame(index: Int,w: Int,h: Int): Bitmap?=call {
+    private fun readFrame(index: Int,w: Int,h: Int,crop: Double=1.0): Bitmap?=call {
         if (!hasFrame() || index>=inputs.size) return@call null
         if (frameSurface==EGL14.EGL_NO_SURFACE || frameWidth!=w || frameHeight!=h) {
             if (frameSurface!=EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display,frameSurface)
@@ -713,7 +811,7 @@ class CameraComposition(
             framePixels=ByteBuffer.allocateDirect(w*h*4)
         }
         try {
-            draw(frameSurface, w, h, 0, index,analysis=true)
+            draw(frameSurface, w, h, 0, index,analysis=true,crop=crop)
             framePixels.clear()
             GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, framePixels)
             CameraReadback.bitmap(framePixels,w,h)
@@ -723,15 +821,15 @@ class CameraComposition(
     }
 
     private fun projection(index: Int,rect: RectF,mirrored: Boolean,aspect: Double=width.toDouble()/height,raw: Boolean=false,
-                           gesture: CameraFraming?=null): CameraProjection {
+                           gesture: CameraFraming?=null,crop: Double=1.0): CameraProjection {
         val source=inputs[index]
         val rotation=CameraOrientation.recording(source.sensor,displayRotation,source.front)
         val sw=if (rotation%180==0) source.width.toDouble() else source.height.toDouble()
         val sh=if (rotation%180==0) source.height.toDouble() else source.width.toDouble()
         val framing=when {
-            raw -> CameraFraming()
+            raw -> CameraFraming(zoom=crop)
             inputs.size!=1 -> geometry.framing[index]
-            gesture==null -> singleFraming
+            gesture==null -> source.correction?.framing(singleFraming,source.receivedTimestamp) ?: singleFraming
             else -> {
                 val f=singleFraming.copy(zoom=max(1.0,gesture.zoom/source.hardwareZoom))
                 if (selectedZoom>1.0) {
@@ -965,7 +1063,7 @@ class CameraComposition(
 
     @Volatile var analysisFrame: ((Long,()->Bitmap)->Unit)?=null
     private val readback=CameraReadback()
-    private fun draw(target: EGLSurface, w: Int, h: Int, hint: Int, snapshot: Int = -1,analysis: Boolean=false) {
+    private fun draw(target: EGLSurface, w: Int, h: Int, hint: Int, snapshot: Int = -1,analysis: Boolean=false,crop: Double=1.0) {
         check(EGL14.eglMakeCurrent(display, target, target, context))
         GLES20.glViewport(0, 0, w, h)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -1035,7 +1133,7 @@ class CameraComposition(
             }
             // Only the live view can look outside the shot being recorded.
             val gesture=if (target===window && !analysis) framingPreview else null
-            val map=projection(index,rect,mirrored,worldAspect.toDouble(),snapshot>=0,gesture)
+            val map=projection(index,rect,mirrored,worldAspect.toDouble(),snapshot>=0,gesture,crop)
             val values=FloatArray(16)
             for (i in 0..3) {
                 val right=i%2!=0; val top=i>=2

@@ -7,7 +7,7 @@ import kotlin.math.*
 
 // Register each picture against its predecessor. The camera may
 // shift its optical center during a lens switch, so also search for offset.
-private class ZoomFrame(b: Bitmap) {
+private class ZoomFrame(val b: Bitmap) {
     val w=b.width
     val h=b.height
     val data=IntArray(w*h)
@@ -18,6 +18,50 @@ private class ZoomFrame(b: Bitmap) {
             data[i]=(p shr 16 and 255)+2*(p shr 8 and 255)+(p and 255)
         }
     }
+    // At a physical lens change the two image centers can show different
+    // objects. Track features in overlapping crops with the same pixel scale.
+    // Choose the offset by inlier count, independent of the expected zoom.
+    fun track(cur: ZoomFrame): Pair<Double,Double>? {
+        var best=0
+        var result: Pair<Double,Double>?=null
+        fun ratio(m: FloatArray)=hypot(m[0],m[1]).toDouble()
+        // Search wider offsets first, then finer offsets at higher resolution.
+        for ((size,spacing) in listOf(288 to 20,384 to 20,512 to 20,512 to 32,640 to 32)) {
+            val scale=size.toDouble()/max(w,h)
+            fun reduced(image: Bitmap)=Bitmap.createScaledBitmap(image,(w*scale).roundToInt(),(h*scale).roundToInt(),true)
+            val first=reduced(b)
+            val second=reduced(cur.b)
+            try {
+                for (i in -4..4) for (j in -4..4) {
+                    val dx=i*first.width/spacing
+                    val dy=j*first.height/spacing
+                    fun overlap(image: Bitmap,sign: Int)=Bitmap.createBitmap(image,max(0,sign*dx),max(0,sign*dy),
+                        image.width-abs(dx),image.height-abs(dy))
+                    val left=overlap(first,1)
+                    val right=overlap(second,-1)
+                    try {
+                        val forward=Native.similarity(left,right)
+                        if (forward[4]<=best) continue
+                        val reverse=Native.similarity(right,left)
+                        val inliers=min(forward[4],reverse[4]).toInt()
+                        if (inliers>best && inliers>=6 && abs(ln(ratio(forward)*ratio(reverse)))<.03) {
+                            best=inliers
+                            result=ratio(forward) to ratio(reverse)
+                        }
+                    } finally {
+                        if (left!==first) left.recycle()
+                        if (right!==second) right.recycle()
+                    }
+                }
+            } finally {
+                if (first!==b) first.recycle()
+                if (second!==cur.b) second.recycle()
+            }
+            if (best>=12) break
+        }
+        return result
+    }
+
     fun estimate(cur: ZoomFrame):Pair<Double,Double> {
         check(w==cur.w && h==cur.h && min(w,h)>=400)
         val n=28
@@ -98,7 +142,6 @@ private class ZoomFrame(b: Bitmap) {
                 if (score>best) { best=score; z=scale; cx=dx; cy=dy }
             }
         }
-        check(best>.6) { "Insufficient scene detail to measure frame scale (correlation $best)" }
         return z to best
     }
 }
@@ -126,17 +169,24 @@ object ZoomMotion {
         VideoDecoder(path).use { decoder ->
             fun at(t: Long): ZoomFrame {
                 val b=checkNotNull(decoder.frame(t/1e6,800,800)) { "No decoded zoom frame at $t µs" }
-                return ZoomFrame(b).also { b.recycle() }
+                return ZoomFrame(b)
             }
             var prev=at(times.first())
             var before=times.first()
             for (t in times.drop(1)) {
                 val current=at(t)
-                val (zoom,score)=prev.estimate(current)
+                var (zoom,score)=prev.estimate(current)
                 // Interpolation smooths only the resampled side. Register
                 // both ways so this bias doesn't accumulate over 30 frames.
-                val (reverse,backScore)=current.estimate(prev)
+                var (reverse,backScore)=current.estimate(prev)
                 confidence=minOf(confidence,score,backScore)
+                if (min(score,backScore)<=.6 || abs(ln(zoom*reverse))>=.03 || zoom !in .77..1.27 || reverse !in .77..1.27) {
+                    val tracked=checkNotNull(prev.track(current)) { "Insufficient consistent features at $t µs" }
+                    zoom=tracked.first
+                    reverse=tracked.second
+                    report("Feature tracking at $t µs: $zoom vs ${1/reverse}")
+                }
+                prev.b.recycle()
                 check(abs(ln(zoom*reverse))<.03) { "Ambiguous scale at $t µs: $zoom vs ${1/reverse}" }
                 val step=Step(t/1e6,(t-before)/1e6,(ln(reverse)-ln(zoom))*.5)
                 if (step.change>.003) {
@@ -146,6 +196,7 @@ object ZoomMotion {
                 prev=current
                 before=t
             }
+            prev.b.recycle()
         }
         report("Decoded ${times.size} frames, minimum correlation $confidence")
         var count=0

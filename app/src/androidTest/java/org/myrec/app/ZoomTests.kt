@@ -73,8 +73,16 @@ class ZoomTests(
     private fun duration(seconds: Float) {
         menu()
         val name="Zoom transition duration"
-        val node=i.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText(name)
-            .single { it.isVisibleToUser && it.isEnabled && it.rangeInfo!=null }
+        // The accessibility tree can lag the first draw of the zoom menu.
+        val deadline=SystemClock.uptimeMillis()+4000
+        var node: AccessibilityNodeInfo?
+        while (true) {
+            node=i.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(name)
+                ?.singleOrNull { it.isVisibleToUser && it.isEnabled && it.rangeInfo!=null }
+            if (node!=null) break
+            check(SystemClock.uptimeMillis()<deadline) { "Expected one accessible $name slider" }
+            Thread.sleep(50)
+        }
         val range=node.rangeInfo
         check(range.min==0f && range.max==30f && node.isScrollable)
         val args=Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE,seconds) }

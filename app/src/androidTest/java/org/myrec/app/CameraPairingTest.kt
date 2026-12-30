@@ -13,7 +13,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicReference
 
 internal object CameraPairingTest {
-    fun encoderCadence() {
+    fun encoderCadence(zoomFps: Int?=null) {
+        val fps=zoomFps ?: 30
+        val gap=if (fps==30) 68_700_000L else 2L*(1_000_000_000L/fps)
         val thread = HandlerThread("cadence-test-output").apply { start() }
         val handler = Handler(thread.looper)
         val failure = AtomicReference<Throwable>()
@@ -23,18 +25,38 @@ internal object CameraPairingTest {
         try {
             reader().use { preview -> reader().use { recording ->
                 CameraComposition(preview.surface, 96, 64) { failure.set(it) }.use { renderer ->
-                    val input = renderer.input(96, 64, 0, false, maximumFps = 60)
+                    val input = renderer.input(96, 64, 0, false, maximumFps = zoomFps ?: 60)
                     val encoded = CopyOnWriteArrayList<Long>()
-                    renderer.record(recording.surface, 96, 64, clock = { encoded.add(it) })
+                    renderer.record(recording.surface, 96, 64, framesPerSecond = fps,
+                        clock = { encoded.add(it) })
                     val start = System.nanoTime()
                     TimedFrames(listOf(input)).use { producer ->
-                        repeat(8) { index ->
+                        if (zoomFps!=null) {
+                            fun await(count: Int) {
+                                val deadline=System.nanoTime()+2_000_000_000L
+                                while (encoded.size<count && System.nanoTime()<deadline) {
+                                    failure.get()?.let { throw it }
+                                    Thread.sleep(5)
+                                }
+                                check(encoded.size==count) { "Expected $count timestamps, got $encoded" }
+                            }
+                            renderer.zoomStep("",ZoomStep(start,start+gap,1.3765f,1.4433f))
+                            producer.send(0,start,Color.RED)
+                            await(2)
+                            producer.send(0,start+gap,Color.BLUE)
+                            await(3)
+                            renderer.zoomStep("",ZoomStep(start+gap,start+2*gap,1.4433f,1.3765f))
+                            producer.send(0,start+2*gap,Color.GREEN)
+                            await(5)
+                        } else repeat(8) { index ->
                             producer.send(0, start + index * 1_000_000_000L / 60, Color.RED)
                             Thread.sleep(45)
                         }
                     }
                     failure.get()?.let { throw it }
-                    check(encoded.toList() == (0..6 step 2).map { start + it * 1_000_000_000L / 60 }) { "$encoded" }
+                    val expected = if (zoomFps!=null) (0..4).map { start + it * (gap/2) }
+                        else (0..6 step 2).map { start + it * 1_000_000_000L / 60 }
+                    check(encoded.toList() == expected) { "$encoded" }
                     renderer.record(null)
                 }
             } }

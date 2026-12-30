@@ -172,7 +172,11 @@ The box fades independently of the selected focus point.
 
 Zoom presets need fine detail in the center of the image even at 6×. The
 test registers adjacent pictures on the phone with normalized luma
-correlation and subpixel alignment. It uses the motion limits in YouRec's
+correlation and subpixel alignment. When the image centers differ too much
+or the two directions disagree, it tracks features in overlapping crops.
+It requires at least six inliers in each direction and checks that the
+forward and reverse scales cancel within 0.03 in log space.
+It uses the motion limits in YouRec's
 `scripts/check-preset-zoom.py`, which uses OpenCV optical flow. Each
 widening must measure 5.5–6.5× over 0.7–1.1 seconds. Each step must have
 a positive interval below 55 ms and a log magnification change no larger
@@ -180,6 +184,19 @@ than `ln(6) * 1.875 * seconds + ln(1.03)`. A missing sweep or a poor match
 fails the measurement. Check the scene and repeat before drawing conclusions
 about camera motion. A timing-only pass in `--zoom-cadence` cannot establish
 a smooth change of magnification.
+
+When checking zoom across Android devices, record the available lenses,
+frame rate range and stabilization mode. Include single-lens and logical
+multi-camera devices when available. Compare fixed-rate capture in bright
+light with a variable-rate camera in dim light. Check both directions
+across each available lens boundary. A distant flat subject helps separate
+zoom from parallax. Repeat with a nearby subject to inspect the visible
+shift in perspective.
+
+`--composition` supplies known frame timestamps at 24, 30 and 60 fps. It
+checks that bridging a missed exposure preserves both real timestamps.
+Use `--capture-rates` to check the modes a phone actually records. Report
+unavailable modes separately from successful recordings.
 
 ## Check HDR independently
 

@@ -946,6 +946,9 @@ class Capture internal constructor(
                             return
                         }
                         session = s
+                        lastExposure = 0L
+                        lastInterval = 0L
+                        queueZoom = true
                         lastCamera = cameraId
                         recovery = CameraFocus.Recovery()
                         focusTrigger =
@@ -1063,7 +1066,26 @@ class Capture internal constructor(
         updateRequest()
     }
 
-    private fun updateRequest() {
+    private var lastExposure = 0L
+    private var lastInterval = 0L
+    private var lastZoom = 1f
+    private var previousZoom = 1f
+    private var queueZoom = true
+
+    private fun submitRequest(request: CaptureRequest, step: Boolean, callback: CameraCaptureSession.CaptureCallback) {
+        val active = session ?: return
+        // A repeating request can be replaced before its first exposure.
+        // Queue each ramp step once, then hold it if the next callback is late.
+        if (step && queueZoom) try {
+            active.capture(request, callback, cameraHandler)
+        } catch (e: Exception) {
+            queueZoom = false
+            android.util.Log.w("MyRec", "Falling back to repeating zoom requests for this session", e)
+        }
+        active.setRepeatingRequest(request, callback, cameraHandler)
+    }
+
+    private fun updateRequest(step: ZoomTransition? = null) {
         if (Looper.myLooper()!=cameraHandler.looper) {
             updateAssistance()
             cameraHandler.post { updateRequest() }
@@ -1078,7 +1100,8 @@ class Capture internal constructor(
             r.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             val characteristics=cameraInfo[cameraId] ?: return
             CaptureQuality.range(characteristics,captureFps)?.let { r.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-            val inputZoom=assistInputZoom ?: sensorZoom?.value ?: zoom
+            val transition = sensorZoom
+            val inputZoom=assistInputZoom ?: transition?.value ?: zoom
             val previous = previewFocus
             val focus = previous?.takeIf { it.session === session && !focusLocked && abs(it.zoom - inputZoom) < .005f }
             if (focus == null && previous != null && previewFocus === previous) {
@@ -1139,15 +1162,32 @@ class Capture internal constructor(
                 r.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_IDLE
             }
-            session?.setRepeatingRequest(
-                r.build(),
+            submitRequest(
+                r.build(), step != null && step === transition && inputZoom != step.target,
                 object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureStarted(session: CameraCaptureSession, request: CaptureRequest,
                                                   timestamp: Long, frameNumber: Long) {
+                        if (session !== this@Capture.session) return
+                        if (inputZoom != lastZoom && (transition != null || faceFollowEnabled ||
+                                abs(inputZoom/lastZoom-1f) < .15f) &&
+                            timestamp - lastExposure in 1..(2_500_000_000L/captureFps)) {
+                            // OutputConfiguration requests monotonic timestamps on Android 13+.
+                            val offset = if (Build.VERSION.SDK_INT >= 33 &&
+                                characteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) ==
+                                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME)
+                                SystemClock.elapsedRealtimeNanos() - System.nanoTime() else 0L
+                            val step = ZoomStep(lastExposure-offset, timestamp-offset, lastZoom, inputZoom, previousZoom, lastInterval)
+                            if (step.crossesWide || step.missingFrame(captureFps))
+                                composition?.zoomStep(session.device.id, step)
+                        }
+                        if (lastExposure != 0L) lastInterval = timestamp - lastExposure
+                        lastExposure = timestamp
+                        previousZoom = lastZoom
+                        lastZoom = inputZoom
                         val ramp = sensorZoom ?: return
-                        if (session !== this@Capture.session || ramp.value == ramp.target) return
+                        if (ramp.value == ramp.target) return
                         val value = ramp.advance(timestamp)
-                        updateRequest()
+                        updateRequest(ramp)
                         ui.post {
                             if (sensorZoom !== ramp) return@post
                             zoom = value
@@ -1185,7 +1225,6 @@ class Capture internal constructor(
                         composition?.faces(cameraId,if (faceFollowEnabled) CameraFaces.boxes(characteristics,result,captureSize.width,captureSize.height) else emptyList(),CameraFaces.time(characteristics,result),CameraFaces.zoom(characteristics,result))
                     }
                 },
-                cameraHandler,
             )
         } catch (e: Exception) {
             ui.post { activity.message(e.message ?: "Cannot update camera") }

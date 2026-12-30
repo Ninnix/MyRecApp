@@ -28,6 +28,107 @@ internal class ZoomTransition(private val from: Float, val target: Float, second
     }
 }
 
+// Match the two exposures to their textures, allowing for clock conversion.
+internal class ZoomStep(val before: Long, val after: Long, val from: Float, val to: Float,
+                        val previous: Float = from, private val priorInterval: Long = 0L) {
+    val crossesWide = (from < 1f) != (to < 1f)
+    val ratio = to.toDouble() / from
+    fun first(time: Long) = abs(time-before) < 3_000_000L
+    fun second(time: Long) = abs(time-after) < 3_000_000L
+
+    fun missingFrame(fps: Int): Boolean {
+        // Count periods to the nearest frame. A variable-rate camera may
+        // deliberately halve its rate in low light, so require a regular lead-in.
+        if (priorInterval != 0L && priorInterval * fps !in 500_000_000L until 1_500_000_000L) return false
+        val periods = (after - before) * fps
+        return periods in 1_500_000_000L until 2_500_000_000L && ratio in .8..1.25 && abs(ratio - 1) > .001
+    }
+}
+
+internal class LensCorrection(val time: Long, val scale: Double, val x: Double, val y: Double) {
+    fun framing(base: CameraFraming, now: Long): CameraFraming {
+        val weight = 1 - ZoomTransition.progress(((now - time).toDouble() / DURATION).coerceIn(0.0, 1.0))
+        val margin = 1 / (1 - 2 * max(abs(x),abs(y)) * weight)
+        val zoom = (base.zoom * (1 + (scale - 1) * weight)).coerceAtLeast(1.0)
+        // Avoid trading a sideways shift for a sudden extra zoom.
+        val headroom = (scale - 1).coerceIn(.012, .03)
+        val corrected = margin.coerceIn(zoom, zoom + headroom * weight)
+        val applied = if (base.zoom == 1.0) min(corrected, 1 + .05 * weight) else corrected
+        if (applied == 1.0) return CameraFraming()
+        val travel = 1 - 1 / applied
+        return CameraFraming((base.x + x * weight / travel).coerceIn(0.0, 1.0),
+            (base.y + y * weight / travel).coerceIn(0.0, 1.0), applied)
+    }
+
+    companion object {
+        const val DURATION = 380_000_000L
+
+        // A lens switch changes the exposure and perspective. Compare a
+        // sparse central grid at a common field of view, ignoring brightness.
+        fun measure(time: Long, a: IntArray, b: IntArray, w: Int, h: Int, crop: Double,
+                    previous: LensCorrection?): LensCorrection? {
+            val n = 19*13
+            val xs = IntArray(n) { (it%19-9)*w/28 }
+            val ys = IntArray(n) { (it/19-6)*h/19 }
+            val ref = IntArray(n) { a[(h/2+ys[it])*w+w/2+xs[it]] }
+            var scale = 1.0
+            var dx = 0.0
+            var dy = 0.0
+            fun search(radius: Int, step: Double, stride: Int): Double {
+                val x0 = dx
+                val y0 = dy
+                val z0 = scale
+                var best = 0.0
+                var sumA = 0.0
+                var sqA = 0.0
+                var count = 0
+                for (i in ref.indices step stride) {
+                    sumA += ref[i]
+                    sqA += ref[i]*ref[i]
+                    count++
+                }
+                val mean = sumA/count
+                val variance = sqA-sumA*mean
+                if (variance < count*64) return 0.0
+                for (z in -radius..radius) for (y in -radius..radius) for (x in -radius..radius) {
+                    val ratio = z0 + z*step*.025
+                    val left = x0 + x*step*w/96
+                    val top = y0 + y*step*h/96
+                    var sum = 0.0
+                    var sq = 0.0
+                    var product = 0.0
+                    for (i in ref.indices step stride) {
+                        val u = w/2 + xs[i]*ratio + left
+                        val v = h/2 + ys[i]*ratio + top
+                        val p = v.toInt()*w+u.toInt()
+                        val f = u-u.toInt()
+                        val upper = b[p]+f*(b[p+1]-b[p])
+                        val lower = b[p+w]+f*(b[p+w+1]-b[p+w])
+                        val luma = upper+(v-v.toInt())*(lower-upper)
+                        sum += luma
+                        sq += luma*luma
+                        product += luma*ref[i]
+                    }
+                    val other = sq-sum*sum/count
+                    if (other < count*64) continue
+                    val score = (product-mean*sum)/sqrt(variance*other)
+                    if (score>best) { best=score; scale=ratio; dx=left; dy=top }
+                }
+                return best
+            }
+            if (search(3,1.5,4) < .55) return null
+            search(1,.75,2)
+            search(1,.375,1)
+            search(1,.1875,1)
+            if (search(1,.09375,1) < .85 || scale !in .87..1.13) return null
+            val x = dx / (w*crop) + (previous?.x ?: 0.0) * scale
+            val y = dy / (h*crop) + (previous?.y ?: 0.0) * scale
+            if (max(abs(x),abs(y)) > .07) return null
+            return LensCorrection(time, ((previous?.scale ?: 1.0) / scale).coerceIn(.9, 1.1), x, y)
+        }
+    }
+}
+
 data class CameraPoint(val x: Double, val y: Double)
 data class CameraRect(val left: Double, val top: Double, val right: Double, val bottom: Double) {
     val width get()=right-left
@@ -37,6 +138,14 @@ data class CameraRect(val left: Double, val top: Double, val right: Double, val 
 }
 
 data class CameraFraming(var x: Double=.5, var y: Double=.5, var zoom: Double=1.0) {
+    // x and y are fractions of the available pan. Preserve the optical
+    // center when taking a smaller crop from an already aligned picture.
+    internal fun magnified(factor: Double): CameraFraming {
+        val next = zoom * factor
+        val ratio = (1 - 1 / zoom) / (1 - 1 / next)
+        return CameraFraming(.5 + (x - .5) * ratio, .5 + (y - .5) * ratio, next)
+    }
+
     fun constrain() {
         x=if (x.isFinite()) x.coerceIn(0.0,1.0) else .5
         y=if (y.isFinite()) y.coerceIn(0.0,1.0) else .5

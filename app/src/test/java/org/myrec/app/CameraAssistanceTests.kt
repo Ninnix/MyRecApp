@@ -21,6 +21,65 @@ object CameraAssistanceTests {
                 check(reverse.advance(time) == from)
             }
         }
+        test("a zoom bridge requires exactly one missing exposure during motion") {
+            for (fps in listOf(24,30,60)) {
+                val dt=1_000_000_000L/fps
+                fun gap(n: Int,to: Float=1.05f)=ZoomStep(dt,dt+n*dt,1f,to).missingFrame(fps)
+                check(gap(2) && gap(2,.95f))
+                check(!gap(1) && !gap(3) && !gap(2,1f) && !gap(2,2f))
+            }
+            check(ZoomStep(0,68_700_000,1.3765f,1.4433f).missingFrame(30))
+            check(ZoomStep(0,51_429_563,1.377f,1.4438f).missingFrame(30))
+        }
+        test("zoom bridges only intervals that round to exactly two frame periods") {
+            for (fps in listOf(24,30,60)) {
+                val first=(1_500_000_000L+fps-1)/fps
+                val end=(2_500_000_000L+fps-1)/fps
+                fun gap(ns: Long)=ZoomStep(0,ns,1.05f,1f).missingFrame(fps)
+                check(!gap(first-1) && gap(first))
+                check(gap(end-1) && !gap(end))
+            }
+        }
+        test("zoom respects variable exposure rates and matches only the intended camera frames") {
+            for (fps in listOf(24,25,30,50,60)) {
+                val dt=1_000_000_000L/fps
+                val start=5_000_000_000_000L
+                fun step(prior: Long)=ZoomStep(start,start+2*dt,.97f,1.03f,priorInterval=prior)
+                val change=step(dt)
+                check(change.crossesWide && change.missingFrame(fps))
+                check(change.first(start+1_000_000L) && change.second(start+2*dt-1_000_000L))
+                check(!change.first(start+dt) && !change.second(start+dt))
+                check(!step(dt*2).missingFrame(fps) && !step(dt*3).missingFrame(fps))
+                check(!ZoomStep(start,start+dt,1f,1.1f).crossesWide)
+            }
+        }
+        test("lens registration offsets a shift, preserves the crop and settles at native framing") {
+            val native=CameraFraming()
+            fun grid(scale: Double,dx: Double)=IntArray(160*90) {
+                val x=(it%160-80-dx)/scale
+                val y=(it/160-45)/scale
+                (400+100*sin(.32*x)+100*sin(.48*y)+100*cos(.03*x*y)).roundToInt()
+            }
+            val ref=grid(1.0,0.0)
+            val correction=checkNotNull(LensCorrection.measure(0,ref,grid(1.0,-.8),160,90,1.0,null))
+            val crop=correction.framing(native,0)
+            val map=CameraProjection(160.0,90.0,160.0,90.0,crop)
+            near(map.source(.5,.5).x,.495,.001)
+            near(map.source(.5,.5).y,.5,.001)
+            val middle=CameraProjection(160.0,90.0,160.0,90.0,crop.magnified(1.025))
+            near(map.source(.5,.5).x,middle.source(.5,.5).x)
+            near(map.source(.5,.5).y,middle.source(.5,.5).y)
+            check(correction.framing(native,140_000_000).zoom in 1.0..crop.zoom)
+            check(correction.framing(native,LensCorrection.DURATION)==native)
+            val parallax=LensCorrection(0,1.10,.06,.02)
+            near(parallax.framing(native,0).zoom,1.05)
+            val follow=CameraFraming(zoom=1.6)
+            val wide=checkNotNull(LensCorrection.measure(0,ref,grid(.73/.67,0.0),160,90,1/.67,null))
+            near(wide.framing(follow,0).zoom*.73,1.6*.67,.004)
+            check(wide.framing(follow,LensCorrection.DURATION)==follow)
+            check(LensCorrection.measure(0,IntArray(ref.size),ref,160,90,1.0,null)==null)
+            check(LensCorrection.measure(0,ref,IntArray(ref.size),160,90,1.0,null)==null)
+        }
         test("camera recovery prefers the original lens and never substitutes one during a take") {
             val cameras = mapOf("rear" to 1, "selfie" to 0, "wide" to 0)
             fun choose(ids: Map<String, Int>, recording: Boolean = false, failed: Boolean = false) =

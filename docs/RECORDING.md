@@ -92,6 +92,13 @@ Camera and zoom choices come from Android's reported capabilities. Switching
 keeps the same recording and its encoded frame size. Frames are rotated to
 that initial orientation; timestamps follow the recording clock.
 
+When the rear camera changes lenses around 1×, MyRec can briefly crop the
+picture to align the views, then ease back to the normal framing. Nearby
+objects can still shift as the viewpoint changes. If a zoom misses one
+exposure, MyRec can draw an intermediate crop from the wider frame. Both
+original frames keep their timestamps. Moving subjects have no additional
+captured detail between those frames.
+
 Selfie preview is mirrored by default; saved footage is unmirrored. Change the
 two switches independently in More settings before recording. Saved mirroring
 is locked during a take, including while paused. Camera combinations and HDR

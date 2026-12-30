@@ -2805,6 +2805,9 @@ class DeviceTests : Instrumentation() {
                 CameraPairingTest.run()
             }
             test("a 60 fps compositor input honors the 30 fps recording rate") { CameraPairingTest.encoderCadence() }
+            for (fps in listOf(24,30,60)) test("zoom at $fps fps bridges one missing exposure without shifting real frames") {
+                CameraPairingTest.encoderCadence(fps)
+            }
             for (hint in listOf(0, 90, 180, 270)) test(
                 "composition pixels match every layout, flip and selfie mirror at $hint degrees"
             ) {
