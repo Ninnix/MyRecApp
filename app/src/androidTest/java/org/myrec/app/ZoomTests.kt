@@ -317,7 +317,7 @@ class ZoomTests(
                     val result=checkNotNull(capture.latestResult)
                     val aperture=result.get(CaptureResult.LENS_APERTURE)
                     val focal=result.get(CaptureResult.LENS_FOCAL_LENGTH)
-                    val physical=if (Build.VERSION.SDK_INT>=28) result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null
+                    val physical=CameraLenses.physicalId(result)
                     val active=if (physical!=null && Build.VERSION.SDK_INT>=29) manager.getCameraCharacteristics(physical) else info
                     val available=active.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
                     if (aperture!=null && available!=null) check(available.any { abs(it-aperture)<.01 })

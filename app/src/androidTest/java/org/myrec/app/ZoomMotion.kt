@@ -62,8 +62,32 @@ private class ZoomFrame(val b: Bitmap) {
         return result
     }
 
-    fun estimate(cur: ZoomFrame):Pair<Double,Double> {
+    // At a lens change the displacement can exceed the normal search by
+    // tens of pixels. Average 4×4 blocks to search a wider field cheaply.
+    private fun reduced(): IntArray {
+        val width=w/4
+        return IntArray(width*(h/4)) { i ->
+            val start=4*((i/width)*w+i%width)
+            var sum=0
+            for (p in start..start+3*w step w)
+                sum+=data[p]+data[p+1]+data[p+2]+data[p+3]
+            sum/16
+        }
+    }
+
+    data class Match(val scale: Double,val score: Double,val x: Double,val y: Double) {
+        fun agrees(other: Match, minimum: Double) =
+            min(score,other.score)>minimum && scale in .77..1.27 && other.scale in .77..1.27 &&
+                abs(ln(scale*other.scale))<.03 && hypot(x*scale+other.x,y*scale+other.y)<2
+    }
+
+    fun estimate(cur: ZoomFrame, wide: Boolean=false): Match {
         check(w==cur.w && h==cur.h && min(w,h)>=400)
+        val data=if (wide) reduced() else this.data
+        val other=if (wide) cur.reduced() else cur.data
+        val w=if (wide) this.w/4 else this.w
+        val h=if (wide) this.h/4 else this.h
+        val span=if (wide) .46 else .64
         val n=28
         val m=18
         val a=IntArray(n*m)
@@ -72,15 +96,15 @@ private class ZoomFrame(val b: Bitmap) {
         var s=0.0
         var ss=0.0
         for(i in a.indices) {
-            x[i]=((i%n-(n-1)*.5)*w*.64/n).roundToInt()
-            y[i]=((i/n-(m-1)*.5)*h*.64/m).roundToInt()
-            val v=cur.data[(h/2+y[i])*w+w/2+x[i]]
+            x[i]=((i%n-(n-1)*.5)*w*span/n).roundToInt()
+            y[i]=((i/n-(m-1)*.5)*h*span/m).roundToInt()
+            val v=other[(h/2+y[i])*w+w/2+x[i]]
             a[i]=v
             s+=v
             ss+=v*v
         }
         val variance=ss-s*s/a.size
-        check(variance>0)
+        if (variance<a.size*64) return Match(1.0,0.0,0.0,0.0)
         var best=-1.0
         var z=0.0
         var dx=0
@@ -106,7 +130,9 @@ private class ZoomFrame(val b: Bitmap) {
                 }
             }
         }
-        search((37..63).map{it/50.0},-18..18 step 3,-18..18 step 3)
+        fun offsets(size: Int) = if (wide) -size/8..size/8 step 2 else -18..18 step 3
+        search((37..63).map{it/50.0},offsets(w),offsets(h))
+        if (best<=0) return Match(1.0,0.0,0.0,0.0)
         search((-6..6).map { z+it*.005 },dx-3..dx+3,dy-3..dy+3)
         search((-6..6).map { z+it*.001 },dx-1..dx+1,dy-1..dy+1)
         // Whole-pixel matches bias small steps towards 1.0. Refine the
@@ -142,12 +168,55 @@ private class ZoomFrame(val b: Bitmap) {
                 if (score>best) { best=score; z=scale; cx=dx; cy=dy }
             }
         }
-        return z to best
+        // When the real shift is outside the search, repeated detail can
+        // match at the edge in both directions with the wrong scale.
+        if (abs(cx)>=offsets(w).last || abs(cy)>=offsets(h).last) best=0.0
+        return Match(z,best,cx,cy)
+    }
+
+    fun change(cur: ZoomFrame, t: Long, report: (String) -> Unit): Double {
+        // Interpolation smooths only the resampled side. Register both ways
+        // so this bias doesn't accumulate over 30 frames.
+        for (wide in listOf(false,true)) {
+            val a=estimate(cur,wide)
+            val b=cur.estimate(this,wide)
+            if (!a.agrees(b,if (wide) .85 else .6)) continue
+            if (wide) report("Wide search at $t µs: ${a.scale} vs ${1/b.scale}")
+            return (ln(b.scale)-ln(a.scale))*.5
+        }
+        val (a,b)=checkNotNull(track(cur)) { "Insufficient consistent features at $t µs" }
+        report("Feature tracking at $t µs: $a vs ${1/b}")
+        return (ln(b)-ln(a))*.5
     }
 }
 
 object ZoomMotion {
     private data class Step(val at: Double, val dt: Double, val change: Double)
+
+    fun checkRegistration() {
+        fun pattern(w: Int,h: Int,scale: Double,dx: Int,dy: Int): ZoomFrame {
+            val pixels=IntArray(w*h) {
+                val x=(it%w-w/2-dx)*scale
+                val y=(it/w-h/2-dy)*scale
+                val v=(128+39*sin(x*.057)+34*cos(y*.091)+42*cos(x*y*.0006)).roundToInt()
+                0xff000000.toInt() or (v*0x010101)
+            }
+            return ZoomFrame(Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888))
+        }
+        for ((w,h) in listOf(800 to 450,450 to 800)) {
+            val a=pattern(w,h,1.0,0,0)
+            try {
+                for (scale in listOf(1.10,1.1915)) {
+                    val b=pattern(w,h,scale,37,-21)
+                    val step=try { a.change(b,0) {} } finally { b.b.recycle() }
+                    check(abs(exp(step)-scale)<.012) { "Expected $scale×, measured ${exp(step)}×" }
+                    check((step<=limit(1.0/30))==(scale==1.10))
+                }
+            } finally { a.b.recycle() }
+        }
+    }
+
+    private fun limit(dt: Double)=ln(6.0)*1.875*dt+ln(1.03)
 
     // Match YouRec's check-preset-zoom.py acceptance limits. Only the two
     // uninterrupted double-tap sweeps belong to this measurement.
@@ -165,7 +234,6 @@ object ZoomMotion {
             }
         } finally { extractor.release() }
         val moves=mutableListOf<MutableList<Step>>()
-        var confidence=1.0
         VideoDecoder(path).use { decoder ->
             fun at(t: Long): ZoomFrame {
                 val b=checkNotNull(decoder.frame(t/1e6,800,800)) { "No decoded zoom frame at $t µs" }
@@ -175,20 +243,8 @@ object ZoomMotion {
             var before=times.first()
             for (t in times.drop(1)) {
                 val current=at(t)
-                var (zoom,score)=prev.estimate(current)
-                // Interpolation smooths only the resampled side. Register
-                // both ways so this bias doesn't accumulate over 30 frames.
-                var (reverse,backScore)=current.estimate(prev)
-                confidence=minOf(confidence,score,backScore)
-                if (min(score,backScore)<=.6 || abs(ln(zoom*reverse))>=.03 || zoom !in .77..1.27 || reverse !in .77..1.27) {
-                    val tracked=checkNotNull(prev.track(current)) { "Insufficient consistent features at $t µs" }
-                    zoom=tracked.first
-                    reverse=tracked.second
-                    report("Feature tracking at $t µs: $zoom vs ${1/reverse}")
-                }
-                prev.b.recycle()
-                check(abs(ln(zoom*reverse))<.03) { "Ambiguous scale at $t µs: $zoom vs ${1/reverse}" }
-                val step=Step(t/1e6,(t-before)/1e6,(ln(reverse)-ln(zoom))*.5)
+                val change=try { prev.change(current,t,report) } finally { prev.b.recycle() }
+                val step=Step(t/1e6,(t-before)/1e6,change)
                 if (step.change>.003) {
                     if (moves.isEmpty() || step.at-moves.last().last().at>.25) moves.add(mutableListOf())
                     moves.last().add(step)
@@ -198,7 +254,7 @@ object ZoomMotion {
             }
             prev.b.recycle()
         }
-        report("Decoded ${times.size} frames, minimum correlation $confidence")
+        report("Decoded ${times.size} frames")
         var count=0
         for (move in moves) {
             val ratio=exp(move.sumOf { it.change })
@@ -211,7 +267,7 @@ object ZoomMotion {
                 check(step.dt>0 && step.dt<.055) {
                     "Zoom frame interval ${step.dt*1000} ms at ${step.at} s must be positive and below 55 ms"
                 }
-                val limit=ln(6.0)*1.875*step.dt+ln(1.03)
+                val limit=limit(step.dt)
                 check(step.change<=limit) {
                     "Discontinuous zoom at ${step.at} s over ${step.dt} s: ${expm1(step.change)} exceeds ${expm1(limit)}"
                 }

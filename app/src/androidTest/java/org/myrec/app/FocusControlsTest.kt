@@ -257,6 +257,30 @@ object FocusControlsTest {
                 } else i.sendStatus(0,android.os.Bundle().apply {
                     putString("stream","SKIP scene lacks measurable focus contrast ($sharp to $blurred)\n")
                 })
+                if (android.os.Build.VERSION.SDK_INT>=30 && lens.physicalCameraIds.size>1 &&
+                    lens.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.contains(6f)==true) {
+                    fun settledDetail()=List(5) { Thread.sleep(90); detail() }.sorted()[2]
+                    try {
+                        onMain { capture.setZoom(6f,true) }
+                        waitFor { capture.latestResult?.let { abs(CameraFaces.zoom(lens,it)-6)<.05 }==true }
+                        Thread.sleep(1700)
+                        val before=settledDetail()
+                        onMain { previewTap(.5,.48) }
+                        Thread.sleep(1800)
+                        val after=settledDetail()
+                        i.sendStatus(0,android.os.Bundle().apply {
+                            putString("stream","6× preview detail before tap $before, after $after\n")
+                        })
+                        if (before>2.0) test("a tap at 6× preserves detail on a stationary subject") {
+                            check(!capture.focusIsLocked && !capture.manualFocusActive)
+                            check(after>=before*.85) { "6× detail fell from $before to $after after tapping" }
+                        } else i.sendStatus(0,android.os.Bundle().apply { putString("stream","SKIP insufficient detail at 6×\n") })
+                    } finally {
+                        onMain { capture.setZoom(1f,true) }
+                        waitFor { capture.latestResult?.let { abs(CameraFaces.zoom(lens,it)-1)<.01 }==true &&
+                            capture.latestResult?.request?.get(CaptureRequest.CONTROL_AF_MODE)==continuous }
+                    }
+                }
             }
             test("each camera restores its own zoom and manual lens state across switches and reopen") {
                 onMain {

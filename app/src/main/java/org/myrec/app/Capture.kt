@@ -245,6 +245,8 @@ class Capture internal constructor(
     private var meteringSupported = false
     private var tapFocusMode = CaptureRequest.CONTROL_AF_MODE_OFF
     private var recovery = CameraFocus.Recovery()
+    private var handoff: CameraFocus.Handoff? = null
+    private var focusTrial: CameraFocus.Trial? = null
     private class PreviewFocus(val session: CameraCaptureSession?, val point: CameraPoint?, val marker: PointF?,
         val rotation: Int, val zoom: Float, val box: CameraFocus.Marker=CameraFocus.Marker(SystemClock.uptimeMillis())) {
         var scanning = false
@@ -774,6 +776,13 @@ class Capture internal constructor(
                 else {
                     // Retarget continuous AF in place. Switching to AUTO on
                     // every tap can make an already sharp lens scan again.
+                    val now=SystemClock.uptimeMillis()
+                    val trial=focusTrial?.let { CameraFocus.Trial(it.lens,it.distance,now,point) }
+                        ?: handoff?.tap(CameraLenses.physicalId(latestResult),point,now)
+                    focusTrial=trial?.takeIf { it.distance<=maximumFocusDistance }
+                    if (trial!=null && trial===focusTrial) renderer.focusDetail(point) { detail ->
+                        cameraHandler.post { if (trial===focusTrial) trial.atTap=detail }
+                    }
                     previewFocus=focus
                     updateRequest()
                 }
@@ -951,6 +960,9 @@ class Capture internal constructor(
                         queueZoom = true
                         lastCamera = cameraId
                         recovery = CameraFocus.Recovery()
+                        handoff = if (focusAdjustable && !CameraFocus.singleShot(focusMode))
+                            runCatching { CameraFocus.handoff(manager,chars) }.getOrNull() else null
+                        focusTrial = null
                         focusTrigger =
                             if (!manualFocus && (focusLocked || CameraFocus.singleShot(focusMode))) CaptureRequest.CONTROL_AF_TRIGGER_START
                             else CaptureRequest.CONTROL_AF_TRIGGER_IDLE
@@ -1072,6 +1084,56 @@ class Capture internal constructor(
     private var previousZoom = 1f
     private var queueZoom = true
 
+    // Compare the two focus distances only after the zoom settles. Changing
+    // magnification itself changes edge strength. One trial per lens change
+    // avoids a focus loop on low contrast scenes.
+    private fun followLens(result: TotalCaptureResult, input: Float) {
+        val transfer=handoff ?: return
+        val lens=CameraLenses.physicalId(result)
+        val current=result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+        val now=SystemClock.uptimeMillis()
+        val focused=focusState==CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED
+        val candidate=transfer.observe(lens,input,focused,current,now)
+        if (focusLocked || manualFocus || paused || closed) return
+        if (candidate!=null && lens!=null && previewFocus==null && candidate<=maximumFocusDistance)
+            focusTrial=CameraFocus.Trial(lens,candidate,now)
+        val trial=focusTrial ?: return
+        fun release() {
+            focusTrial=null
+            if (trial.applied) updateRequest()
+        }
+        if (lens!=trial.lens || previewFocus?.point!=trial.point || (trial.peak==0.0 && now-trial.start>1800)) {
+            release()
+            return
+        }
+        if (trial.sampling || now<trial.next || sensorZoom!=null || abs(input-zoom)>.005f) return
+        if (!trial.applied) {
+            if (!focused || current==null) return
+            if (trial.distance-current<=.5f) { release(); return }
+            trial.zoom=input
+        } else if (result.get(CaptureResult.CONTROL_AF_MODE)!=CaptureResult.CONTROL_AF_MODE_OFF ||
+            current==null || abs(current-trial.distance)>.20f) {
+            if (trial.peak>0) release()
+            return
+        }
+        val renderer=composition ?: return
+        trial.sampling=true
+        renderer.focusDetail(trial.point) { detail ->
+            cameraHandler.post {
+                if (focusTrial!==trial || session==null || closed) return@post
+                trial.sampling=false
+                if (focusLocked || manualFocus || previewFocus?.point!=trial.point || paused || sensorZoom!=null || detail<=0) release()
+                else if (!trial.applied && !trial.lostDetail(detail)) release()
+                else if (!trial.applied) {
+                    trial.before=detail
+                    trial.next=SystemClock.uptimeMillis()+350
+                    updateRequest()
+                } else if (!trial.improved(detail)) release()
+                else trial.next=SystemClock.uptimeMillis()+250
+            }
+        }
+    }
+
     private fun submitRequest(request: CaptureRequest, step: Boolean, callback: CameraCaptureSession.CaptureCallback) {
         val active = session ?: return
         // A repeating request can be replaced before its first exposure.
@@ -1110,13 +1172,21 @@ class Capture internal constructor(
                     focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_CANCEL
             }
             val scan = focus?.takeIf { it.scanning }
+            val trial=focusTrial
+            if (trial!=null) {
+                if (focusLocked || manualFocus || scan!=null || paused) focusTrial=null
+                else if (trial.peak>0 && inputZoom>trial.zoom+.005f)
+                    focusTrial=CameraFocus.Trial(trial.lens,trial.distance,SystemClock.uptimeMillis())
+                else if (focus?.point!=trial.point || trial.zoom>0 && abs(trial.zoom-inputZoom)>.005f) focusTrial=null
+            }
+            val distance=if (manualFocus) focusDistance else focusTrial?.takeIf { it.applied }?.distance
             r.setTag(scan)
             r.set(CaptureRequest.CONTROL_AF_MODE, when {
-                manualFocus -> CaptureRequest.CONTROL_AF_MODE_OFF
+                distance != null -> CaptureRequest.CONTROL_AF_MODE_OFF
                 scan != null -> tapFocusMode
                 else -> focusMode
             })
-            if (manualFocus) r.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDistance)
+            if (distance != null) r.set(CaptureRequest.LENS_FOCUS_DISTANCE, distance)
             else if (r.get(CaptureRequest.LENS_FOCUS_DISTANCE)!=null) r.set(CaptureRequest.LENS_FOCUS_DISTANCE,null)
             r.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             r.set(CaptureRequest.CONTROL_AE_LOCK, false)
@@ -1208,10 +1278,11 @@ class Capture internal constructor(
                         latestResult = result
                         sensorTimeObserver?.let { observe -> result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { observe(session.device.id,it) } }
                         focusState = result.get(CaptureResult.CONTROL_AF_STATE)
+                        followLens(result,inputZoom)
                         val tap = request.tag as? PreviewFocus
                         if (tap != null && (focusState == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED ||
                                 focusState == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED)) finishPreviewFocus(tap)
-                        if (tap==null && !focusLocked && !paused && sensorZoom==null && previewFocus===focus && focus?.scanning!=true &&
+                        if (tap==null && !focusLocked && !paused && sensorZoom==null && focusTrial==null && previewFocus===focus && focus?.scanning!=true &&
                             !CameraFocus.singleShot(focusMode) && CameraFocus.singleShot(tapFocusMode) &&
                             recovery.scan(focusState,SystemClock.uptimeMillis())) {
                             startFocus(if (focus==null) PreviewFocus(session,null,null,displayRotation,inputZoom)

@@ -2524,13 +2524,7 @@ class DeviceTests : Instrumentation() {
                                 "awb",
                                 result.get(android.hardware.camera2.CaptureResult.CONTROL_AWB_STATE),
                             )
-                            .put(
-                                "physical",
-                                result.get(
-                                    android.hardware.camera2.CaptureResult
-                                        .LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID
-                                ),
-                            )
+                            .put("physical", CameraLenses.physicalId(result))
                     File(folder, "$name-camera-color.json").writeText(info.toString(2))
                 }
                 File(folder, "$name-data-space.json")
@@ -2805,6 +2799,7 @@ class DeviceTests : Instrumentation() {
                 CameraPairingTest.run()
             }
             test("a 60 fps compositor input honors the 30 fps recording rate") { CameraPairingTest.encoderCadence() }
+            test("zoom measurement separates a lens offset from a skipped step") { ZoomMotion.checkRegistration() }
             for (fps in listOf(24,30,60)) test("zoom at $fps fps bridges one missing exposure without shifting real frames") {
                 CameraPairingTest.encoderCadence(fps)
             }

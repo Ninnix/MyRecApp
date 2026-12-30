@@ -2,6 +2,7 @@ package org.myrec.app
 
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureResult
 import android.media.MediaRecorder
 import android.os.Build
 import kotlin.math.abs
@@ -38,6 +39,9 @@ internal class CameraInventory(private val manager: CameraManager) {
 }
 
 object CameraLenses {
+    fun physicalId(result: CaptureResult?) =
+        if (Build.VERSION.SDK_INT>=29) result?.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null
+
     internal fun replacement(facing: Map<String, Int?>, id: String, side: Int,
                              previous: String, recording: Boolean, failed: Boolean): String? {
         if (!failed && facing[id] == side) return id

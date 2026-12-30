@@ -67,7 +67,12 @@ a one-second move. Each camera remembers its own zoom and focus state.
 With AF enabled, tap a subject in either camera view. A yellow box marks the
 selected point on lenses that support it. The focus region clears automatically.
 In single-camera mode, a sustained loss of continuous focus can trigger one
-recovery scan. Locking focus or setting it manually disables recovery.
+recovery scan. Some phones report focus too far away when switching to
+telephoto. On cameras with calibrated focus distances, MyRec can try the
+last focused distance and keep it while it gives a sharper picture. A tap
+starts autofocus at the new point and checks detail there. If detail drops,
+continuous autofocus takes over. Locking focus or setting it manually
+disables recovery.
 Tap AF to request or release focus lock. On adjustable lenses, drag the locked
 focus control vertically for manual focus; short movements make fine changes,
 and longer movements accelerate. The percentage runs toward infinity at 100%.
@@ -92,8 +97,10 @@ Camera and zoom choices come from Android's reported capabilities. Switching
 keeps the same recording and its encoded frame size. Frames are rotated to
 that initial orientation; timestamps follow the recording clock.
 
-When the rear camera changes lenses around 1×, MyRec can briefly crop the
-picture to align the views, then ease back to the normal framing. Nearby
+Fast zoom presets spread more of the move across the frames before and
+after the midpoint to reduce the biggest step. The selected duration stays
+the same. When the rear camera changes lenses around 1×, MyRec can briefly
+crop the picture to align the views, then ease back to the normal framing. Nearby
 objects can still shift as the viewpoint changes. If a zoom misses one
 exposure, MyRec can draw an intermediate crop from the wider frame. Both
 original frames keep their timestamps. Moving subjects have no additional
@@ -109,7 +116,9 @@ support depend on the phone and its drivers.
 Follow face uses the camera's face detection and moves smoothly within the
 available crop. Single-camera capture reserves a small amount of zoom at the
 wide end; dual capture follows within each region's existing crop. Brief face
-loss keeps the last framing. Panning a picture manually turns following off.
+loss keeps the last framing. When switching to or from ultrawide, MyRec
+maps the face and the center of the shot into the new view before it
+resumes tracking. Panning a picture manually turns following off.
 Following is unavailable when the active cameras do not report face detection.
 
 Stabilize uses electronic or optical stabilization when the lens provides it.

@@ -48,13 +48,18 @@ internal object CameraPairingTest {
                             renderer.zoomStep("",ZoomStep(start+gap,start+2*gap,1.4433f,1.3765f))
                             producer.send(0,start+2*gap,Color.GREEN)
                             await(5)
+                            // Camera buffers can arrive back to back despite
+                            // their exposure timestamps being two frames apart.
+                            renderer.zoomStep("",ZoomStep(start+2*gap,start+3*gap,1.3765f,1.4433f))
+                            producer.send(0,start+3*gap,Color.BLUE)
+                            await(7)
                         } else repeat(8) { index ->
                             producer.send(0, start + index * 1_000_000_000L / 60, Color.RED)
                             Thread.sleep(45)
                         }
                     }
                     failure.get()?.let { throw it }
-                    val expected = if (zoomFps!=null) (0..4).map { start + it * (gap/2) }
+                    val expected = if (zoomFps!=null) (0..6).map { start + it * (gap/2) }
                         else (0..6 step 2).map { start + it * 1_000_000_000L / 60 }
                     check(encoded.toList() == expected) { "$encoded" }
                     renderer.record(null)

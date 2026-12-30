@@ -32,7 +32,7 @@ object ZoomCadenceTest {
                 if (time != null && time > (cameraTimes.lastOrNull() ?: 0L)) {
                     cameraTimes.add(time)
                     sensor.put(JSONObject().put("ns", time).put("zoom", CameraFaces.zoom(characteristics, result))
-                        .put("physical", if (Build.VERSION.SDK_INT >= 28) result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) else null))
+                        .put("physical", CameraLenses.physicalId(result)))
                 }
                 Thread.sleep(4)
             }
@@ -53,9 +53,9 @@ object ZoomCadenceTest {
                 val result = capture.latestResult
                 capture.currentZoom == target && result != null &&
                     abs(CameraFaces.zoom(characteristics, result) - target) < .005 &&
-                    (physical == null || result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) == physical)
+                    (physical == null || CameraLenses.physicalId(result) == physical)
             }
-            return capture.latestResult?.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+            return CameraLenses.physicalId(capture.latestResult)
         }
         main {
             a.captureSettings.edit().putInt("fps", 30).putFloat("zoomSeconds", 1f).apply()

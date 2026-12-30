@@ -2,6 +2,7 @@ package org.myrec.app
 
 import android.graphics.Rect
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.params.MeteringRectangle
@@ -60,6 +61,84 @@ object CameraFocus {
             if (!armed || now - lostAt < wait) return false
             armed = false
             return true
+        }
+    }
+
+    // Some logical cameras report PASSIVE_FOCUSED on the first telephoto
+    // frame with the lens parked near infinity. Only distances from calibrated
+    // lenses refer to the same units. Never transfer an out-of-range setting.
+    internal class Handoff(private val lenses: Map<String, Lens>) {
+        class Lens(val focal: Float, val nearest: Float)
+        private var active: Lens? = null
+        private var longer = false
+        private var focusedAt = 0L
+        private var distance = 0f
+
+        fun tap(id: String?, point: CameraPoint, now: Long): Trial? {
+            if (id==null || !longer || lenses[id]!==active || now-focusedAt !in 0..500 || distance<=.5f) return null
+            return Trial(id,distance,now,point)
+        }
+
+        fun observe(id: String?, zoom: Float, focused: Boolean, current: Float?, now: Long): Float? {
+            val before = active
+            val lens = lenses[id]
+            var candidate: Float? = null
+            if (lens !== before) {
+                longer = before != null && lens != null && zoom > 1f && lens.focal > before.focal
+                if (longer && lens != null && now - focusedAt in 0..500 && distance > .5f && distance <= lens.nearest &&
+                    current != null && current.isFinite() && distance-current > .5f)
+                    candidate = distance
+                active = lens
+                distance = 0f
+            }
+            if (focused && lens != null && current != null && current in 0f..lens.nearest) {
+                distance = current
+                focusedAt = now
+            }
+            return candidate
+        }
+    }
+
+    internal fun handoff(manager: CameraManager, camera: CameraCharacteristics): Handoff? {
+        if (android.os.Build.VERSION.SDK_INT < 30 || camera.physicalCameraIds.size < 2 ||
+            camera.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK ||
+            (camera.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION) ?: 0) ==
+                CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED ||
+            CaptureRequest.LENS_FOCUS_DISTANCE !in camera.availableCaptureRequestKeys ||
+            camera.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.contains(CaptureRequest.CONTROL_AF_MODE_OFF) != true)
+            return null
+        val lenses=mutableMapOf<String,Handoff.Lens>()
+        for (id in camera.physicalCameraIds) {
+            val info=runCatching { manager.getCameraCharacteristics(id) }.getOrNull() ?: continue
+            val calibration=info.get(CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION) ?: continue
+            if (calibration==CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_UNCALIBRATED) continue
+            val nearest=info.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: continue
+            val focal=info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.minOrNull() ?: continue
+            if (nearest>0 && focal>0) lenses[id]=Handoff.Lens(focal,nearest)
+        }
+        return if (lenses.size>=2) Handoff(lenses) else null
+    }
+
+    internal class Trial(val lens: String, val distance: Float, val start: Long, val point: CameraPoint?=null) {
+        var zoom=0f
+        var atTap=0.0
+        var before=0.0
+        var peak=0.0
+        var next=if (point==null) start else start+400
+        var sampling=false
+        private var misses=0
+        val applied get()=before>0
+
+        // A new subject can legitimately be farther away. Leave AF alone
+        // unless it actually lost detail in the region the user selected.
+        fun lostDetail(detail: Double) = point==null || atTap>=2 && detail<atTap*.8
+
+        fun improved(detail: Double): Boolean {
+            if (!detail.isFinite() || detail < 2.0) return false
+            if (peak==0.0 && detail < before*1.25) return false
+            peak=maxOf(peak,detail)
+            misses=if (detail<peak*.70) misses+1 else 0
+            return misses<2
         }
     }
 

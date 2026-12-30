@@ -6,6 +6,7 @@ import kotlin.math.*
 internal class ZoomTransition(private val from: Float, val target: Float, seconds: Float, fps: Int) {
     private val duration = seconds.toDouble()
     private val interval = 1.0 / fps.coerceAtLeast(1)
+    private val fast = abs(ln(target.toDouble()/from)) * interval > ln(1.03) * duration
     private var previous = 0L
     private var elapsed = 0.0
     var value = from
@@ -16,14 +17,20 @@ internal class ZoomTransition(private val from: Float, val target: Float, second
         val dt = if (previous == 0L) interval else (timestamp - previous) / 1e9
         previous = timestamp
         elapsed += min(dt, interval)
-        value = if (elapsed + 1e-6 >= duration) target else interpolate(from, target, elapsed / duration)
+        value = if (elapsed + 1e-6 >= duration) target else interpolate(from, target, elapsed / duration, fast)
         return value
     }
 
     companion object {
         fun progress(t: Double) = t*t*t*(10 + t*(-15 + 6*t))
-        fun interpolate(from: Float, target: Float, t: Double): Float {
-            return (from * (target.toDouble() / from).pow(progress(t))).toFloat()
+        fun interpolate(from: Float, target: Float, t: Double, fast: Boolean=false): Float {
+            // A short exposure can follow a normal one after the requests
+            // are queued. Spread fast moves out from the midpoint, reducing
+            // peak speed from 1.875 to 1.625 without changing either endpoint
+            // or its zero velocity and acceleration.
+            val u=t*(1-t)
+            val p=if (fast) progress(t)+8*u*u*u*(1-2*t) else progress(t)
+            return (from * (target.toDouble() / from).pow(p)).toFloat()
         }
     }
 }
@@ -56,15 +63,37 @@ internal class LensCorrection(val time: Long, val scale: Double, val x: Double, 
         val applied = if (base.zoom == 1.0) min(corrected, 1 + .05 * weight) else corrected
         if (applied == 1.0) return CameraFraming()
         val travel = 1 - 1 / applied
-        return CameraFraming((base.x + x * weight / travel).coerceIn(0.0, 1.0),
-            (base.y + y * weight / travel).coerceIn(0.0, 1.0), applied)
+        // The lens scales the subject around the optical center, not
+        // around the center of the face-follow crop.
+        val ratio = 1 / (1 + (scale - 1) * weight)
+        fun center(p: Double, shift: Double) =
+            (.5 + ((p - .5) * (1 - 1 / base.zoom) * ratio + shift * weight) / travel).coerceIn(0.0, 1.0)
+        return CameraFraming(center(base.x, x), center(base.y, y), applied)
     }
 
     companion object {
         const val DURATION = 380_000_000L
 
-        // A lens switch changes the exposure and perspective. Compare a
-        // sparse central grid at a common field of view, ignoring brightness.
+        // A sharp lens and a softer one sample fine print quite differently.
+        // Match their common detail before searching the sparse grid.
+        fun sample(pixels: IntArray, w: Int, h: Int) {
+            for (i in pixels.indices) {
+                val p=pixels[i]
+                pixels[i]=(p shr 16 and 255)+2*(p shr 8 and 255)+(p and 255)
+            }
+            fun smooth(start: Int, stride: Int, length: Int) {
+                var previous=pixels[start]
+                for (i in start+stride until start+(length-1)*stride step stride) {
+                    val v=pixels[i]
+                    pixels[i]=(previous+2*v+pixels[i+stride]+2)/4
+                    previous=v
+                }
+            }
+            for (y in 0 until h) smooth(y*w,1,w)
+            for (x in 0 until w) smooth(x,w,h)
+        }
+
+        // Compare both pictures at a common field of view, ignoring brightness.
         fun measure(time: Long, a: IntArray, b: IntArray, w: Int, h: Int, crop: Double,
                     previous: LensCorrection?): LensCorrection? {
             val n = 19*13
@@ -116,7 +145,7 @@ internal class LensCorrection(val time: Long, val scale: Double, val x: Double, 
                 }
                 return best
             }
-            if (search(3,1.5,4) < .55) return null
+            if (search(4,1.5,4) < .55) return null
             search(1,.75,2)
             search(1,.375,1)
             search(1,.1875,1)
@@ -138,6 +167,14 @@ data class CameraRect(val left: Double, val top: Double, val right: Double, val 
 }
 
 data class CameraFraming(var x: Double=.5, var y: Double=.5, var zoom: Double=1.0) {
+    // The same subject is closer to the center of a wider sensor. Convert
+    // the old center to the new sensor before taking the next tracking step.
+    internal fun changeLens(ratio: Double, next: Double) {
+        val factor = if (next > 1) ratio * (1 - 1 / zoom) / (1 - 1 / next) else 0.0
+        x = (.5 + (x - .5)*factor).coerceIn(0.0, 1.0)
+        y = (.5 + (y - .5)*factor).coerceIn(0.0, 1.0)
+    }
+
     // x and y are fractions of the available pan. Preserve the optical
     // center when taking a smaller crop from an already aligned picture.
     internal fun magnified(factor: Double): CameraFraming {
@@ -251,6 +288,17 @@ class CameraFaceTarget {
         private set
     var seenAt=Double.NEGATIVE_INFINITY
         private set
+    private var switchedAt=Double.NEGATIVE_INFINITY
+    internal fun changeLens(ratio: Double, time: Double) {
+        switchedAt=time
+        fun position(p: Double) = .5 + (p - .5)*ratio
+        box = box?.let { CameraRect(position(it.left),position(it.top),position(it.right),position(it.bottom)) }
+    }
+
+    // Let the new face measurements take over gradually as the lenses align.
+    internal fun trackingInterval(time: Double, dt: Double) =
+        dt * ZoomTransition.progress(((time-switchedAt)/.2).coerceIn(0.0,1.0))
+
     fun observe(faces: List<CameraRect>,time: Double) {
         val valid=faces.filter { listOf(it.left,it.top,it.right,it.bottom).all(Double::isFinite) && it.width>0 && it.height>0 }
             .map { CameraRect(max(0.0,it.left),max(0.0,it.top),min(1.0,it.right),min(1.0,it.bottom)) }.filter { it.width>0 && it.height>0 }

@@ -166,16 +166,22 @@ On adjustable lenses the test changes the focus manually, switches back
 to continuous focus and compares the central image gradients. A drop in
 detail of at least 20% is needed to exercise recovery. The preview must
 regain at least 85% of its initial detail within 2.5 seconds. A scene
-without sufficient contrast is reported separately. Compare the focus
+without sufficient contrast is reported separately. On supported multi-lens
+cameras, keep the same pattern centered at 6×. The median of five detail
+readings after a tap must retain at least 85% of the pre-tap median.
+Compare the focus
 box with [YouRec's camera controls](https://github.com/antirez/YouRecApp/blob/addcdecefb18a3e7a57983eac0dfc3ec1d9d8a21/YouRec/CaptureController.swift#L2905-L2911).
 The box fades independently of the selected focus point.
 
 Zoom presets need fine detail in the center of the image even at 6×. The
 test registers adjacent pictures on the phone with normalized luma
-correlation and subpixel alignment. When the image centers differ too much
-or the two directions disagree, it tracks features in overlapping crops.
-It requires at least six inliers in each direction and checks that the
-forward and reverse scales cancel within 0.03 in log space.
+correlation and subpixel alignment. It checks both scale and displacement
+in both directions. If the central match fails, a second search averages
+4×4 pixel blocks to cover larger shifts between lenses. That search needs
+correlation above 0.85 in both directions. If it also fails, the test tracks
+features in overlapping crops and requires at least six inliers each way.
+All methods require the forward and reverse scales to cancel within 0.03
+in log space.
 It uses the motion limits in YouRec's
 `scripts/check-preset-zoom.py`, which uses OpenCV optical flow. Each
 widening must measure 5.5–6.5× over 0.7–1.1 seconds. Each step must have
@@ -193,8 +199,11 @@ across each available lens boundary. A distant flat subject helps separate
 zoom from parallax. Repeat with a nearby subject to inspect the visible
 shift in perspective.
 
-`--composition` supplies known frame timestamps at 24, 30 and 60 fps. It
-checks that bridging a missed exposure preserves both real timestamps.
+`--composition` checks the zoom measurement with shifted portrait and
+landscape patterns. At 30 fps it must accept a 10% widening and reject a
+19.15% jump. It also supplies known frame timestamps at 24, 30 and 60 fps.
+The encoder must preserve both real timestamps and fill a single missed
+exposure even when the camera delivers the two buffers back to back.
 Use `--capture-rates` to check the modes a phone actually records. Report
 unavailable modes separately from successful recordings.
 

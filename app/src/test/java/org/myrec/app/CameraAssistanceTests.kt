@@ -5,6 +5,40 @@ import kotlin.math.*
 object CameraAssistanceTests {
     fun run(test: (String,()->Unit)->Unit) {
         fun near(a: Double,b: Double,tolerance: Double=1e-7) { check(abs(a-b)<tolerance) { "$a != $b" } }
+        test("only a recent focused distance in reach of the longer lens transfers") {
+            val lenses=mapOf("wide" to CameraFocus.Handoff.Lens(5f,10f),"tele" to CameraFocus.Handoff.Lens(12f,2.5f))
+            fun transfer(distance: Float, current: Float?, delay: Long=100, focused: Boolean=true): Float? {
+                val h=CameraFocus.Handoff(lenses)
+                check(h.observe("wide",2f,focused,distance,1000)==null)
+                val result=h.observe("tele",3f,true,current,1000+delay)
+                check(h.observe("tele",4f,true,.1f,1100+delay)==null)
+                check(h.observe("wide",2f,true,0f,1200+delay)==null)
+                return result
+            }
+            check(transfer(1.5f,.2f)==1.5f)
+            check(transfer(1.5f,1.3f)==null && transfer(1.5f,null)==null)
+            check(transfer(1.5f,.2f,501)==null && transfer(1.5f,.2f,focused=false)==null)
+            check(transfer(2.6f,.2f)==null)
+            val h=CameraFocus.Handoff(lenses)
+            val point=CameraPoint(.3,.7)
+            h.observe("wide",1f,true,1.5f,1000)
+            check(h.tap("wide",point,1050)==null)
+            h.observe("tele",4f,true,1.4f,1100)
+            check(h.tap("tele",point,1200)?.distance==1.4f)
+            check(h.tap("tele",point,1700)==null && h.tap("unknown",point,1200)==null)
+        }
+        test("telephoto focus must improve detail at the selected point and follow scene changes") {
+            val point=CameraPoint(.2,.8)
+            val trial=CameraFocus.Trial("tele",1.5f,1000,point)
+            check(trial.point==point && !trial.applied && trial.next>trial.start)
+            check(!trial.lostDetail(3.0))
+            trial.atTap=8.0
+            check(!trial.lostDetail(9.0) && !trial.lostDetail(7.5) && trial.lostDetail(4.0))
+            trial.before=4.0
+            check(trial.applied && !trial.improved(4.9))
+            check(trial.improved(8.0) && trial.improved(3.0) && trial.improved(7.0))
+            check(trial.improved(3.0) && !trial.improved(3.0))
+        }
         test("zoom uses exposure times and never skips a step after a stalled callback") {
             for (fps in listOf(24,30,60)) for ((from,to) in listOf(6f to 1f, 1f to 6f, 2f to .5f)) {
                 val ramp = ZoomTransition(from,to,1f,fps)
@@ -20,6 +54,23 @@ object CameraAssistanceTests {
                 val reverse = ZoomTransition(to,from,0f,fps)
                 check(reverse.advance(time) == from)
             }
+        }
+        test("fast zoom leaves room for a shorter exposure without extending the move") {
+            for (fps in listOf(24,30,60)) {
+                val a=ZoomTransition(6f,1f,1f,fps)
+                val b=ZoomTransition(1f,6f,1f,fps)
+                for (i in 1..fps) {
+                    val last=a.value
+                    val stamp=i*1_000_000_000L/fps
+                    val value=a.advance(stamp)
+                    near(value*b.advance(stamp).toDouble(),6.0,1e-6)
+                    check(value<=last && ln(last/value)<=ln(6.0)*1.625/fps+1e-6)
+                    if (i==fps/2) near(value.toDouble(),sqrt(6.0),1e-6)
+                }
+                check(a.value==1f && b.value==6f)
+            }
+            val slow=ZoomTransition(1f,6f,5f,30)
+            near(slow.advance(1).toDouble(),ZoomTransition.interpolate(1f,6f,1.0/150).toDouble())
         }
         test("a zoom bridge requires exactly one missing exposure during motion") {
             for (fps in listOf(24,30,60)) {
@@ -79,6 +130,52 @@ object CameraAssistanceTests {
             check(wide.framing(follow,LensCorrection.DURATION)==follow)
             check(LensCorrection.measure(0,IntArray(ref.size),ref,160,90,1.0,null)==null)
             check(LensCorrection.measure(0,ref,IntArray(ref.size),160,90,1.0,null)==null)
+        }
+        test("face following keeps an off-center subject in place when the lens changes") {
+            for (ratio in listOf(.5,.67,.8)) {
+                val framing=CameraFraming(.9,.2,1.2)
+                fun center(p: Double)=(p-.5)*(1-1/framing.zoom)
+                val x=center(framing.x)
+                val y=center(framing.y)
+                val target=CameraFaceTarget()
+                target.observe(listOf(CameraRect(.5+x-.05,.5+y-.05,.5+x+.05,.5+y+.05)),1.0)
+                target.changeLens(ratio,1.1)
+                near(target.trackingInterval(1.1,.033),0.0)
+                near(target.trackingInterval(1.2,.033),.0165)
+                near(target.trackingInterval(1.3,.033),.033)
+                framing.changeLens(ratio,1.2/ratio)
+                framing.zoom=1.2/ratio
+                val face=checkNotNull(target.current(1.1))
+                near(center(framing.x),face.center.x-.5)
+                near(center(framing.y),face.center.y-.5)
+                val correction=LensCorrection(0,1/1.09,.01,-.02)
+                val fixed=correction.framing(framing,0)
+                val map=CameraProjection(90.0,160.0,90.0,160.0,fixed)
+                near(map.source(.5,.5).x,.5+x*ratio*1.09+.01)
+                near(map.source(.5,.5).y,.5+y*ratio*1.09-.02)
+                near(fixed.zoom*ratio*1.09,1.2)
+                framing.changeLens(1/ratio,1.2)
+                near(framing.x,.9); near(framing.y,.2)
+            }
+        }
+        test("lens registration follows the common detail through different sharpening and noise") {
+            for ((w,h) in listOf(160 to 90,90 to 160)) {
+                fun image(scale: Double,dx: Double,seed: Int): IntArray {
+                    val noise=kotlin.random.Random(seed)
+                    return IntArray(w*h) {
+                        val x=(it%w-w/2-dx)/scale
+                        val y=(it/w-h/2)/scale
+                        val v=(128+35*sin(.24*x)+22*cos(.36*y)+24*sin(.01*x*y)+noise.nextInt(-38,39)).roundToInt()
+                        v*0x010101
+                    }.also { LensCorrection.sample(it,w,h) }
+                }
+                val before=image(1.0,0.0,1)
+                val after=image(1.09,w*.043,2)
+                val fix=checkNotNull(LensCorrection.measure(0,before,after,w,h,1/.67,null))
+                near(fix.scale*1.09,1.0,.016)
+                near(fix.x,.043*.67,.004)
+                near(fix.y,0.0,.004)
+            }
         }
         test("camera recovery prefers the original lens and never substitutes one during a take") {
             val cameras = mapOf("rear" to 1, "selfie" to 0, "wide" to 0)
