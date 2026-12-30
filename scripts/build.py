@@ -84,7 +84,7 @@ def build():
     generated.mkdir(exist_ok=True)
     run(TOOLS / 'aapt2', 'link', '-o', apk, '-I', ANDROID, '--manifest', manifest,
         '-A', ROOT / 'app/src/main/assets', '--java', generated,
-        '--min-sdk-version', '28', '--target-sdk-version', '37', '--version-code', '16', '--version-name', '0.1.15', compiled)
+        '--min-sdk-version', '28', '--target-sdk-version', '37', '--version-code', '17', '--version-name', '0.1.16', compiled)
     classes = BUILD / 'classes'
     if classes.exists(): shutil.rmtree(classes)
     classes.mkdir()
