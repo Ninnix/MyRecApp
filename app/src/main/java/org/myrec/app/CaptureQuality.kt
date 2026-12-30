@@ -23,15 +23,16 @@ internal data class CaptureQuality(val size: Size, val fps: Int) {
         fun available(chars: CameraCharacteristics,hdr: Boolean): List<CaptureQuality> {
             if (hdr && (!HdrRecorder.supported(chars) || HdrGraphics.support.reason!=null)) return emptyList()
             val map=chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return emptyList()
-            val planar=hdr && HdrGraphics.support.planar
-            val sizes=if (planar) map.getOutputSizes(ImageFormat.YCBCR_P010)
+            val planar=if (hdr && HdrGraphics.support.planar && android.os.Build.VERSION.SDK_INT >= 31)
+                ImageFormat.YCBCR_P010 else null
+            val sizes=if (planar != null) map.getOutputSizes(planar)
                 else map.getOutputSizes(SurfaceTexture::class.java)
             if (sizes.isNullOrEmpty()) return emptyList()
             val result=mutableListOf<CaptureQuality>()
             fun add(size: Size) {
                 if (size !in sizes) return
                 val duration=runCatching {
-                    if (planar) map.getOutputMinFrameDuration(ImageFormat.YCBCR_P010,size)
+                    if (planar != null) map.getOutputMinFrameDuration(planar,size)
                     else map.getOutputMinFrameDuration(SurfaceTexture::class.java,size)
                 }.getOrDefault(0L)
                 for (fps in listOf(24,30,60)) {

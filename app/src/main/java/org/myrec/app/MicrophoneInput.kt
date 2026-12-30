@@ -10,20 +10,19 @@ data class MicrophoneInput(val id: Int, val type: Int, val product: String, val 
     ) : this(device.id, device.type, device.productName.toString(), device.address)
 
     val usable: Boolean
-        get() =
-            type in
-                listOf(
-                    AudioDeviceInfo.TYPE_BUILTIN_MIC,
-                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                    AudioDeviceInfo.TYPE_USB_DEVICE,
-                    AudioDeviceInfo.TYPE_USB_ACCESSORY,
-                    AudioDeviceInfo.TYPE_USB_HEADSET,
-                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                    AudioDeviceInfo.TYPE_BLE_HEADSET,
-                    AudioDeviceInfo.TYPE_LINE_ANALOG,
-                    AudioDeviceInfo.TYPE_LINE_DIGITAL,
-                    AudioDeviceInfo.TYPE_AUX_LINE,
-                )
+        get() = when (type) {
+            AudioDeviceInfo.TYPE_BUILTIN_MIC,
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_USB_ACCESSORY,
+            AudioDeviceInfo.TYPE_USB_HEADSET,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_LINE_ANALOG,
+            AudioDeviceInfo.TYPE_LINE_DIGITAL,
+            AudioDeviceInfo.TYPE_AUX_LINE -> true
+            else -> false
+        }
 
     val legacyKey
         get() = "$type:$product"

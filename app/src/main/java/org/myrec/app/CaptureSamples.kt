@@ -244,7 +244,7 @@ internal object CaptureSamples {
         try {
             val audio = live?.finish() ?: run {
                 partial.delete()
-                check(file.parentFile!!.usableSpace>=picture.length()+sound.length()) { "Not enough space to finalize the recording" }
+                check(file.parentFile!!.availableMediaBytes>=picture.length()+sound.length()) { "Not enough space to finalize the recording" }
                 mux(picture,sound,partial,expectedDuration!=null)
             }
             val duration=audio.videoDuration

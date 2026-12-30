@@ -183,7 +183,7 @@ object TimelineImport {
             val original=decode(store,json,durations,::resolve)
             val project=original.copy(id=id,captureCount=0)
             val all=ProjectAssets.paths(EditSession(project));require(all.all { it.startsWith(destination.path+File.separator) })
-            val total=copies.values.sumOf { max(0L,it.size) };require(total<=working.usableSpace-64L*1024*1024) { "Not enough storage to import this timeline" };var done=0L
+            val total=copies.values.sumOf { max(0L,it.size) };require(total<=working.availableMediaBytes-64L*1024*1024) { "Not enough storage to import this timeline" };var done=0L
             for ((name,source) in copies) {
                 stop();require(source.size>=-1 && source.unchanged()) { "A timeline source changed before import" }
                 val expected=source.file?.let { SourceAudio.hash(it,cancelled) };val target=File(working,name)
@@ -192,7 +192,7 @@ object TimelineImport {
                     val buffer=ByteArray(131072)
                     while (true) {
                         stop();val n=input.read(buffer);if (n<0) break
-                        require(working.usableSpace-n>=64L*1024*1024) { "Not enough storage to import this timeline" }
+                        require(working.availableMediaBytes-n>=64L*1024*1024) { "Not enough storage to import this timeline" }
                         size+=n;require(source.size<0 || size<=source.size) { "A timeline source changed during import" }
                         out.write(buffer,0,n);sum.update(buffer,0,n);done+=n;progress((done.toDouble()/total.coerceAtLeast(1)).toFloat().coerceIn(0f,1f))
                     }

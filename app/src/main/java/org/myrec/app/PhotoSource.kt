@@ -3,22 +3,34 @@ package org.myrec.app
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
-import android.media.ExifInterface
 import java.io.File
 import kotlin.math.roundToInt
 
 object PhotoSource {
+    // ImageDecoder applies the same EXIF transform as frame(). Stop after the header
+    // because probing a photo must not decode its full pixel buffer.
+    private object HeaderRead : RuntimeException(null, null, false, false)
+
     fun shape(path: String, oriented: Boolean = true): Pair<Int, Int>? {
+        if (oriented) {
+            var size: Pair<Int, Int>? = null
+            try {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(File(path))) { _, info, _ ->
+                    size = info.size.width to info.size.height
+                    throw HeaderRead
+                }.recycle()
+            } catch (_: HeaderRead) {
+                return size
+            } catch (_: java.io.IOException) {
+                return null
+            }
+            return null
+        }
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, options)
         if (options.outWidth <= 0 || options.outHeight <= 0) return null
-        val turn = oriented && orientation(path) in 5..8
-        return if (turn) options.outHeight to options.outWidth else options.outWidth to options.outHeight
+        return options.outWidth to options.outHeight
     }
-
-    private fun orientation(path: String): Int = try {
-        ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-    } catch (_: Exception) { ExifInterface.ORIENTATION_NORMAL }
 
     fun frame(path: String, width: Int, height: Int): Bitmap {
         require(width > 0 && height > 0)

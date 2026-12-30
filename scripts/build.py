@@ -79,13 +79,17 @@ def build():
     apk = BUILD / 'resources.apk'
     manifest = BUILD / 'AndroidManifest.xml'
     source = (ROOT / 'app/src/main/AndroidManifest.xml').read_text().replace('<manifest ', '<manifest package="org.myrec.app" ', 1).replace('<application ', '<application android:debuggable="true" ', 1)
-    manifest.write_text(source)
+    manifest.write_text(source.replace('${applicationId}', 'org.myrec.app'))
+    generated = BUILD / 'generated'
+    generated.mkdir(exist_ok=True)
     run(TOOLS / 'aapt2', 'link', '-o', apk, '-I', ANDROID, '--manifest', manifest,
-        '-A', ROOT / 'app/src/main/assets',
-        '--min-sdk-version', '28', '--target-sdk-version', '36', '--version-code', '16', '--version-name', '0.1.15', compiled)
+        '-A', ROOT / 'app/src/main/assets', '--java', generated,
+        '--min-sdk-version', '28', '--target-sdk-version', '37', '--version-code', '16', '--version-name', '0.1.15', compiled)
     classes = BUILD / 'classes'
     if classes.exists(): shutil.rmtree(classes)
-    kotlin(sorted(ROOT.glob('app/src/main/java/**/*.kt')), classes)
+    classes.mkdir()
+    run(JDK / 'bin/javac', '--release', '17', '-d', classes, generated / 'org/myrec/app/R.java')
+    kotlin(sorted(ROOT.glob('app/src/main/java/**/*.kt')), classes, (classes,))
     native()
     bytecode = BUILD / 'classes.jar'
     with zipfile.ZipFile(bytecode, 'w') as z:

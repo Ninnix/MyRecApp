@@ -1,10 +1,13 @@
 package org.myrec.app
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.Build
 import java.net.Inet4Address
 import java.util.concurrent.CompletableFuture
 
@@ -19,6 +22,7 @@ internal class RemoteEditor(private val activity: MainActivity) {
     private var pending: CompletableFuture<Boolean>? = null
     private var generation = 0
     private var starting = false
+    private var requestingNetwork = false
     private var peer: String? = null
 
     fun projectChanged(project: Project) { api?.observe(project) }
@@ -99,7 +103,29 @@ internal class RemoteEditor(private val activity: MainActivity) {
             .setPrimaryClip(ClipData.newPlainText("MyRec remote editing", text))
     }
 
+    fun pause() {
+        // The system permission sheet pauses the activity before delivering its result.
+        stop(closePanel = !requestingNetwork)
+    }
+
+    fun networkPermission(granted: Boolean) {
+        if (!requestingNetwork) return
+        requestingNetwork = false
+        if (!panelVisible) return
+        if (granted) start()
+        else {
+            error = "Allow local network access to connect a computer."
+            refresh?.invoke()
+        }
+    }
+
     private fun start() {
+        if (Build.VERSION.SDK_INT >= 37 &&
+            activity.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
+            requestingNetwork = true
+            activity.requestPermissions(arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK), 13)
+            return
+        }
         if (!activity.canRemoteEdit(fromSettings = true) || !activity.saveProject()) return
         error = null
         val networks = activity.getSystemService(ConnectivityManager::class.java)
@@ -175,7 +201,10 @@ internal class RemoteEditor(private val activity: MainActivity) {
         pending = null
         approval?.dismiss()
         approval = null
-        if (closePanel) closePanel()
+        if (closePanel) {
+            requestingNetwork = false
+            closePanel()
+        }
         error = null
         api?.close()
         api = null

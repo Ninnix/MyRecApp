@@ -49,7 +49,7 @@ object SourceAudio {
                 read=saved.read;written=saved.written;true
             }.getOrElse { if (it is InterruptedIOException) throw it;false }
             if (!resumed) { close();open();read=0;written=0;digest=MessageDigest.getInstance("SHA-256");checkpoint.delete() }
-            check(output.parentFile!!.usableSpace>=input.length()-written*8+64L*1024*1024) { "Not enough storage to prepare this source. Completed processing is kept." }
+            check(output.parentFile!!.availableMediaBytes>=input.length()-written*8+64L*1024*1024) { "Not enough storage to prepare this source. Completed processing is kept." }
             RandomAccessFile(input,"r").use { source -> RandomAccessFile(partial,"rw").use { target ->
                 source.seek(read*8);target.setLength(written*8);target.seek(written*8)
                 fun save() {

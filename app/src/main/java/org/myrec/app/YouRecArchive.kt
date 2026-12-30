@@ -194,7 +194,7 @@ object YouRecArchive {
                     val name=names.getString(it);require(name.matches(Regex("[0-9a-f]{64}\\.json")));"History/$name"
                 } else emptyList())
                 require(entries.all { it.name in allowed || flat(it.name) && it.name.endsWith(".otio") }) { "Unexpected YouRec archive entry" }
-                val budget=(working.usableSpace-64L*1024*1024).coerceAtLeast(0);var total=0L
+                val budget=(working.availableMediaBytes-64L*1024*1024).coerceAtLeast(0);var total=0L
                 for (name in media) { val entry=zip.getEntry(name);if (entry!=null) { require(entry.size>=0 && entry.size<=budget-total);total+=entry.size } }
                 val missing=mutableListOf<String>();var done=0L
                 for (name in media) {

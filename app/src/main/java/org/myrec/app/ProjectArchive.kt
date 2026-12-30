@@ -221,7 +221,7 @@ object ProjectArchive {
                 require(ProjectAssets.states(session).all { it.id == p.id }) { "Mixed project identities" }
                 val paths = ProjectAssets.paths(session)
                 require(paths.all { mediaName.matches(it) && checked.has(it) }) { "Invalid archived media reference" }
-                val budget = (working.usableSpace - RESERVE).coerceAtLeast(0)
+                val budget = (working.availableMediaBytes - RESERVE).coerceAtLeast(0)
                 var total = 0L
                 val media = expected.filter { mediaName.matches(it) }
                 for ((i, name) in media.withIndex()) {

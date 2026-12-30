@@ -66,7 +66,7 @@ data class SurfaceEdit(val flipX:Boolean=false,val flipY:Boolean=false,
     }
 }
 
-internal class DirectPreview(context: Context, private val changed: () -> Unit) :
+internal class DirectPreview @JvmOverloads constructor(context: Context, private val changed: () -> Unit = {}) :
     TextureView(context), TextureView.SurfaceTextureListener {
     var surface: Surface? = null
         private set

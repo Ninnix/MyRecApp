@@ -1,0 +1,45 @@
+<resources>
+    <string name="percent">%1$d%%</string>
+    <string name="angle">%1$.1f°</string>
+    <string name="horizon_framing">%1$.2f× framing</string>
+    <string name="horizon_rear">%1$.2f× framing · Applies to the rear camera</string>
+    <string name="horizon_preview">%1$.2f× framing · Preview only</string>
+    <string name="horizon_disabled">%1$.2f× framing · Level horizon is off</string>
+    <string name="gain_db">%1$+.1f dB</string>
+    <string name="mic_route">"%1$s  ›"</string>
+    <string name="allow_audio_playback">Allow audio playback</string>
+    <string name="protect_recording_audio">Protect recording audio</string>
+    <string name="recovering_recording">Recovering recording…</string>
+    <string name="save_retry">Changes not saved · Retry</string>
+    <string name="original_playback_error">Cannot play this original. You can save its unchanged file.</string>
+    <string name="cover_frame_error">Couldn\'t load this frame</string>
+    <plurals name="cover_size">
+        <item quantity="one">%1$d × %2$d pixel</item>
+        <item quantity="other">%1$d × %2$d pixels</item>
+    </plurals>
+    <string name="hex_color">Hex color</string>
+    <string name="hex_hint">Use #RRGGBB</string>
+    <string name="color_rgb" translatable="false">#%1$06X</string>
+    <string name="color_argb" translatable="false">#%1$08x</string>
+    <string name="numbered_item">%1$d. %2$s</string>
+    <string name="clip_index">%1$d/%2$d</string>
+    <string name="record_action">"%1$s  %2$s"</string>
+    <string name="hold_b">Hold B for %1$s</string>
+    <string name="time_range">%1$s–%2$s</string>
+    <string name="crop_size">%1$d × %2$d px</string>
+    <string name="start_time">Start %1$s</string>
+    <string name="end_time">End %1$s</string>
+    <string name="duration_seconds">%1$.2f s</string>
+    <string name="duration_total">%1$.2f s total · %2$s</string>
+    <string name="palette_choice">"%1$s                       ⌃"</string>
+    <string name="lock_palette">Lock palette</string>
+    <string name="unlock_palette">Unlock palette</string>
+    <string name="dithering">Dithering · %1$s</string>
+    <string name="candidate_duration">%1$s · %2$.2f s</string>
+    <string name="timed_phrase">%1$s · %2$s</string>
+    <string name="export_settings">Export settings %1$s\n%2$s</string>
+    <string name="discard">Discard</string>
+    <string name="pausing_export">Pausing export…</string>
+    <string name="range_summary">"Start %1$s     End %2$s"</string>
+    <string name="range_help">Drag the middle to move both edges. Tap Start or End to use the playhead.</string>
+</resources>

@@ -1,5 +1,6 @@
 package org.myrec.app
 
+import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.media.*
 import android.view.Surface
@@ -86,15 +87,12 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                 throw IllegalArgumentException("This video requires composition")
             }
         }
-        if (surface == null &&
-            (linear || android.os.Build.VERSION.SDK_INT >= 31) &&
-                transfer in
-                    listOf(MediaFormat.COLOR_TRANSFER_HLG, MediaFormat.COLOR_TRANSFER_ST2084)
-        )
-            format.setInteger(
-                MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010,
-            )
+        if (surface == null && sourceHdr && (linear || android.os.Build.VERSION.SDK_INT >= 31)) {
+            // Some codecs accept P010 before API 33. A rejected request retries as YUV420 below.
+            @SuppressLint("InlinedApi")
+            val p010 = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUVP010
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, p010)
+        }
         val fps = if (sampleStepUs > 0) runCatching { format.getInteger(MediaFormat.KEY_FRAME_RATE) }.getOrNull() else null
         frameUs = if (fps != null && fps > 0) 1_000_000L / fps else Long.MAX_VALUE
         previewMime = if (preview && !sourceHdr) format.getString(MediaFormat.KEY_MIME) else null

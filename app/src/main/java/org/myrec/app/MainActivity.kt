@@ -166,7 +166,7 @@ class MainActivity : Activity() {
         store.cleanTransfers()
         if (store.hasPendingCaptures()) {
             setContentView(TextView(this).apply {
-                text="Recovering recording…"
+                setText(R.string.recovering_recording)
                 gravity=Gravity.CENTER
                 setTextColor(Color.WHITE)
                 setBackgroundColor(Color.BLACK)
@@ -613,6 +613,7 @@ class MainActivity : Activity() {
     ) {
         super.onRequestPermissionsResult(code, permissions, grants)
         val granted = grants.isNotEmpty() && grants.all { it == PackageManager.PERMISSION_GRANTED }
+        if (code == 13) remoteEditor.networkPermission(granted)
         if (code == 10 && granted) showCapture()
         else if (code == 10) { recordingAt = null; message("Camera and microphone permissions are needed to record") }
         if (code == 11) {
@@ -667,7 +668,7 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             if (saveWarning == null && ::root.isInitialized) {
                 saveWarning = TextView(this).apply {
-                    text = "Changes not saved · Retry"
+                    setText(R.string.save_retry)
                     contentDescription = text
                     setTextColor(Color.WHITE)
                     setBackgroundColor(Color.rgb(130, 35, 35))
@@ -935,8 +936,8 @@ class MainActivity : Activity() {
         }
         popup.showAtLocation(
             root,
-            Gravity.TOP or Gravity.LEFT,
-            x.coerceAtLeast(0),
+            Gravity.TOP or Gravity.START,
+            (if (root.layoutDirection == View.LAYOUT_DIRECTION_RTL) root.width - width - x else x).coerceAtLeast(0),
             y.coerceAtLeast(0),
         )
     }
@@ -1177,7 +1178,7 @@ class MainActivity : Activity() {
                             if (cancelled.get()) throw java.io.InterruptedIOException("Restore cancelled")
                             val n = input.read(buffer)
                             if (n < 0) break
-                            check(cacheDir.usableSpace > 64L * 1024 * 1024) { "Not enough free storage" }
+                            check(cacheDir.availableMediaBytes > 64L * 1024 * 1024) { "Not enough free storage" }
                             output.write(buffer, 0, n)
                         }
                     }
@@ -1238,7 +1239,7 @@ class MainActivity : Activity() {
                         if (cancelled.get()) throw java.io.InterruptedIOException("Repair cancelled")
                         val count = input.read(buffer)
                         if (count < 0) break
-                        check(cacheDir.usableSpace > 64L * 1024 * 1024) { "Not enough free storage" }
+                        check(cacheDir.availableMediaBytes > 64L * 1024 * 1024) { "Not enough free storage" }
                         output.write(buffer, 0, count)
                     }
                 } }
@@ -1561,7 +1562,7 @@ class MainActivity : Activity() {
             override fun getView(index: Int, recycled: View?, parent: ViewGroup): View {
                 val item = recycled as? LinearLayout ?: row()
                 val name = names.getValue(ordered[index]).ifBlank { "Imported file" }
-                (item.getChildAt(0) as TextView).text = "${index + 1}. $name"
+                (item.getChildAt(0) as TextView).text = getString(R.string.numbered_item, index + 1, name)
                 for (button in 1..2) item.getChildAt(button).apply {
                     val next = if (button == 1) index - 1 else index + 1
                     contentDescription = "Move item ${index + 1} ${if (button == 1) "up" else "down"}"
@@ -2048,7 +2049,7 @@ class MainActivity : Activity() {
             panels.projects()
         }
         clearCameraCover()
-        remoteEditor.stop()
+        remoteEditor.pause()
         voiceDraft?.pause()
         originalReview?.pause()
         super.onPause()

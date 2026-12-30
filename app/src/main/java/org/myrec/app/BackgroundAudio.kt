@@ -61,7 +61,7 @@ class BackgroundAudio(private val cache: AudioCache) : Closeable {
         if (file.length()==frames*8 && PcmCache.valid(file,cancelled)) return file
         val partial=File(cache.root,"$key-${uid()}.partial")
         try {
-            check(cache.root.usableSpace>frames*8+16L*1024*1024) { "Not enough storage to prepare background audio" }
+            check(cache.root.availableMediaBytes>frames*8+16L*1024*1024) { "Not enough storage to prepare background audio" }
             partial.outputStream().buffered().use { output ->
                 var at=0L
                 while (at<frames) {

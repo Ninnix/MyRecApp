@@ -42,7 +42,7 @@ internal object RangeDialog {
             }
             fun refresh() {
                 start.progress=tick(from);end.progress=tick(to)
-                label.text="Start ${timeLabel(from)}     End ${timeLabel(to)}"
+                label.text = a.getString(R.string.range_summary, timeLabel(from), timeLabel(to))
                 invalidate()
             }
             override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -105,7 +105,7 @@ internal object RangeDialog {
             body.addView(row)
         }
         strip.refresh()
-        body.addView(TextView(a).apply { text="Drag the middle to move both edges. Tap Start or End to use the playhead." })
+        body.addView(TextView(a).apply { setText(R.string.range_help) })
         return EditorDialog(a, title, "Apply", body) { dialog ->
             try {
                 check(editor.project===project) { "Project changed. Reopen the range." }

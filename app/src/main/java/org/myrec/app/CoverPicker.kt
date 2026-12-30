@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.os.Handler
 import android.os.Looper
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -104,7 +105,7 @@ class CoverPicker(private val a: MainActivity, private val source: CoverSource) 
                     main.post {
                         if (closed || token != generation) ready?.recycle()
                         else if (ready != null) { thumbnails[pick] = ready; images[pick]?.setImageBitmap(ready) }
-                        else failed[pick]?.text = "Couldn't load this frame"
+                        else failed[pick]?.setText(R.string.cover_frame_error)
                     }
                 }
             }
@@ -114,25 +115,43 @@ class CoverPicker(private val a: MainActivity, private val source: CoverSource) 
         ui.add(content,ui.action("Select cover","Back",Color.WHITE) { selected = null; show() }
             .apply { contentDescription = "Back to cover choices" },34f)
         ui.add(content,ui.text(timeLabel(source.pool.time(index)),10f,Panels.MUTED),25f)
-        val image = ImageView(a).apply {
+        fun go(pick: Int): Boolean {
+            if (pick !in 0 until source.pool.count || pick == index) return false
+            selected = pick
+            show()
+            return true
+        }
+        val image = object : ImageView(a) {
+            private var downX = 0f
+            private var downY = 0f
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { downX = event.x; downY = event.y }
+                    MotionEvent.ACTION_UP -> {
+                        val dx = event.x - downX
+                        if (kotlin.math.abs(dx) > ui.px(28f) && kotlin.math.abs(dx) > kotlin.math.abs(event.y - downY))
+                            go(index + if (dx < 0) 1 else -1)
+                        else performClick()
+                    }
+                }
+                return true
+            }
+            override fun performClick() = super.performClick()
+
+            override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+                super.onInitializeAccessibilityNodeInfo(info)
+                info.isScrollable = source.pool.count > 1
+                if (index > 0) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD)
+                if (index + 1 < source.pool.count) info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD)
+            }
+            override fun performAccessibilityAction(action: Int, args: android.os.Bundle?) = when (action) {
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD -> go(index + 1)
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD -> go(index - 1)
+                else -> super.performAccessibilityAction(action, args)
+            }
+        }.apply {
             scaleType = ImageView.ScaleType.FIT_CENTER; contentDescription = "Cover image"
             setImageBitmap(thumbnails[index])
-        }
-        fun go(pick: Int) {
-            if (pick in 0 until source.pool.count && pick!=index) { selected=pick;show() }
-        }
-        var downX=0f
-        var downY=0f
-        image.setOnTouchListener { _,event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { downX=event.x;downY=event.y }
-                MotionEvent.ACTION_UP -> {
-                    val dx=event.x-downX
-                    if (kotlin.math.abs(dx)>ui.px(28f) && kotlin.math.abs(dx)>kotlin.math.abs(event.y-downY))
-                        go(index+if (dx<0) 1 else -1)
-                }
-            }
-            true
         }
         content.addView(image,LinearLayout.LayoutParams(-1,0,1f))
         val navigation=ui.row()
@@ -168,7 +187,9 @@ class CoverPicker(private val a: MainActivity, private val source: CoverSource) 
             preview = bitmap
             jpegs[index] = file
             image.setImageBitmap(bitmap)
-            status.text = "${source.project.width} × ${source.project.height} pixels"
+            val width = source.project.width
+            val height = source.project.height
+            status.text = a.resources.getQuantityString(R.plurals.cover_size, width * height, width, height)
             image.contentDescription = "Cover image, ${status.text}"
             save.isEnabled = true; share.isEnabled = true
         }

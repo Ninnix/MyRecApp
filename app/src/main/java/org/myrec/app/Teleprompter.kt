@@ -17,6 +17,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.*
 import kotlin.math.roundToInt
 
+// The recorder owns the scrolling clock and the script preferences.
+@android.annotation.SuppressLint("ViewConstructor")
 internal class Teleprompter(
     private val activity: MainActivity,
     private val prefs: SharedPreferences,
@@ -138,17 +140,25 @@ internal class Teleprompter(
                 resize((heightSetting() + change).coerceAtLeast(116), save = true)
                 return true
             }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                val delta = ((event.rawY - dragY) / density).roundToInt()
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> { dragY = event.rawY; dragHeight = heightSetting() }
+                    MotionEvent.ACTION_MOVE -> resize(dragHeight + delta, false)
+                    MotionEvent.ACTION_UP -> {
+                        resize(dragHeight + delta, true)
+                        if (delta == 0) performClick()
+                    }
+                    MotionEvent.ACTION_CANCEL -> resize(dragHeight, false)
+                }
+                return true
+            }
+
+            override fun performClick() = super.performClick()
         }.apply {
             contentDescription = "Teleprompter height"
             isFocusable = true
-            setOnTouchListener { _, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> { dragY = event.rawY; dragHeight = heightSetting() }
-                    MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP ->
-                        resize(dragHeight + ((event.rawY - dragY) / density).roundToInt(), event.actionMasked == MotionEvent.ACTION_UP)
-                }
-                true
-            }
         }
         addView(grip, LayoutParams(dp(84), dp(44)))
         refresh()
@@ -264,11 +274,11 @@ internal class Teleprompter(
         u.add(panel, header)
         val content = u.column()
         val scroll = object : ScrollView(activity) {
+            private val visible = Rect()
             override fun onMeasure(width: Int, height: Int) {
-                val display = Rect()
-                activity.root.getWindowVisibleDisplayFrame(display)
+                activity.root.getWindowVisibleDisplayFrame(visible)
                 val maxHeight = minOf(u.px(if (landscape) 216f else 498f),
-                    display.height() - u.px(62f)).coerceAtLeast(u.px(70f))
+                    visible.height() - u.px(62f)).coerceAtLeast(u.px(70f))
                 super.onMeasure(width, MeasureSpec.makeMeasureSpec(maxHeight, MeasureSpec.AT_MOST))
             }
         }.apply { addView(content) }
@@ -389,7 +399,7 @@ internal class Teleprompter(
                 sampleStyle()
             }
         })
-        window.showAtLocation(activity.root, if (landscape) Gravity.RIGHT or Gravity.CENTER_VERTICAL else Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+        window.showAtLocation(activity.root, if (landscape) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
             if (landscape) u.px(6f) else 0, u.px(6f))
         panel.requestFocus()
     }

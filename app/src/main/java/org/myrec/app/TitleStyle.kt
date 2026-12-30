@@ -9,8 +9,8 @@ import java.io.File
 import kotlin.math.*
 
 object TitleStyle {
-    private lateinit var context: Context
-    fun configure(context: Context) { this.context = context.applicationContext }
+    private lateinit var context: android.app.Application
+    fun configure(context: Context) { this.context = context.applicationContext as android.app.Application }
     data class Family(val id: String, val name: String, val file: String, val weights: List<Int> = listOf(400, 500, 600, 700, 800), val italic: Boolean = true)
     val families = listOf(
         Family("system", "System", ""),

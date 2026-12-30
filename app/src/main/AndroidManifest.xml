@@ -1,6 +1,8 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:tools="http://schemas.android.com/tools"
+    xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -9,8 +11,11 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <application android:theme="@style/AppTheme"
-        android:label="MyRec" android:icon="@mipmap/ic_launcher"
+        android:label="MyRec" android:icon="@mipmap/ic_myrec"
+        tools:targetApi="33"
         android:enableOnBackInvokedCallback="true"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:allowBackup="false" android:supportsRtl="true">
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
         <service android:name=".AudioGpuService" android:process=":audioGpu" android:exported="false" />

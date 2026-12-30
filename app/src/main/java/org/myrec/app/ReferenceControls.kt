@@ -12,58 +12,64 @@ import android.widget.SeekBar
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+// A dismissible card requires the removal action for its effect.
+@android.annotation.SuppressLint("ViewConstructor")
 class EffectCard(context: Context, private val unit: Float, private val remove: () -> Unit) :
     FrameLayout(context) {
     private var downX = 0f
     private var downY = 0f
     private var swiping = false
 
-    override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.isDismissable = true
+        info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_DISMISS)
+    }
+
+    override fun performAccessibilityAction(action: Int, args: android.os.Bundle?): Boolean {
+        if (action != AccessibilityNodeInfo.ACTION_DISMISS) return super.performAccessibilityAction(action, args)
+        remove()
+        return true
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val dx = event.rawX - downX
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downX = event.rawX
                 downY = event.rawY
                 swiping = false
             }
-            MotionEvent.ACTION_MOVE ->
-                if (
-                    abs(event.rawX - downX) > 10 * unit &&
-                        abs(event.rawX - downX) > abs(event.rawY - downY) * 1.5f
-                ) {
+            MotionEvent.ACTION_MOVE -> {
+                if (!swiping && abs(dx) > 10 * unit && abs(dx) > abs(event.rawY - downY) * 1.5f) {
+                    // Cancel the pressed child before taking over a horizontal swipe.
+                    val cancel = MotionEvent.obtain(event)
+                    cancel.action = MotionEvent.ACTION_CANCEL
+                    super.dispatchTouchEvent(cancel)
+                    cancel.recycle()
                     swiping = true
-                    drag(event)
                     parent.requestDisallowInterceptTouchEvent(true)
+                }
+                if (swiping) {
+                    translationX = dx.coerceIn(-width.toFloat(), 0f)
+                    alpha = (1f + translationX / width * .6f).coerceIn(.4f, 1f)
                     return true
                 }
-        }
-        return false
-    }
-
-    private fun drag(event: MotionEvent) {
-        translationX = (event.rawX - downX).coerceIn(-width.toFloat(), 0f)
-        alpha = (1f + translationX / width * .6f).coerceIn(.4f, 1f)
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (!swiping) return super.onTouchEvent(event)
-        when (event.actionMasked) {
-            MotionEvent.ACTION_MOVE -> {
-                drag(event)
             }
-            MotionEvent.ACTION_UP,
-            MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (swiping) {
+                swiping = false
                 parent.requestDisallowInterceptTouchEvent(false)
                 if (event.actionMasked == MotionEvent.ACTION_UP && translationX < -width * .35f)
                     remove()
                 else animate().translationX(0f).alpha(1f).setDuration(120).start()
-                swiping = false
+                return true
             }
         }
-        return true
+        return super.dispatchTouchEvent(event)
     }
 }
 
-class ReferenceSlider(context: Context, private val unit: Float) : SeekBar(context) {
+class ReferenceSlider @JvmOverloads constructor(context: Context, private val unit: Float = context.resources.displayMetrics.density) : SeekBar(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     init {
@@ -104,7 +110,7 @@ class ReferenceSlider(context: Context, private val unit: Float) : SeekBar(conte
     }
 }
 
-class ReferenceToggle(context: Context, private val unit: Float) : View(context) {
+class ReferenceToggle @JvmOverloads constructor(context: Context, private val unit: Float = context.resources.displayMetrics.density) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     var changed: (Boolean) -> Unit = {}
     var checked = false

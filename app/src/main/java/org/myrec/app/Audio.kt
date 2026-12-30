@@ -221,9 +221,12 @@ class AudioCache(internal val root: File, private val mp3Packets: Int = 32) {
             // Older extractors express the edit as decoder delay; newer ones
             // shift packet timestamps. Apply only one of these trimming paths.
             // The encoder timing probe deliberately keeps the raw coded prefix.
+            // The extractor already used these gapless keys on Android 9 and 10.
+            val delayKey = if (android.os.Build.VERSION.SDK_INT >= 30) MediaFormat.KEY_ENCODER_DELAY else "encoder-delay"
+            val paddingKey = if (android.os.Build.VERSION.SDK_INT >= 30) MediaFormat.KEY_ENCODER_PADDING else "encoder-padding"
             if (rawClock || extractor.sampleTime < 0) {
-                format.setInteger(MediaFormat.KEY_ENCODER_DELAY, 0)
-                format.setInteger(MediaFormat.KEY_ENCODER_PADDING, 0)
+                format.setInteger(delayKey, 0)
+                format.setInteger(paddingKey, 0)
             }
             val shifted = offset>0 && extractor.sampleTime>=((offset-.05)*1e6).toLong() && extractor.sampleTime>0
             val delay = if (shifted) 0.0 else offset
@@ -232,11 +235,11 @@ class AudioCache(internal val root: File, private val mp3Packets: Int = 32) {
             // timestamp. Count decoded samples instead. StereoPcm skips the prefix.
             if (seek > 0 && mime != MediaFormat.MIMETYPE_AUDIO_MPEG) {
                 extractor.seekTo((seek*1_000_000).toLong(), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                if (extractor.sampleTime > 0) format.setInteger(MediaFormat.KEY_ENCODER_DELAY,0)
+                if (extractor.sampleTime > 0) format.setInteger(delayKey,0)
             }
             // Some AAC decoders discard the priming samples but timestamp the
             // first PCM buffer several coded packets into the stream.
-            val trimmedAtStart = extractor.sampleTime==0L && format.integer(MediaFormat.KEY_ENCODER_DELAY)>0
+            val trimmedAtStart = extractor.sampleTime==0L && format.integer(delayKey)>0
             codec = MediaCodec.createDecoderByType(mime)
             val packets = if (mime == MediaFormat.MIMETYPE_AUDIO_MPEG && !rawClock &&
                 extractor.sampleTime == 0L && codec.supportsMultipleFrames(mime)) mp3Packets else 1

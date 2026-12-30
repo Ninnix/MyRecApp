@@ -255,23 +255,25 @@ class TitleInspector(private val ui: InspectorUi, private val fx: Effect, privat
         fun trim(start: Boolean) {
             val initial = if (start) fx.from else fx.to
             ui.slider(parent, if (start) "Start" else "End", initial.toFloat(), 0f, length.toFloat(),
-                format = { timeLabel(base + it) }) { value ->
+                format = { timeLabel(base + it) }, finished = { parent.post { rebuild() } }) { value ->
                 if (start) fx.from = min(value.toDouble(), fx.to - frame).coerceAtLeast(0.0)
                 else fx.to = max(value.toDouble(), fx.from + frame).coerceAtMost(length)
                 change()
-            }.setOnTouchListener { _, event -> if (event.actionMasked == MotionEvent.ACTION_UP) parent.post { rebuild() }; false }
+            }
         }
         trim(true); trim(false)
     }
     private fun specimen(design: Effect): View = object : View(a) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val destination = RectF()
         override fun onDraw(canvas: Canvas) {
             if (width <= 0 || height <= 0) return
             design.values["text"] = (fx.values["text"]?.takeIf { it.isNotEmpty() } ?: "Your title").take(48)
             val image = TitleStyle.raster(a, design, 36f, 360)
             val fit = min(1f, min(width / image.width.toFloat(), height / image.height.toFloat()))
             val w = image.width * fit; val h = image.height * fit
-            canvas.drawBitmap(image, null, RectF((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2), paint)
+            destination.set((width - w) / 2, (height - h) / 2, (width + w) / 2, (height + h) / 2)
+            canvas.drawBitmap(image, null, destination, paint)
             image.recycle()
         }
     }.also { specimens.add(it) }

@@ -44,7 +44,7 @@ object RecoveredProject {
                 budget = Math.addExact(budget,it.length())
             }
         }
-        check(budget <= store.media.usableSpace) { "Not enough space for a separate recovered project" }
+        check(budget <= store.media.availableMediaBytes) { "Not enough space for a separate recovered project" }
         check(!working.exists() && !destination.exists() && working.mkdir()) { "Cannot prepare the recovered project" }
         val marker = File(working,".myrec-copy")
         FileOutputStream(marker).use { it.write(project.id.toByteArray()); it.fd.sync() }

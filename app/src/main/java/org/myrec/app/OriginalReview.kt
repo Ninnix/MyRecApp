@@ -55,7 +55,7 @@ class OriginalReview(private val a: MainActivity, private val source: Clip, priv
         ui.gap(body)
         ui.add(body,ui.action("Save original to Files","Export") { a.saveDocument(File(source.path),OriginalMedia.type(File(source.path))) },46f)
         player.setOnPreparedListener { player.seekTo((start*1000).toInt()) }
-        player.setOnErrorListener { _,_,_ -> message.text = "Cannot play this original. You can save its unchanged file."; true }
+        player.setOnErrorListener { _,_,_ -> message.setText(R.string.original_playback_error); true }
         player.setVideoPath(source.path)
         setOnDismissListener { player.stopPlayback(); onClosed?.invoke() }
     }

@@ -159,10 +159,18 @@ fun main() {
         check(CameraOrientation.correction(270, 0) == 90)
         check(CameraOrientation.correction(0, 270) == 270)
     }
+    test("numeric inspector fields retain small values without exponents") {
+        for (value in listOf(0f, .0000012f, -.75f, 2300f, 12345678f)) {
+            val text = value.inputText()
+            check('E' !in text && text.toFloat() == value)
+        }
+    }
     test("microphone locations have distinct labels and durable priority keys") {
         val bottom = MicrophoneInput(24, 15, "Example phone", "bottom")
         val rear = MicrophoneInput(25, 15, "Example phone", "back")
         check(bottom.usable && rear.usable)
+        val headset = MicrophoneInput(26, 26, "Headset", "")
+        check(headset.usable && headset.label == "Headset · Bluetooth")
         check(bottom.label == "Phone · Bottom mic" && rear.label == "Phone · Rear mic")
         check(bottom.key != rear.key && bottom.key == bottom.copy(id = 200).key)
         check(!MicrophoneInput(28, 28, "Example phone", "").usable)

@@ -22,7 +22,8 @@ import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.*
 
-@SuppressLint("MissingPermission")
+// Camera sessions are created by the activity with a project store and recording callbacks.
+@SuppressLint("MissingPermission", "ViewConstructor")
 class Capture internal constructor(
     private val activity: MainActivity,
     private val store: ProjectStore,
@@ -1418,7 +1419,7 @@ class Capture internal constructor(
             !pendingStart && microphone.running && microphone.readings.arriving(now) &&
             prefs.getBoolean("protectRecordingAudio",false)) return
         val inCall = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE ||
-            mode == AudioManager.MODE_CALL_SCREENING
+            (Build.VERSION.SDK_INT >= 30 && mode == AudioManager.MODE_CALL_SCREENING)
         if (inCall == callOwnsAudio) return
         callOwnsAudio = inCall
         if (inCall) {
@@ -1582,20 +1583,31 @@ class Capture internal constructor(
                     gravity = Gravity.CENTER; contentDescription = tone; isSelected = tone == lightTone; isFocusable = true
                     val swatch = object : View(activity) {
                         private val pen = Paint(Paint.ANTI_ALIAS_FLAG)
+                        private val mark = Path()
+                        private var ring: SweepGradient? = null
+                        private var r = 0f
+                        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                            val x = w / 2f; val y = h / 2f
+                            r = min(w, h) / 2f - u.px(2f)
+                            if (tone == "Custom") ring = SweepGradient(x, y, intArrayOf(Color.RED,
+                                Color.YELLOW, Color.GREEN, Color.CYAN, Color.BLUE, Color.MAGENTA, Color.RED), null)
+                            mark.rewind()
+                            mark.moveTo(x - r * .42f, y)
+                            mark.lineTo(x - r * .1f, y + r * .3f)
+                            mark.lineTo(x + r * .48f, y - r * .34f)
+                        }
                         override fun onDraw(canvas: Canvas) {
-                            val r = min(width, height) / 2f - u.px(2f)
                             val x = width / 2f; val y = height / 2f
                             pen.shader = null; pen.style = Paint.Style.FILL; pen.color = lightColor(tone)
                             canvas.drawCircle(x, y, r, pen)
                             if (tone == "Custom") {
                                 pen.style = Paint.Style.STROKE; pen.strokeWidth = u.px(3f).toFloat()
-                                pen.shader = SweepGradient(x, y, intArrayOf(Color.RED, Color.YELLOW, Color.GREEN, Color.CYAN, Color.BLUE, Color.MAGENTA, Color.RED), null)
+                                pen.shader = ring
                                 canvas.drawCircle(x, y, r, pen); pen.shader = null
                             }
                             if (tone == lightTone) {
                                 pen.style = Paint.Style.STROKE; pen.strokeWidth = u.px(2f).toFloat()
                                 pen.color = if (tone == "Custom") Color.BLACK else Color.rgb(20, 20, 20)
-                                val mark = Path().apply { moveTo(x - r * .42f, y); lineTo(x - r * .1f, y + r * .3f); lineTo(x + r * .48f, y - r * .34f) }
                                 canvas.drawPath(mark, pen)
                             }
                         }
@@ -1628,7 +1640,7 @@ class Capture internal constructor(
                 thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(view: SeekBar, value: Int, user: Boolean) {
-                        if (user) { setFrontLight(opacity = value / 20f); percent.text = "${value * 5}%" }
+                        if (user) { setFrontLight(opacity = value / 20f); percent.text = activity.getString(R.string.percent, value * 5) }
                     }
                     override fun onStartTrackingTouch(view: SeekBar) {}
                     override fun onStopTrackingTouch(view: SeekBar) {}
@@ -1639,7 +1651,7 @@ class Capture internal constructor(
         }
         render()
         popup.setOnDismissListener { if (lightPopup === popup) lightPopup = null }
-        popup.showAtLocation(this, Gravity.TOP or if (landscape) Gravity.LEFT else Gravity.RIGHT, u.px(6f), u.px(if (landscape) 12f else 42f))
+        popup.showAtLocation(this, Gravity.TOP or if (landscape) Gravity.START else Gravity.END, u.px(6f), u.px(if (landscape) 12f else 42f))
     }
 
     internal fun insetBounds(): RectF? =
@@ -2492,7 +2504,17 @@ class Capture internal constructor(
         row.addView(u.text("Done",11f,Color.CYAN).apply { gravity=Gravity.CENTER; contentDescription="Max angle done"; setOnClickListener { horizonPopup?.dismiss() } },LinearLayout.LayoutParams(u.px(48f),u.px(44f)))
         u.add(body,row)
         val status=u.text("",9f,Color.LTGRAY)
-        fun refresh() { value.text="%.1f°".format(horizonDegrees); status.text="%.2f× framing".format(HorizonFraming.scale(horizonDegrees,videoSize.width.toDouble(),videoSize.height.toDouble()))+when { !horizonUsesRear -> " · Applies to the rear camera"; horizonEnabled -> ""; previewHorizonAngle -> " · Preview only"; else -> " · Level horizon is off" } }
+        fun refresh() {
+            value.text = activity.getString(R.string.angle, horizonDegrees)
+            val label = when {
+                !horizonUsesRear -> R.string.horizon_rear
+                horizonEnabled -> R.string.horizon_framing
+                previewHorizonAngle -> R.string.horizon_preview
+                else -> R.string.horizon_disabled
+            }
+            status.text = activity.getString(label, HorizonFraming.scale(horizonDegrees,
+                videoSize.width.toDouble(), videoSize.height.toDouble()))
+        }
         u.toggle(body,"Level horizon",horizonEnabled) { enabled ->
             previewHorizonAngle=false; setHorizonEnabled(enabled); refresh()
         }
@@ -2565,7 +2587,7 @@ class Capture internal constructor(
             max=600; progressBackgroundTintList=android.content.res.ColorStateList.valueOf(Color.DKGRAY)
             contentDescription="Microphone level"
         }.also { signal.addView(it,LinearLayout.LayoutParams(0,u.px(6f),1f).apply { rightMargin=u.px(10f) }) }
-        signalReadout=u.text("No signal",10f).apply { gravity=Gravity.RIGHT or Gravity.CENTER_VERTICAL }
+        signalReadout=u.text("No signal",10f).apply { gravity=Gravity.END or Gravity.CENTER_VERTICAL }
             .also { signal.addView(it,LinearLayout.LayoutParams(u.px(75f),u.px(30f))) }
         u.add(body,signal)
         routeReadout=u.text(micName()+"  ›",11f,Panels.RED).apply {
@@ -2594,7 +2616,7 @@ class Capture internal constructor(
     private fun updateRecordingAudioControls(now: Long) {
         val clipping=microphone.readings.clipping(now)
         val gain=microphone.gain.db
-        gainReadout?.text="%+.1f dB".format(gain)
+        gainReadout?.text = activity.getString(R.string.gain_db, gain)
         gainReadout?.setTextColor(if (clipping) Panels.RED else Color.WHITE)
         gainSlider?.let {
             it.isEnabled=microphone.actual!=null
@@ -2607,7 +2629,7 @@ class Capture internal constructor(
         }
         signalReadout?.text=if (clipping) "Clipping" else if (microphone.readings.arriving(now)) "%.0f dBFS".format(microphone.readings.peakDB) else "No signal"
         signalReadout?.setTextColor(if (clipping) Panels.RED else Color.LTGRAY)
-        routeReadout?.text=micName()+"  ›"
+        routeReadout?.text = activity.getString(R.string.mic_route, micName())
     }
 
     private fun microphones() {
@@ -2830,7 +2852,7 @@ class Capture internal constructor(
             }, 34f)
         }
         render()
-        popup.showAtLocation(this, if (landscape) Gravity.RIGHT or Gravity.CENTER_VERTICAL else Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, if (landscape) u.px(6f) else 0, u.px(6f))
+        popup.showAtLocation(this, if (landscape) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL, if (landscape) u.px(6f) else 0, u.px(6f))
         val refresh = object : Runnable {
             override fun run() {
                 if (!popup.isShowing) return
@@ -2859,7 +2881,7 @@ class Capture internal constructor(
         }
         u.add(body,u.text("Audio",10f,Color.LTGRAY,true))
         val playback = Switch(activity).apply {
-            text = "Allow audio playback"
+            setText(R.string.allow_audio_playback)
             setTextColor(Color.WHITE)
             isEnabled = !recording
             isChecked = allowPlayback
@@ -2911,7 +2933,7 @@ class Capture internal constructor(
         },36f)
         u.add(body,guide)
         u.add(body,Switch(activity).apply {
-            text="Protect recording audio"
+            setText(R.string.protect_recording_audio)
             setTextColor(Color.WHITE)
             isEnabled=!recording
             isChecked=prefs.getBoolean("protectRecordingAudio",false)
@@ -3492,6 +3514,9 @@ class Capture internal constructor(
         }
         private val destinations = mapOf("projects" to "Projects", "edit" to "Edit video")
         private val lightPath = Path()
+        private val box = FrameRects()
+        private val timerGlyph = Glyph(activity, "Timer", Color.WHITE).apply { layout(0, 0, 11, 11) }
+        private val arrows = Glyph(activity, "Chevrons", Color.WHITE).apply { layout(0, 0, 8, 12) }
         private val hits = mutableListOf<Pair<RectF, String>>()
         private var s = 1f
         private var w = 640f
@@ -3691,6 +3716,7 @@ class Capture internal constructor(
 
         override fun onDraw(c: Canvas) {
             super.onDraw(c)
+            box.begin()
             s = if (width > height) height / 294f else width / 294f
             w = width / s
             h = height / s
@@ -3712,7 +3738,7 @@ class Capture internal constructor(
                 c.translate(texture.left + texture.width / 2f, texture.top + texture.height / 2f)
                 c.rotate(angle.toFloat())
                 paint.alpha = 255
-                c.drawBitmap(it.frame, null, RectF(-fw, -fh, fw, fh), paint)
+                c.drawBitmap(it.frame, null, box(-fw, -fh, fw, fh), paint)
                 c.restore()
             } ?: liveFrame?.let {
                 paint.alpha=255
@@ -3720,7 +3746,7 @@ class Capture internal constructor(
                     it,
                     if (liveRecorded && texture.width>0 && texture.height>0)
                         CameraReadback.previewCrop(it.width,it.height,texture.width,texture.height) else null,
-                    RectF(
+                    box(
                         texture.left.toFloat(),
                         texture.top.toFloat(),
                         texture.right.toFloat(),
@@ -3777,12 +3803,12 @@ class Capture internal constructor(
             val portrait = h > w
             if (screenLight) {
                 val x = if (portrait) w - 25f else 25f
-                pill(c, RectF(x - 22, h - 47f, x + 22, h - 3f), "", "light")
+                pill(c, box(x - 22, h - 47f, x + 22, h - 3f), "", "light")
             }
             val top = if (portrait) max(36f, texture.top / s - 10f) else 14f
             pill(
                 c,
-                RectF(
+                box(
                     if (portrait) 12f else 64f,
                     top,
                     if (portrait) 74f else 208f,
@@ -3794,7 +3820,7 @@ class Capture internal constructor(
             val timer = activity.editor.project.duration + if (recording) elapsedSeconds() else 0.0
             pill(
                 c,
-                RectF(
+                box(
                     if (portrait) w / 2 - 61 else 220f,
                     top,
                     if (portrait) w / 2 + 61 else 360f,
@@ -3806,7 +3832,7 @@ class Capture internal constructor(
             )
             pill(
                 c,
-                RectF(
+                box(
                     if (portrait) 213f else 441f,
                     top,
                     if (portrait) 245f else 474f,
@@ -3818,7 +3844,7 @@ class Capture internal constructor(
             )
             pill(
                 c,
-                RectF(
+                box(
                     if (portrait) 251f else 478f,
                     top,
                     if (portrait) 283f else 511f,
@@ -3838,15 +3864,15 @@ class Capture internal constructor(
                 c.drawRoundRect(left,y,left+268,y+40,12f,12f,paint)
                 listOf("solo","pip","splitVertical","splitHorizontal","splitDiagonal","dualDone").forEachIndexed { i,id ->
                     val active=when (id) { "solo" -> dualLayout==SOLO_LAYOUT; "pip" -> dualLayout==0 || dualLayout==5; "splitVertical" -> dualLayout==1; "splitHorizontal" -> dualLayout==2; "splitDiagonal" -> dualLayout==3; else -> false }
-                    pill(c,RectF(left+2+i*44,y+2,left+44+i*44,y+38),when (id) { "dualDone" -> "Done"; "solo" -> "Solo"; else -> "" },id,if (active) Color.CYAN else Color.WHITE)
+                    pill(c,box(left+2+i*44,y+2,left+44+i*44,y+38),when (id) { "dualDone" -> "Done"; "solo" -> "Solo"; else -> "" },id,if (active) Color.CYAN else Color.WHITE)
                 }
                 if (dualLayout==0 || dualLayout==5) {
-                    pill(c,RectF(w/2-94,y+45,w/2-2,y+80),"Rectangle","rectPip",if (dualLayout==0) Color.CYAN else Color.WHITE)
-                    pill(c,RectF(w/2+2,y+45,w/2+94,y+80),"Circle","roundPip",if (dualLayout==5) Color.CYAN else Color.WHITE)
+                    pill(c,box(w/2-94,y+45,w/2-2,y+80),"Rectangle","rectPip",if (dualLayout==0) Color.CYAN else Color.WHITE)
+                    pill(c,box(w/2+2,y+45,w/2+94,y+80),"Circle","roundPip",if (dualLayout==5) Color.CYAN else Color.WHITE)
                 }
                 text(c,when (dualLayout) { SOLO_LAYOUT -> "First camera only · Both cameras stay active"; 0 -> "Drag to move · Pinch across to reshape"; 5 -> "Drag to move · Pinch to resize"; 3 -> "Flip diagonal · Two fingers to pan or zoom"; else -> "Drag divider to resize · Two fingers to pan or zoom" },w/2,y+if (dualLayout==0 || dualLayout==5) 96 else 56,8f,Color.WHITE,Paint.Align.CENTER)
                 if (dualLayout==0 || dualLayout==5) insetBounds()?.let { bounds ->
-                    val r=RectF(bounds.left/s,bounds.top/s,bounds.right/s,bounds.bottom/s)
+                    val r=box(bounds.left/s,bounds.top/s,bounds.right/s,bounds.bottom/s)
                     paint.color=Color.WHITE; paint.style=Paint.Style.STROKE; paint.strokeWidth=1f
                     if (dualLayout==5) c.drawOval(r,paint) else c.drawRect(r,paint)
                     if (dualLayout==0) {
@@ -3862,7 +3888,7 @@ class Capture internal constructor(
                     val state=composition?.controls ?: geometry
                     val x=texture.left/s+texture.width/s*(if (dualLayout==1) state.vertical.toFloat() else .5f)
                     val y=texture.top/s+texture.height/s*(if (dualLayout==2) state.horizontal.toFloat() else .5f)
-                    pill(c,RectF(x-16,y-16,x+16,y+16),if (dualLayout==3) "↻" else if (dualLayout==1) "↔" else "↕",if (dualLayout==3) "diagonalFlip" else "dualDivider")
+                    pill(c,box(x-16,y-16,x+16,y+16),if (dualLayout==3) "↻" else if (dualLayout==1) "↔" else "↕",if (dualLayout==3) "diagonalFlip" else "dualDivider")
                 }
             }
             val cx = if (portrait) w / 2 else 549f
@@ -3890,20 +3916,20 @@ class Capture internal constructor(
                 paint.style=Paint.Style.FILL
                 postInvalidateOnAnimation()
             }
-            hits.add(RectF(cx - 34, cy - 34, cx + 34, cy + 34) to "record")
+            hits.add(box(cx - 34, cy - 34, cx + 34, cy + 34) to "record")
             if (recording) {
-                val pause = if (portrait) RectF(cx - 100, cy - 16, cx - 64, cy + 16)
-                    else RectF(cx - 14, cy + 52, cx + 14, cy + 88)
-                val mark = if (portrait) RectF(cx + 64, cy - 16, cx + 100, cy + 16)
-                    else RectF(cx - 18, cy - 83, cx + 18, cy - 53)
+                val pause = if (portrait) box(cx - 100, cy - 16, cx - 64, cy + 16)
+                    else box(cx - 14, cy + 52, cx + 14, cy + 88)
+                val mark = if (portrait) box(cx + 64, cy - 16, cx + 100, cy + 16)
+                    else box(cx - 18, cy - 83, cx + 18, cy - 53)
                 pill(c, pause, "", "pause")
                 pill(c, mark, "", "mark")
             } else {
                 val y = min(cy, h - 24)
-                val projects = if (portrait) RectF(cx - 110, y - 22, cx - 54, y + 22)
-                    else RectF(cx - 28, cy + 48, cx + 28, cy + 92)
-                val edit = if (portrait) RectF(cx + 54, y - 22, cx + 110, y + 22)
-                    else RectF(cx - 28, cy - 90, cx + 28, cy - 46)
+                val projects = if (portrait) box(cx - 110, y - 22, cx - 54, y + 22)
+                    else box(cx - 28, cy + 48, cx + 28, cy + 92)
+                val edit = if (portrait) box(cx + 54, y - 22, cx + 110, y + 22)
+                    else box(cx - 28, cy - 90, cx + 28, cy - 46)
                 pill(c, projects, "", "projects")
                 pill(c, edit, "", "edit")
             }
@@ -3922,7 +3948,7 @@ class Capture internal constructor(
             }
             pill(
                 c,
-                RectF(
+                box(
                     if (twoCameras) if (portrait) 86f else 213f else if (portrait) 34f else 171f,
                     bottom,
                     if (twoCameras) if (portrait) 120f else 247f else if (portrait) 65f else 203f,
@@ -3933,7 +3959,7 @@ class Capture internal constructor(
             )
             pill(
                 c,
-                RectF(
+                box(
                     if (twoCameras) if (portrait) 126f else 253f else if (portrait) 73f else 208f,
                     bottom,
                     if (twoCameras) if (portrait) 207f else 334f else if (portrait) 153f else 286f,
@@ -3950,7 +3976,7 @@ class Capture internal constructor(
             if (!twoCameras) {
                 pill(
                     c,
-                    RectF(
+                    box(
                         if (portrait) 167f else 301f,
                         bottom,
                         if (portrait) 212f else 346f,
@@ -3962,7 +3988,7 @@ class Capture internal constructor(
                 )
                 pill(
                     c,
-                    RectF(
+                    box(
                         if (portrait) 223f else 358f,
                         bottom,
                         if (portrait) 257f else 391f,
@@ -3976,7 +4002,7 @@ class Capture internal constructor(
             if (!recording && !dualMenu)
                 pill(
                     c,
-                    RectF(
+                    box(
                         if (portrait) w / 2 - 64 else 216f,
                         bottom - (if (zoomMenu) 78 else 36),
                         if (portrait) w / 2 + 64 else 344f,
@@ -3991,10 +4017,6 @@ class Capture internal constructor(
                 val right = if (portrait) 264f else 394f
                 paint.color = Color.argb(120, 60, 59, 55)
                 c.drawRoundRect(left, y, right, y + 36, 18f, 18f, paint)
-                val timerGlyph =
-                    glyphs.getOrPut("Timer" to Color.WHITE) {
-                        Glyph(activity, "Timer", Color.WHITE).apply { layout(0, 0, 11, 11) }
-                    }
                 c.save()
                 c.translate(left + 19, y + 5)
                 timerGlyph.draw(c)
@@ -4008,15 +4030,11 @@ class Capture internal constructor(
                     Color.WHITE,
                     Paint.Align.CENTER,
                 )
-                val arrows =
-                    glyphs.getOrPut("Chevrons" to Color.WHITE) {
-                        Glyph(activity, "Chevrons", Color.WHITE).apply { layout(0, 0, 8, 12) }
-                    }
                 c.save()
                 c.translate(left + 44, y + 12)
                 arrows.draw(c)
                 c.restore()
-                hits.add(RectF(left, y, left + 54, y + 36) to "zoomTime")
+                hits.add(box(left, y, left + 54, y + 36) to "zoomTime")
                 val presets =
                     listOf(if (zoomRange.lower < 1f) zoomRange.lower else 1f, 1f, 2f, 3f, 5f, 6f)
                         .distinct()
@@ -4033,7 +4051,7 @@ class Capture internal constructor(
                         if (abs(zoom - z) < .05f) Color.YELLOW else Color.WHITE,
                         Paint.Align.CENTER,
                     )
-                    hits.add(RectF(x, y, x + cell, y + 36) to "z:$z")
+                    hits.add(box(x, y, x + cell, y + 36) to "z:$z")
                 }
             }
             if (focusLocked)

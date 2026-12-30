@@ -8,6 +8,9 @@ import android.view.*
 import android.widget.*
 import kotlin.math.*
 
+// Numeric input accepts a decimal point but no exponent.
+internal fun Float.inputText() = toBigDecimal().stripTrailingZeros().toPlainString()
+
 class InspectorUi(val a: MainActivity, var scale: Float) {
     fun px(value: Float) = (value * scale).roundToInt()
     fun shape(color: Int = Color.rgb(35, 35, 37), radius: Float = 8f, stroke: Int = Color.TRANSPARENT) = GradientDrawable().apply {
@@ -71,10 +74,11 @@ class InspectorUi(val a: MainActivity, var scale: Float) {
     }
     fun slider(parent: LinearLayout, title: String, initial: Float, low: Float, high: Float,
                format: (Float) -> String = { "%.0f%%".format(it * 100) }, enabled: Boolean = true,
-               reset: Float? = null, inline: Boolean = false, changed: (Float) -> Unit): SeekBar {
+               reset: Float? = null, inline: Boolean = false, finished: (() -> Unit)? = null,
+               changed: (Float) -> Unit): SeekBar {
         val line = row()
         val label = text(title, 10f)
-        val value = text(format(initial), 10f, if (reset == null) Color.WHITE else Panels.RED).apply { gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL }
+        val value = text(format(initial), 10f, if (reset == null) Color.WHITE else Panels.RED).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
         line.addView(label, LinearLayout.LayoutParams(0, px(30f), 1f)); line.addView(value, LinearLayout.LayoutParams(-2, px(30f)))
         val bar = ReferenceSlider(a, scale).apply {
             max = 1000; progress = ((initial - low) / (high - low) * max).roundToInt().coerceIn(0, max)
@@ -90,7 +94,7 @@ class InspectorUi(val a: MainActivity, var scale: Float) {
                 if (user) changed(n)
             }
             override fun onStartTrackingTouch(view: SeekBar) {}
-            override fun onStopTrackingTouch(view: SeekBar) {}
+            override fun onStopTrackingTouch(view: SeekBar) { finished?.invoke() }
         })
         if (inline) {
             line.removeAllViews()
@@ -103,13 +107,13 @@ class InspectorUi(val a: MainActivity, var scale: Float) {
         value.setOnClickListener {
             if (reset != null) { bar.progress = ((reset - low) / (high - low) * 1000).roundToInt(); changed(reset) }
             else number(title, low, high, low + bar.progress * (high - low) / 1000) { n ->
-                bar.progress = ((n - low) / (high - low) * 1000).roundToInt(); changed(n)
+                bar.progress = ((n - low) / (high - low) * 1000).roundToInt(); changed(n); finished?.invoke()
             }
         }
         return bar
     }
     fun number(title: String, low: Float, high: Float, initial: Float, changed: (Float) -> Unit) {
-        val entry = EditText(a).apply { setText(initial.toString()); setSelectAllOnFocus(true); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED }
+        val entry = EditText(a).apply { setText(initial.inputText()); setSelectAllOnFocus(true); inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED }
         EditorDialog(a, title, "Done", entry) { dialog ->
             val n = entry.text.toString().replace(',', '.').toFloatOrNull()
             if (n == null || !n.isFinite() || n !in low..high) dialog.invalid("Enter a value from $low to $high")
@@ -140,11 +144,11 @@ class InspectorUi(val a: MainActivity, var scale: Float) {
         val body = column().apply { setPadding(px(12f), px(6f), px(12f), px(10f)) }
         val channels = intArrayOf(Color.red(initial), Color.green(initial), Color.blue(initial), Color.alpha(initial))
         val sample = View(a).apply { setBackgroundColor(initial) }; add(body, sample, 30f)
-        val hex = EditText(a).apply { setText("#%08x".format(initial)); setTextColor(Color.WHITE); setSingleLine(); contentDescription = "Hex color" }
+        val hex = EditText(a).apply { setText(a.getString(R.string.color_argb, initial)); setTextColor(Color.WHITE); setSingleLine(); contentDescription = a.getString(R.string.hex_color) }
         add(body, hex, 40f)
         for ((i, name) in (if (allowAlpha) listOf("Red", "Green", "Blue", "Opacity") else listOf("Red", "Green", "Blue")).withIndex()) slider(body, name, channels[i] / 255f, 0f, 1f) { value ->
             channels[i] = (value * 255).roundToInt(); val color = Color.argb(channels[3], channels[0], channels[1], channels[2])
-            sample.setBackgroundColor(color); hex.setText("#%08x".format(color))
+            sample.setBackgroundColor(color); hex.setText(a.getString(R.string.color_argb, color))
         }
         EditorDialog(a, title, "Done", body, input = hex) { dialog ->
             val color = runCatching { Color.parseColor(hex.text.toString()) }.getOrNull()

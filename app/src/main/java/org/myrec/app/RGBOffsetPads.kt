@@ -9,6 +9,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import kotlin.math.*
 
+// The pads read and edit the active effect through the supplied callbacks.
+@android.annotation.SuppressLint("ViewConstructor")
 class RGBOffsetPads(context: Context, private val scale: Float,
     private val read: (String) -> Float, private val change: (String, Float, Float) -> Unit,
 ) : LinearLayout(context) {

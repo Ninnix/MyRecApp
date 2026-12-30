@@ -5,6 +5,8 @@ import android.graphics.*
 import android.view.*
 import kotlin.math.*
 
+// Each editor surface requires a live project and media index.
+@android.annotation.SuppressLint("ViewConstructor")
 class EditorView(
     context: Context,
     val editor: Editor,
@@ -132,10 +134,10 @@ class EditorView(
     }
     var showPaste = false
     var previousPosition: Double? = null
-    var previewBounds = RectF()
-        private set
-
-    private var timeline = RectF()
+    val previewBounds = RectF()
+    private val timeline = RectF()
+    private val box = FrameRects()
+    private val namePaint = android.text.TextPaint().apply { textSize = 10f }
     private var start = 0.0
     private var span = 10.0
     private var slots = emptyMap<String, List<TimelineSlot>>()
@@ -605,10 +607,10 @@ class EditorView(
             ox = safe.left/unit + ((width-safe.left-safe.right)/unit-294f)/2
             oy = safe.top/unit-40f
         }
-        previewBounds = when {
-            fullscreen -> RectF(-ox, -oy, width / unit - ox, height / unit - oy)
-            landscape -> RectF(46f, 0f, 309f, 127f)
-            else -> RectF(0f, 74f, 294f, 350f)
+        when {
+            fullscreen -> previewBounds.set(-ox, -oy, width / unit - ox, height / unit - oy)
+            landscape -> previewBounds.set(46f, 0f, 309f, 127f)
+            else -> previewBounds.set(0f, 74f, 294f, 350f)
         }
         val r = previewBounds
         val before = inspection.zoom
@@ -630,6 +632,7 @@ class EditorView(
         canvas.scale(unit, unit)
         canvas.translate(ox, oy)
         hits.clear()
+        box.begin()
         hitLabels.clear()
         if (fullscreen) {
             timeline.setEmpty()
@@ -643,22 +646,22 @@ class EditorView(
         }
         if (landscape) {
             drawPreview(canvas, previewBounds, surface != null)
-            rect(canvas, RectF(309f, 11f, 594f, 118f), Color.rgb(15, 15, 16))
-            transport(canvas, RectF(317f, 11f, 586f, 46f))
+            rect(canvas, box(309f, 11f, 594f, 118f), Color.rgb(15, 15, 16))
+            transport(canvas, box(317f, 11f, 586f, 46f))
             controls(canvas, 318f, 47f, 268f)
-            timeline = RectF(46f, 127f, 594f, 236f)
+            timeline.set(46f, 127f, 594f, 236f)
         } else {
             text(canvas, "‹", 12f, 66f, 23f)
-            hit(RectF(0f, 40f, 34f, 80f), "projects")
+            hit(box(0f, 40f, 34f, 80f), "projects")
             val name = if (remoteEditingConnected) android.text.TextUtils.ellipsize(editor.project.name,
-                android.text.TextPaint().apply { textSize = 10f }, 151f, android.text.TextUtils.TruncateAt.END).toString()
+                namePaint, 151f, android.text.TextUtils.TruncateAt.END).toString()
                 else editor.project.name
             text(canvas, name, 38f, 64f, 10f)
             drawPreview(canvas, previewBounds, surface != null)
-            rect(canvas, RectF(0f, 350f, 294f, 383f), Color.rgb(15, 15, 16))
-            transport(canvas, RectF(8f, 350f, 286f, 383f))
+            rect(canvas, box(0f, 350f, 294f, 383f), Color.rgb(15, 15, 16))
+            transport(canvas, box(8f, 350f, 286f, 383f))
             controls(canvas, 8f, 536f, 278f)
-            timeline = RectF(36f, 383f, 294f, 492f)
+            timeline.set(36f, 383f, 294f, 492f)
         }
         val addX = timeline.left - 18f
         val addY = timeline.top + 52f
@@ -670,7 +673,7 @@ class EditorView(
         p.strokeWidth = .8f
         canvas.drawCircle(addX, addY, 9f, p)
         icon(canvas, "add", addX, addY, 9f)
-        if (!moving) hit(RectF(addX - 14, addY - 18, addX + 14, addY + 18), "addMedia")
+        if (!moving) hit(box(addX - 14, addY - 18, addX + 14, addY + 18), "addMedia")
         drawTimeline(canvas)
         val fxY = timeline.bottom + 22f
         val hasChips = drawSelection(canvas, fxY)
@@ -686,13 +689,13 @@ class EditorView(
         }
         if (landscape) {
             icon(canvas, "back", 60f, 16f, 10f)
-            hit(RectF(46f, 0f, 80f, 32f), "projects")
+            hit(box(46f, 0f, 80f, 32f), "projects")
         }
         val fullX = if (landscape) 286f else 272f
         val fullY = if (landscape) 14f else 96f
         icon(canvas, "fullscreen", fullX, fullY, 13.5f)
-        hit(RectF(fullX - 17, fullY - 17, fullX + 17, fullY + 17), "fullscreen")
-        remoteEditingBadge(canvas, if (landscape) RectF(83f, 4f, 173f, 33f) else RectF(195f, 44f, 289f, 74f))
+        hit(box(fullX - 17, fullY - 17, fullX + 17, fullY + 17), "fullscreen")
+        remoteEditingBadge(canvas, if (landscape) box(83f, 4f, 173f, 33f) else box(195f, 44f, 289f, 74f))
         gainDraft?.takeIf { it.clips.isNotEmpty() }?.let { draft ->
             val level = draft.clips.first().volumeDb
             val mixed = draft.clips.any { it.volumeDb != level }

@@ -43,7 +43,7 @@ class CaptureRecorder internal constructor(
                     setInteger(MediaFormat.KEY_BIT_RATE,limits?.clamp(rate) ?: rate)
                     setInteger(MediaFormat.KEY_FRAME_RATE,fps)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1)
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES,0)
+                    if (android.os.Build.VERSION.SDK_INT >= 29) setInteger(MediaFormat.KEY_MAX_B_FRAMES,0)
                 }
                 video.configure(format,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE)
                 surface=video.createInputSurface()

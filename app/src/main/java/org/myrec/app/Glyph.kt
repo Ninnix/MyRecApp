@@ -4,8 +4,16 @@ import android.content.Context
 import android.graphics.*
 import android.view.View
 
+// Icon names and tints come from the tool that creates the view.
+@android.annotation.SuppressLint("ViewConstructor")
 class Glyph(context: Context, private val kind: String, private var tint: Int) : View(context) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val stroke = Path()
+    private val dashes = when (kind) {
+        "Follow face" -> DashPathEffect(floatArrayOf(2f, 2f), 0f)
+        "Outline" -> DashPathEffect(floatArrayOf(3f, 2f), 0f)
+        else -> null
+    }
 
     fun setTint(color: Int) { tint=color;invalidate() }
 
@@ -20,7 +28,7 @@ class Glyph(context: Context, private val kind: String, private var tint: Int) :
         p.strokeCap = Paint.Cap.ROUND
         p.strokeJoin = Paint.Join.ROUND
         fun path(vararg xy: Float) {
-            val q = Path()
+            val q = stroke.apply { rewind() }
             q.moveTo(xy[0], xy[1])
             for (i in 2 until xy.size step 2) q.lineTo(xy[i], xy[i + 1])
             c.drawPath(q, p)
@@ -31,7 +39,7 @@ class Glyph(context: Context, private val kind: String, private var tint: Int) :
                 path(-5f,-7f,-5f,-5f); path(5f,5f,5f,7f)
             }
             "Follow face" -> {
-                p.pathEffect=DashPathEffect(floatArrayOf(2f,2f),0f); c.drawRoundRect(-8f,-8f,8f,8f,3f,3f,p); p.pathEffect=null
+                p.pathEffect=dashes; c.drawRoundRect(-8f,-8f,8f,8f,3f,3f,p); p.pathEffect=null
                 c.drawOval(-4f,-5f,4f,5f,p); c.drawPoint(-1.5f,-1f,p); c.drawPoint(1.5f,-1f,p)
                 c.drawArc(-2f,0f,2f,3f,0f,180f,false,p)
             }
@@ -46,14 +54,14 @@ class Glyph(context: Context, private val kind: String, private var tint: Int) :
                 path(4f, 7f, 1f, 3f, 3f, 1f)
             }
             "Outline" -> {
-                p.pathEffect = DashPathEffect(floatArrayOf(3f, 2f), 0f); c.drawCircle(0f, 0f, 7f, p); p.pathEffect = null
+                p.pathEffect = dashes; c.drawCircle(0f, 0f, 7f, p); p.pathEffect = null
             }
             "Shadow" -> { c.drawCircle(0f, 0f, 7f, p); p.style = Paint.Style.FILL; c.drawArc(-7f, -7f, 7f, 7f, -90f, 180f, true, p) }
             "Text background" -> { p.style = Paint.Style.FILL; c.drawRoundRect(-8f, -6f, 8f, 6f, 1f, 1f, p) }
             "Motion" -> { path(-8f, 0f, 6f, 0f, 1f, -5f); path(6f, 0f, 1f, 5f); path(8f, -6f, 8f, 6f) }
             "Duration" -> { c.drawCircle(0f, 0f, 7f, p); path(0f, -5f, 0f, 0f, -4f, 0f) }
             "Star", "Star filled" -> {
-                val star = Path()
+                val star = stroke.apply { rewind() }
                 for (i in 0..9) {
                     val angle = Math.toRadians(-90.0 + i * 36)
                     val r = if (i % 2 == 0) 8f else 3.3f
@@ -285,7 +293,8 @@ class Glyph(context: Context, private val kind: String, private var tint: Int) :
             "Camera",
             "Camera flip" -> {
                 val body =
-                    Path().apply {
+                    stroke.apply {
+                        rewind()
                         moveTo(-7.5f, -4f)
                         lineTo(-3f, -4f)
                         lineTo(-2f, -6f)
@@ -327,7 +336,8 @@ class Glyph(context: Context, private val kind: String, private var tint: Int) :
             }
             "Color & style" -> {
                 val outline =
-                    Path().apply {
+                    stroke.apply {
+                        rewind()
                         moveTo(7f, -3f)
                         cubicTo(7f, -9f, -7f, -9f, -8f, -1f)
                         cubicTo(-9f, 6f, -1f, 9f, 1f, 5f)
@@ -444,7 +454,8 @@ class Glyph(context: Context, private val kind: String, private var tint: Int) :
             }
             "Auto captions",
             "Subtitles" -> {
-                val bubble=Path().apply {
+                val bubble=stroke.apply {
+                    rewind()
                     moveTo(-6f,-7f);lineTo(6f,-7f);quadTo(8f,-7f,8f,-5f)
                     lineTo(8f,3f);quadTo(8f,5f,6f,5f);lineTo(-2f,5f)
                     lineTo(-6f,8f);lineTo(-6f,5f);quadTo(-8f,5f,-8f,3f)

@@ -375,7 +375,7 @@ class Panels(private val a: MainActivity) {
         val r = row()
         val l = text(name, 9f, Color.WHITE)
         val v = text(format(value), 8f, MUTED)
-        v.gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+        v.gravity = Gravity.END or Gravity.CENTER_VERTICAL
         fun position(value: Float) =
             if (logarithmic) ln(value / lo) / ln(hi / lo) else (value - lo) / (hi - lo)
         fun value(position: Float) =
@@ -409,7 +409,7 @@ class Panels(private val a: MainActivity) {
                         android.text.InputType.TYPE_CLASS_NUMBER or
                             android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or
                             android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
-                    setText(value(bar.progress / 1000f).toString())
+                    setText(value(bar.progress / 1000f).inputText())
                     setSelectAllOnFocus(true)
                 }
             EditorDialog(a, name.ifEmpty { "Value" }, "Done", input) { dialog ->
@@ -637,7 +637,7 @@ class Panels(private val a: MainActivity) {
             }
         panel = root
         a.editorView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        if (android.os.Build.VERSION.SDK_INT >= 28) root.accessibilityPaneTitle = name
+        root.accessibilityPaneTitle = name
         val height =
             if (captureSheet) captureHeight(h) else if (tools && !landscape) h - px(46f) else h
         if ((tools && !landscape) || captureSheet) {
@@ -695,9 +695,9 @@ class Panels(private val a: MainActivity) {
             FrameLayout.LayoutParams(
                     px(if (captureSheet) 34f else if (plain) 68f else 60f),
                     px(30f),
-                    Gravity.LEFT or Gravity.CENTER_VERTICAL,
+                    Gravity.START or Gravity.CENTER_VERTICAL,
                 )
-                .apply { leftMargin = px(if (landscape) if (plain) 42f else 28f else 10f) },
+                .apply { marginStart = px(if (landscape) if (plain) 42f else 28f else 10f) },
         )
         cancel.setOnClickListener {
             if (captureSheet) {
@@ -729,8 +729,8 @@ class Panels(private val a: MainActivity) {
                 }
         headerDone = done
         val dlp =
-            FrameLayout.LayoutParams(px(55f), px(28f), Gravity.RIGHT or Gravity.CENTER_VERTICAL)
-        dlp.rightMargin = px(if (landscape) if (tools) 28f else if (plain) 48f else 28f else 10f)
+            FrameLayout.LayoutParams(px(55f), px(28f), Gravity.END or Gravity.CENTER_VERTICAL)
+        dlp.marginEnd = px(if (landscape) if (tools) 28f else if (plain) 48f else 28f else 10f)
         header.addView(done, dlp)
         done.setOnClickListener {
             if (apply == null) close()
@@ -975,7 +975,7 @@ class Panels(private val a: MainActivity) {
             r.setPadding(px(10f), 0, px(10f), 0)
             r.addView(time, LinearLayout.LayoutParams(px(40f), px(32f)))
             r.addView(seek, LinearLayout.LayoutParams(0, px(32f), 1f))
-            endTime = text(timeLabel(length), 8f, MUTED).apply { gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL }
+            endTime = text(timeLabel(length), 8f, MUTED).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
             r.addView(endTime, LinearLayout.LayoutParams(px(40f), px(32f)))
             add(left, r, 34f)
         } else if (title == "Crop") {
@@ -1018,7 +1018,7 @@ class Panels(private val a: MainActivity) {
                     val index = active()
                     back.isEnabled = index > 0
                     next.isEnabled = index < clips.lastIndex
-                    count.text = "${index + 1}/${clips.size}"
+                    count.text = a.getString(R.string.clip_index, index + 1, clips.size)
                 }
             }
             modeTabs.forEachIndexed { i, tab -> tab.setOnClickListener {
@@ -1034,14 +1034,14 @@ class Panels(private val a: MainActivity) {
             val line = row().apply { setPadding(px(10f), 0, px(10f), 0) }
             line.addView(time, LinearLayout.LayoutParams(px(46f), px(28f)))
             line.addView(seek, LinearLayout.LayoutParams(0, px(28f), 1f))
-            endTime = text(timeLabel(length), 7f, MUTED).apply { gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL }
+            endTime = text(timeLabel(length), 7f, MUTED).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
             line.addView(endTime, LinearLayout.LayoutParams(px(46f), px(28f)))
             add(left, line, 28f)
         } else if (horizontal && title != "Volume" && title != "Enhance audio") {
             if (title == "Text") {
                 val end =
                     text(timeLabel(length), 7f, MUTED).apply {
-                        gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+                        gravity = Gravity.END or Gravity.CENTER_VERTICAL
                     }
                 endTime = end
                 r.setPadding(px(10f), 0, px(10f), 0)
@@ -1053,7 +1053,7 @@ class Panels(private val a: MainActivity) {
                 play.gravity = Gravity.CENTER
                 r.addView(play, LinearLayout.LayoutParams(px(38f), px(30f)))
                 r.addView(seek, LinearLayout.LayoutParams(0, px(30f), 1f))
-                time.gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+                time.gravity = Gravity.END or Gravity.CENTER_VERTICAL
                 r.addView(time, LinearLayout.LayoutParams(px(87f), px(30f)))
             }
             add(left, r, 38f)
@@ -1430,7 +1430,7 @@ class Panels(private val a: MainActivity) {
             add(
                 content,
                 pill("Privacy policy", Color.TRANSPARENT, RED) { privacy() }
-                    .apply { gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL },
+                    .apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL },
                 30f,
             )
             space(content, 15f)
@@ -1671,7 +1671,7 @@ class Panels(private val a: MainActivity) {
                     ) {
                         projects(true)
                     }
-                    .apply { gravity = Gravity.LEFT or Gravity.CENTER_VERTICAL },
+                    .apply { gravity = Gravity.START or Gravity.CENTER_VERTICAL },
                 38f,
             )
         }
@@ -1939,7 +1939,7 @@ class Panels(private val a: MainActivity) {
                 meter.progress = (work.level * 1000).toInt()
                 meter.alpha = if (work.recording) 1f else 0f
                 val recordTitle = if (work.recording) "Stop" else if (work.hasAudio) "Record more" else "Record"
-                recordText.text = "${if (work.recording) "■" else "●"}  $recordTitle"
+                recordText.text = a.getString(R.string.record_action, if (work.recording) "■" else "●", recordTitle)
                 record.contentDescription = recordTitle
                 playText.text = if (work.playing) "■  Stop" else "▶  Play"
                 play.contentDescription = if (work.playing) "Stop playback" else "Play"
@@ -2254,7 +2254,7 @@ class Panels(private val a: MainActivity) {
             fun updateHold() {
                 val value = fx.motion ?: return
                 val release = if (value.timing.curve == EffectCurve.RiseHoldReturn) value.timing.release else 0.0
-                hold.text = "Hold B for ${seconds(max(0.0, value.duration - value.timing.rise - release).toFloat())}"
+                hold.text = a.getString(R.string.hold_b, seconds(max(0.0, value.duration - value.timing.rise - release).toFloat()))
             }
             slider(parent, "Rise time", motion.timing.rise.toFloat().coerceAtMost(motion.duration.toFloat()),
                 0f, motion.duration.toFloat(), format = ::seconds) { value ->
@@ -2447,7 +2447,7 @@ class Panels(private val a: MainActivity) {
                     else prior.start..max(time, prior.start + frame)
                 a.playback.pause()
                 editor.cursor = if (start) previewSpan!!.start else max(previewSpan!!.start, previewSpan!!.endInclusive - frame)
-                scopeHeader?.text = "${timeLabel(previewSpan!!.start)}–${timeLabel(previewSpan!!.endInclusive)}"
+                scopeHeader?.text = a.getString(R.string.time_range, timeLabel(previewSpan!!.start), timeLabel(previewSpan!!.endInclusive))
                 renderDraft()
             }
         }
@@ -2669,7 +2669,7 @@ class Panels(private val a: MainActivity) {
                             fx.number("x", .5f).toDouble(), fx.number("y", .5f).toDouble(), fx.number("zoom", 1f).toDouble(), angle)
                         val (footprintWidth, footprintHeight) = ArchiveGeometry.cropFootprint(area, angle)
                         val w = area.width.roundToInt(); val h = area.height.roundToInt()
-                        dimensions.text = "$w × $h px"
+                        dimensions.text = a.getString(R.string.crop_size, w, h)
                         dimensions.contentDescription = "Source area $w by $h pixels"
                         fun update(bar: SeekBar?, extent: Double, center: Double): ClosedFloatingPointRange<Double> {
                             val half = (extent / 2).coerceIn(0.0, .5)
@@ -2700,11 +2700,11 @@ class Panels(private val a: MainActivity) {
                     val apply = headerDone
                     val header = apply?.parent as? FrameLayout
                     if (header != null && header.findViewWithTag<View>("removeCrop") == null) {
-                        val margin = (apply.layoutParams as FrameLayout.LayoutParams).rightMargin
+                        val margin = (apply.layoutParams as FrameLayout.LayoutParams).marginEnd
                         header.addView(ui.icon("Remove crop", "Delete") { editor.removeEffect(replace); close() }.apply {
                             tag = "removeCrop"
-                        }, FrameLayout.LayoutParams(px(31f), px(30f), Gravity.RIGHT or Gravity.CENTER_VERTICAL).apply {
-                            rightMargin = margin + px(55f)
+                        }, FrameLayout.LayoutParams(px(31f), px(30f), Gravity.END or Gravity.CENTER_VERTICAL).apply {
+                            marginEnd = margin + px(55f)
                         })
                     }
                 }
@@ -2838,7 +2838,7 @@ class Panels(private val a: MainActivity) {
             line.addView(selected, LinearLayout.LayoutParams(0, px(35f), 1f))
             val layout =
                 text("▥ Layout", 10f, RED).apply {
-                    gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+                    gravity = Gravity.END or Gravity.CENTER_VERTICAL
                 }
             layout.setOnClickListener {
                 a.choose(
@@ -2926,11 +2926,11 @@ class Panels(private val a: MainActivity) {
         val labels = mutableListOf<TextView>()
         val bars = mutableListOf<SeekBar>()
         val duration =
-            text("", 7f, MUTED).apply { gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL }
+            text("", 7f, MUTED).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
         fun refresh() {
-            labels.getOrNull(0)?.text = "Start ${timeLabel(base + fx.from)}"
-            labels.getOrNull(1)?.text = "End ${timeLabel(base + fx.to)}"
-            duration.text = "%.2f s".format(java.util.Locale.US, fx.to - fx.from)
+            labels.getOrNull(0)?.text = a.getString(R.string.start_time, timeLabel(base + fx.from))
+            labels.getOrNull(1)?.text = a.getString(R.string.end_time, timeLabel(base + fx.to))
+            duration.text = a.getString(R.string.duration_seconds, fx.to - fx.from)
             bars.getOrNull(0)?.progress = (fx.from / length * 1000).roundToInt()
             bars.getOrNull(1)?.progress = (fx.to / length * 1000).roundToInt()
             renderDraft()
@@ -3043,7 +3043,7 @@ class Panels(private val a: MainActivity) {
         )
         heading.addView(
             text("+ Add", 9f, if (captureSheet) Color.WHITE else RED).apply {
-                gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+                gravity = Gravity.END or Gravity.CENTER_VERTICAL
                 setOnClickListener { categories(parent, chain) }
             },
             LinearLayout.LayoutParams(px(50f), px(25f)),
@@ -3328,7 +3328,7 @@ class Panels(private val a: MainActivity) {
         back.setOnClickListener { appliedVideo(parent, chain) }
         nav.addView(back, LinearLayout.LayoutParams(0, px(25f), 1f))
         val add =
-            text("+ Add", 9f, RED).apply { gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL }
+            text("+ Add", 9f, RED).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
         add.setOnClickListener { categories(parent, chain) }
         nav.addView(add, LinearLayout.LayoutParams(px(55f), px(25f)))
         videoNavigation(parent, nav, top = if (landscape) 13f else 10f)
@@ -3910,13 +3910,13 @@ class Panels(private val a: MainActivity) {
                 val heading = row()
                 heading.addView(text("Colors", 10f), LinearLayout.LayoutParams(0, -1, 1f))
                 val count = text(fx.number("colors", 5f).toInt().toString(), 9f, MUTED)
-                count.gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+                count.gravity = Gravity.END or Gravity.CENTER_VERTICAL
                 heading.addView(count, LinearLayout.LayoutParams(px(30f), -1))
                 add(parent, heading, 17f)
                 val buttons = mutableListOf<TextView>()
                 val colors = listOf(2, 3, 4, 5, 6, 8, 12, 16)
                 fun select(value: Int) {
-                    count.text = value.toString()
+                    count.text = java.text.NumberFormat.getIntegerInstance().format(value)
                     buttons.forEachIndexed { i, button ->
                         button.background =
                             shape(
@@ -3956,7 +3956,7 @@ class Panels(private val a: MainActivity) {
                 fun paletteName() {
                     val choice = fx.number("palette").toInt().coerceIn(0,4)
                     val name = if (choice==4) fx.values["paletteName"] ?: "Saved" else palettes[choice]
-                    palette.text = "$name                       ⌃"
+                    palette.text = a.getString(R.string.palette_choice, name)
                 }
                 paletteName()
                 fun saved(name: String, colors: String) {
@@ -4014,10 +4014,10 @@ class Panels(private val a: MainActivity) {
                 lock.setOnClickListener {
                     if (fx.values.remove("lockedColors")==null) {
                         fx.values["lockedColors"]=sample() ?: return@setOnClickListener
-                        lock.text="Unlock palette"
+                        lock.setText(R.string.unlock_palette)
                     } else {
                         fx.values.remove("thresholds")
-                        lock.text="Lock palette"
+                        lock.setText(R.string.lock_palette)
                     }
                     lock.contentDescription=lock.text
                     renderDraft()
@@ -4041,7 +4041,7 @@ class Panels(private val a: MainActivity) {
                 dithering.setOnClickListener {
                     a.choose("Dithering",patterns,fx.number("dither").toInt(),dithering) {
                         fx.values["dither"]=it.toString()
-                        dithering.text="Dithering · "+patterns[it]
+                        dithering.text = a.getString(R.string.dithering, patterns[it])
                         dithering.contentDescription=dithering.text
                         renderDraft()
                     }
@@ -4377,7 +4377,7 @@ class Panels(private val a: MainActivity) {
                         "Project %.2f s ${if (delta < 0) "shorter" else "longer"}"
                             .format(java.util.Locale.US, abs(delta))
                 val seconds = if (placed.controls != null) TransitionClock(placed).videoDuration else placed.duration + placed.hold
-                length.text = "%.2f s total · %s".format(java.util.Locale.US, seconds, change)
+                length.text = a.getString(R.string.duration_total, seconds, change)
                 if (placed.timingScale < .999) length.append(" · ${(placed.timingScale * 100).roundToInt()}% timing")
             }
             slider(
@@ -4979,7 +4979,7 @@ class Panels(private val a: MainActivity) {
             hint(controls, "${timeLabel(clip.start)} · ${review.candidates.size} candidates · ${review.thresholdDb.toInt()} dB")
             for (candidate in review.candidates) {
                 val toggle = CheckBox(a).apply {
-                    text = "${timeLabel(candidate.raw.start)} · %.2f s".format(candidate.raw.duration / clip.effectiveRate)
+                    text = a.getString(R.string.candidate_duration, timeLabel(candidate.raw.start), candidate.raw.duration / clip.effectiveRate)
                     setTextColor(Color.WHITE); isChecked = candidate.enabled
                     setOnCheckedChangeListener { _, checked ->
                         work.reviews.replaceAll { _, current -> current.copy(candidates = current.candidates.map {
@@ -5034,7 +5034,7 @@ class Panels(private val a: MainActivity) {
             override fun getView(position: Int,convert: View?,parent: ViewGroup): View {
                 val phrase=visible[position]
                 return (convert as? TextView ?: text("",10f).apply { minHeight=px(44f);maxLines=2;ellipsize=android.text.TextUtils.TruncateAt.END }).apply {
-                    text="${timeLabel(phrase.time)} · ${phrase.text}"
+                    text = a.getString(R.string.timed_phrase, timeLabel(phrase.time), phrase.text)
                     setOnClickListener {
                         editor.cursor=phrase.time;renderDraft()
                         val input=EditText(a).apply { setText(phrase.text);setTextColor(Color.WHITE) }
@@ -5245,7 +5245,7 @@ class Panels(private val a: MainActivity) {
             lateinit var toggle: TextView
             fun displayOptions() {
                 options.visibility = if (expanded) View.VISIBLE else View.GONE
-                toggle.text = "Export settings ${if (expanded) "⌃" else "⌄"}\n$format"
+                toggle.text = a.getString(R.string.export_settings, if (expanded) "⌃" else "⌄", format)
                 toggle.contentDescription = "Export settings, $format, ${if (expanded) "expanded" else "collapsed"}"
             }
             toggle = button(controls, "Export settings", Color.WHITE) {
@@ -5328,7 +5328,7 @@ class Panels(private val a: MainActivity) {
                     }
                 }
                 if (paused) {
-                    discard.text = "Discard"
+                    discard.setText(R.string.discard)
                     discard.contentDescription = "Discard paused export"
                     discard.visibility = View.VISIBLE
                     discard.setOnClickListener {
@@ -5368,7 +5368,7 @@ class Panels(private val a: MainActivity) {
         add(content, progressBar!!, 8f)
         if (pause != null) button(content, "Pause export") {
             pause()
-            progressText?.text = "Pausing export…"
+            progressText?.setText(R.string.pausing_export)
         }
         if (cancel != null)
             button(content, "Cancel") {
@@ -5379,7 +5379,7 @@ class Panels(private val a: MainActivity) {
 
     fun updateProgress(value: Float) {
         progressBar?.progress = (value * 1000).toInt()
-        progressText?.text = "${(value*100).toInt()}%"
+        progressText?.text = a.getString(R.string.percent, (value * 100).toInt())
     }
 
     fun captureEffects(current: List<Effect>, done: (List<Effect>) -> Unit) {
@@ -5418,7 +5418,9 @@ class Panels(private val a: MainActivity) {
 
     private inner class Preview(context: Context, private val inset: Float = 0f) : View(context) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        private var bounds = RectF()
+        private val bounds = RectF()
+        private val effectsBadge = RectF()
+        private val progressBox = RectF()
         private var lastX = 0f
         private var lastY = 0f
         private var placementEdge = 0
@@ -5515,13 +5517,12 @@ class Panels(private val a: MainActivity) {
             paint.style = Paint.Style.FILL
             val b = a.editorView.bitmap ?: return
             val ratio = min((width - inset * 2) / b.width, height.toFloat() / b.height)
-            bounds =
-                RectF(
-                    (width - b.width * ratio) / 2,
-                    (height - b.height * ratio) / 2,
-                    (width + b.width * ratio) / 2,
-                    (height + b.height * ratio) / 2,
-                )
+            bounds.set(
+                (width - b.width * ratio) / 2,
+                (height - b.height * ratio) / 2,
+                (width + b.width * ratio) / 2,
+                (height + b.height * ratio) / 2,
+            )
             val fx = draft
             val project = a.playback.previewProject ?: editor.project
             val zoom = inspection.zoom
@@ -5577,13 +5578,13 @@ class Panels(private val a: MainActivity) {
             }
             paint.textAlign = Paint.Align.LEFT
             if (title == "Video effects") {
-                val badge =
-                    RectF(
-                        bounds.left + factor * 5,
-                        bounds.top + factor * 3,
-                        bounds.left + factor * 74,
-                        bounds.top + factor * 28,
-                    )
+                val badge = effectsBadge
+                badge.set(
+                    bounds.left + factor * 5,
+                    bounds.top + factor * 3,
+                    bounds.left + factor * 74,
+                    bounds.top + factor * 28,
+                )
                 paint.color = Color.argb(190, 10, 10, 10)
                 c.drawRoundRect(badge, factor * 13, factor * 13, paint)
                 paint.color = if (previewEffects) RED else MUTED
@@ -5626,13 +5627,13 @@ class Panels(private val a: MainActivity) {
                     )) c.drawCircle(x, y, factor * 4.5f, paint)
             }
             a.editorView.preparing?.let { progress ->
-                val box =
-                    RectF(
-                        width / 2f - factor * 70,
-                        height / 2f - factor * 22,
-                        width / 2f + factor * 70,
-                        height / 2f + factor * 22,
-                    )
+                val box = progressBox
+                box.set(
+                    width / 2f - factor * 70,
+                    height / 2f - factor * 22,
+                    width / 2f + factor * 70,
+                    height / 2f + factor * 22,
+                )
                 paint.style = Paint.Style.FILL
                 paint.color = Color.argb(220, 75, 80, 80)
                 c.drawRoundRect(box, factor * 9, factor * 9, paint)
@@ -5978,6 +5979,7 @@ class Panels(private val a: MainActivity) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private var downY = 0f
         private var value = 0f
+        private val rect = RectF()
         private val eq = fx.kind == "Voice EQ"
         private val lowCut = fx.kind == "Low-cut filter"
         private val gain = fx.kind == "Output gain"
@@ -6016,7 +6018,7 @@ class Panels(private val a: MainActivity) {
             val x = width - unit * 17
             c.drawArc(x - unit * 5, unit * 12, x + unit * 5, unit * 22, -45f, 270f, false, paint)
             c.drawLine(x, unit * 10, x, unit * 17, paint)
-            val rect = RectF(unit, top, width - unit, bottom)
+            rect.set(unit, top, width - unit, bottom)
             paint.style = Paint.Style.FILL
             paint.color = Color.rgb(23, 29, 34)
             c.drawRoundRect(rect, unit * 13, unit * 13, paint)

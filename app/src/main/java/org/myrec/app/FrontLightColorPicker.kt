@@ -20,7 +20,7 @@ class FrontLightColorPicker(a: MainActivity, initial: Int, scale: Float,
     private val tabs=u.column()
     private val content=u.column()
     private val swatch=View(a)
-    private val hexLabel=u.text("Hex color",11f)
+    private val hexLabel=u.text(a.getString(R.string.hex_color),11f)
     private val hex=EditText(a)
     private var color=initial or Color.BLACK
     private var tab="Grid"
@@ -88,7 +88,7 @@ class FrontLightColorPicker(a: MainActivity, initial: Int, scale: Float,
         val text=hex.text.toString().trim().removePrefix("#")
         val value=if (text.length==6 && text.all { it.digitToIntOrNull(16)!=null }) text.toIntOrNull(16) else null
         if (value==null) {
-            hexLabel.text="Use #RRGGBB"
+            hexLabel.setText(R.string.hex_hint)
             hexLabel.setTextColor(Panels.RED)
         } else select(value or Color.BLACK)
     }
@@ -99,9 +99,9 @@ class FrontLightColorPicker(a: MainActivity, initial: Int, scale: Float,
         updating=true
         swatch.background=u.shape(color,10f,Color.GRAY)
         swatch.contentDescription="Selected front light color #%06X".format(color and 0xffffff)
-        hexLabel.text="Hex color"
+        hexLabel.setText(R.string.hex_color)
         hexLabel.setTextColor(Color.WHITE)
-        hex.setText("#%06X".format(color and 0xffffff))
+        hex.setText(context.getString(R.string.color_rgb, color and 0xffffff))
         for ((value,cell) in cells) {
             cell.isSelected=value==color
             cell.background=u.shape(value,0f,if (value==color) Color.WHITE else Color.TRANSPARENT)
@@ -134,10 +134,17 @@ class FrontLightColorPicker(a: MainActivity, initial: Int, scale: Float,
                     val paint=Paint(Paint.ANTI_ALIAS_FLAG)
                     val hsv=FloatArray(3)
                     init { contentDescription="Color spectrum" }
+                    private var hue: Shader? = null
+                    private var shade: Shader? = null
+                    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+                        if (w == 0 || h == 0) return
+                        hue=LinearGradient(0f,0f,w.toFloat(),0f,intArrayOf(Color.RED,Color.YELLOW,Color.GREEN,Color.CYAN,Color.BLUE,Color.MAGENTA,Color.RED),null,Shader.TileMode.CLAMP)
+                        shade=LinearGradient(0f,0f,0f,h.toFloat(),intArrayOf(Color.WHITE,Color.TRANSPARENT,Color.BLACK),floatArrayOf(0f,.5f,1f),Shader.TileMode.CLAMP)
+                    }
                     override fun onDraw(c: Canvas) {
-                        paint.shader=LinearGradient(0f,0f,width.toFloat(),0f,intArrayOf(Color.RED,Color.YELLOW,Color.GREEN,Color.CYAN,Color.BLUE,Color.MAGENTA,Color.RED),null,Shader.TileMode.CLAMP)
+                        paint.shader=hue
                         c.drawRect(0f,0f,width.toFloat(),height.toFloat(),paint)
-                        paint.shader=LinearGradient(0f,0f,0f,height.toFloat(),intArrayOf(Color.WHITE,Color.TRANSPARENT,Color.BLACK),floatArrayOf(0f,.5f,1f),Shader.TileMode.CLAMP)
+                        paint.shader=shade
                         c.drawRect(0f,0f,width.toFloat(),height.toFloat(),paint)
                         Color.colorToHSV(color,hsv)
                         paint.shader=null; paint.style=Paint.Style.STROKE; paint.strokeWidth=u.px(2f).toFloat(); paint.color=Color.WHITE

@@ -72,14 +72,32 @@ internal class UnusedTakePicker(
             row.addView(labels,LinearLayout.LayoutParams(0,-2,1f).apply { leftMargin=px(7f) })
             if (ordered) {
                 row.addView(text("⊗",15f,Color.LTGRAY))
-                val grip = text("≡",17f,Color.LTGRAY).apply {
-                    gravity = Gravity.CENTER
-                    contentDescription = "Drag item ${index+1} to reorder"
-                    setOnTouchListener { _,event ->
-                        if (event.actionMasked==MotionEvent.ACTION_DOWN)
-                            row.startDragAndDrop(null,View.DragShadowBuilder(row),take,0)
-                        true
+                val grip = object : TextView(a) {
+                    override fun onTouchEvent(event: MotionEvent): Boolean {
+                        if (event.actionMasked == MotionEvent.ACTION_DOWN)
+                            row.startDragAndDrop(null, View.DragShadowBuilder(row), take, 0)
+                        if (event.actionMasked == MotionEvent.ACTION_UP) performClick()
+                        return true
                     }
+
+                    override fun performClick(): Boolean {
+                        super.performClick()
+                        a.choose("Move item", selected.map { it.displayName }, index, this) { target ->
+                            if (index != target) {
+                                selected.add(target, selected.removeAt(index))
+                                render()
+                            }
+                        }
+                        return true
+                    }
+                }.apply {
+                    text = "≡"
+                    setTextColor(Color.LTGRAY)
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 17f * scale)
+                    gravity = Gravity.CENTER
+                    isFocusable = true
+                    isClickable = true
+                    contentDescription = "Drag item ${index+1} to reorder"
                 }
                 row.addView(grip,LinearLayout.LayoutParams(px(32f),-1))
                 row.setOnDragListener { view,event ->

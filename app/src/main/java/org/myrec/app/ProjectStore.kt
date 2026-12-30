@@ -597,7 +597,7 @@ class ProjectStore(val root: File) {
                     if (cancelled()) throw java.io.InterruptedIOException("Repair cancelled")
                     val n = input.read(buffer)
                     if (n < 0) break
-                    check(working.usableSpace > 64L * 1024 * 1024) { "Not enough free storage" }
+                    check(working.availableMediaBytes > 64L * 1024 * 1024) { "Not enough free storage" }
                     output.write(buffer, 0, n)
                 }
                 output.fd.sync()

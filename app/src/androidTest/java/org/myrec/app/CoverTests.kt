@@ -8,6 +8,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ImageView
 import android.widget.TextView
 import java.io.File
@@ -151,6 +152,13 @@ object CoverTests {
                 val bytes = jpeg.readBytes()
                 for (button in listOf("Next frame", "Previous frame")) {
                     onMain { check(find(a.root, button)!!.performClick()) }
+                    inspect()
+                }
+                for (action in listOf(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD, AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)) {
+                    onMain {
+                        val image = find(a.root, "Cover image, 3840 × 2160 pixels")!!
+                        check(image.performAccessibilityAction(action, null))
+                    }
                     inspect()
                 }
                 check(jpeg.readBytes().contentEquals(bytes))

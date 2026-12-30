@@ -10,10 +10,12 @@ android {
     defaultConfig {
         applicationId = "org.myrec.app"
         minSdk = 28
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 16
         versionName = "0.1.15"
         testInstrumentationRunner = "org.myrec.app.DeviceTests"
+        // The bundled inference libraries and native kernels require ARM64.
+        //noinspection ChromeOsAbiSupport
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild { cmake { arguments += "-DANDROID_STL=none" } }
     }
