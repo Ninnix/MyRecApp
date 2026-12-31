@@ -1062,6 +1062,7 @@ class CameraComposition(
     // deadline. Keep one completed picture in the window back buffer. A second
     // arrival still reaches the encoder immediately and supplies the next draw.
     private val vsync by lazy { android.view.Choreographer.getInstance() }
+    private var firstPreview=true
     private var waiting=false
     private var newer=false
     private var nextPreview=0L
@@ -1253,7 +1254,11 @@ class CameraComposition(
             EGLExt.eglPresentationTimeANDROID(display, target, timestamp)
         }
         val rate=inputs.singleOrNull()?.maximumFps
-        if (target===window && rate==60) {
+        if (target===window && firstPreview) {
+            // Only subsequent pictures need pacing against a previous one.
+            firstPreview=false
+            swap(target)
+        } else if (target===window && rate==60) {
             // Stay subscribed while the 60 Hz stream is active. Registering
             // after each draw can miss a vsync on 90 Hz panels.
             waiting=true

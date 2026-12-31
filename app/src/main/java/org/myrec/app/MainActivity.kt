@@ -59,8 +59,7 @@ class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     internal val remoteEditor by lazy { RemoteEditor(this) }
     private var capture: Capture? = null
-    private var cameraCover: FrameLayout? = null
-    private val cameraTimeout = Runnable { clearCameraCover() }
+    private var cameraFromProjects = false
     @Volatile private var captureMode = false
     @Volatile private var focused = false
     @Volatile internal var lastInteraction=0L
@@ -522,23 +521,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun clearCameraCover() {
-        ui.removeCallbacks(cameraTimeout)
-        cameraCover?.let {
-            cameraCover = null
-            it.animate().cancel()
-            root.removeView(it)
-        }
-    }
-
-    internal fun cameraPreviewReady() {
-        val cover = cameraCover ?: return
-        ui.removeCallbacks(cameraTimeout)
-        cover.animate().alpha(0f).setDuration(140).withEndAction {
-            if (cameraCover === cover) clearCameraCover()
-        }.start()
-    }
-
     fun showCapture() {
         remoteEditor.stop()
         playback.pause()
@@ -551,21 +533,10 @@ class MainActivity : Activity() {
             return
         }
         val cameras = panels.preparedCameras
-        clearCameraCover()
-        val cover = panels.cameraCover()
-        cameraCover = cover
+        cameraFromProjects = panels.showingProjects
+        panels.close(false)
         captureMode = true
         editorView.visibility = View.GONE
-        if (cover == null) startCamera(cameras)
-        else {
-            // Present the tap response before creating the preview surface and starting audio.
-            cover.postOnAnimation {
-                ui.post { if (cameraCover === cover) startCamera(cameras) }
-            }
-        }
-    }
-
-    private fun startCamera(cameras: CameraInventory?) {
         if (capture == null)
             capture =
                 Capture(
@@ -586,17 +557,11 @@ class MainActivity : Activity() {
                 )
         if (capture!!.parent == null) root.addView(capture, FrameLayout.LayoutParams(-1, -1))
         capture!!.visibility = View.VISIBLE
-        cameraCover?.let {
-            it.bringToFront()
-            // Uncover recovery controls even if a disconnected camera never returns a frame.
-            ui.postDelayed(cameraTimeout, 2500)
-        }
         capture!!.resumeCamera(cameras)
         updateBars()
     }
 
     fun showEditor() {
-        clearCameraCover()
         if (capture?.recording != true) recordingAt = null
         captureMode = false
         capture?.visibility = View.GONE
@@ -2044,11 +2009,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
-        if (cameraCover != null && capture?.isShown != true) {
-            showEditor()
-            panels.projects()
-        }
-        clearCameraCover()
+        cameraFromProjects = false
         remoteEditor.pause()
         voiceDraft?.pause()
         originalReview?.pause()
@@ -2079,7 +2040,7 @@ class MainActivity : Activity() {
                 editorView.invalidate()
             }
             captureMode -> {
-                val opening = cameraCover != null
+                val opening = cameraFromProjects && capture?.firstPreviewPending == true
                 if (capture?.recording == true) capture?.stop()
                 capture?.suspendCamera()
                 showEditor()
@@ -2090,7 +2051,6 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        clearCameraCover()
         remoteEditor.stop()
         voiceDraft?.close()
         originalReview?.dismiss()

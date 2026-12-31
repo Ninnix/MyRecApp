@@ -1,7 +1,9 @@
 # Recording
 
-Open Projects, then Record or Continue recording. New footage appends to the
-current project unless you choose Start new project. The red button starts and
+Open Projects, then Record or Continue recording. The controls appear over
+a black preview until the first live picture arrives. Press Back during
+startup to return to Projects. New footage appends to the current project
+unless you choose Start new project. The red button starts and
 stops the take. The camera prepares its encoders while the preview is open.
 The cyan ring shows a pending start or save. Tap Record during a save to queue
 the next take. Tap again to cancel the queued start. Pause keeps the session

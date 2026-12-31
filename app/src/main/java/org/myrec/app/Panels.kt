@@ -1299,32 +1299,10 @@ class Panels(private val a: MainActivity) {
         menu.showAsDropDown(anchor,0,px(3f),Gravity.END)
     }
 
-    internal fun cameraCover(): FrameLayout? {
-        val cover = panel?.takeIf { title == "Projects" || title == "Recently deleted" }
-        if (cover != null) panel = null
-        close(false)
-        if (cover == null) return null
-        cover.getChildAt(0).importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-        val label = "Opening camera…"
-        val shade = FrameLayout(a).apply {
-            isClickable = true
-            setBackgroundColor(0x66000000)
-            contentDescription = label
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        }
-        val progress = row().apply {
-            background = shape(Color.rgb(29,29,31), 14f)
-            pad(this, 12f)
-            add(this, ProgressBar(a, null, android.R.attr.progressBarStyleSmall), 16f, px(16f))
-            add(this, text(label).apply { setPadding(px(8f),0,0,0) }, -2f, -2)
-        }
-        shade.addView(progress, FrameLayout.LayoutParams(-2,-2,Gravity.CENTER))
-        cover.addView(shade, FrameLayout.LayoutParams(-1,-1))
-        return cover
-    }
+    internal val showingProjects get() = isOpen && (title == "Projects" || title == "Recently deleted")
 
     fun projects(deleted: Boolean = false) {
-        val entering = panel == null || title != "Projects" && title != "Recently deleted"
+        val entering = !showingProjects
         a.remoteEditor.stop()
         close(false)
         coveredEditor = a.editorView.visibility == View.VISIBLE

@@ -32,19 +32,13 @@ object CameraStartupTest {
                 var click = 0L
                 var first = 0L
                 var frames = 0
-                var covered = true
-                lateinit var tab: android.view.View
+                var controls = 0L
                 var since = 0L
-                var listening = false
-                fun observe(current: Capture) {
-                    camera = current
-                    listening = true
-                    camera.previewTimeObserver = {
+                val draw = android.view.ViewTreeObserver.OnDrawListener {
+                    if (controls == 0L) controls = SystemClock.uptimeMillis() - start
+                    if (first == 0L && !camera.firstPreviewPending) {
                         val stamp = (camera.getChildAt(0) as TextureView).surfaceTexture?.timestamp ?: 0L
-                        if (camera.readyToRecord && stamp >= since) {
-                            if (first == 0L) first = SystemClock.uptimeMillis() - start
-                            if (++frames >= 7 && !tab.isAttachedToWindow) done.countDown()
-                        }
+                        if (stamp >= since) first = SystemClock.uptimeMillis() - start
                     }
                 }
                 val tick = object : Runnable {
@@ -52,35 +46,42 @@ object CameraStartupTest {
                         val now = SystemClock.uptimeMillis()
                         gap = maxOf(gap, now - previous)
                         previous = now
-                        if (first == 0L && !tab.isAttachedToWindow) covered = false
-                        if (!listening) (0 until a.root.childCount).map(a.root::getChildAt)
-                            .filterIsInstance<Capture>().firstOrNull { it.isShown }?.let(::observe)
                         if (done.count != 0L) a.root.postOnAnimation(this)
                     }
                 }
                 main {
-                    tab = checkNotNull(record(a.root))
+                    val tab = checkNotNull(record(a.root))
                     since = System.nanoTime()
                     start = SystemClock.uptimeMillis()
                     previous = start
-                    a.root.postOnAnimation(tick)
                     check(tab.performClick())
                     click = SystemClock.uptimeMillis() - start
+                    check(!tab.isAttachedToWindow && !a.panels.isOpen)
+                    camera = (0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<Capture>().single()
+                    check(camera.isShown && camera.firstPreviewPending)
+                    camera.viewTreeObserver.addOnDrawListener(draw)
+                    camera.previewTimeObserver = {
+                        val stamp = (camera.getChildAt(0) as TextureView).surfaceTexture?.timestamp ?: 0L
+                        if (camera.readyToRecord && stamp >= since && !camera.firstPreviewPending) {
+                            if (++frames >= 7) done.countDown()
+                        }
+                    }
+                    a.root.postOnAnimation(tick)
                 }
                 try {
                     check(done.await(10, java.util.concurrent.TimeUnit.SECONDS)) { "Preview timeout: ${a.lastMessage}" }
                     main {
-                        check(!camera.recording && camera.readyToRecord && covered)
-                        trials.put(JSONObject().put("click_ms", click).put("first_ms", first).put("max_ui_gap_ms", gap))
+                        check(!camera.recording && camera.readyToRecord && controls in 1 until first)
+                        trials.put(JSONObject().put("click_ms", click).put("controls_ms", controls)
+                            .put("first_ms", first).put("max_ui_gap_ms", gap))
                     }
                     file.writeText(trials.toString())
                 } finally {
                     main {
                         a.root.removeCallbacks(tick)
-                        if (listening) {
-                            camera.previewTimeObserver = null
-                            camera.suspendCamera()
-                        }
+                        camera.viewTreeObserver.removeOnDrawListener(draw)
+                        camera.previewTimeObserver = null
+                        camera.suspendCamera()
                         a.showEditor()
                     }
                 }
@@ -102,28 +103,39 @@ object CameraStartupTest {
                 a.panels.close()
             }
         }
-        test("Projects stays opaque until a new camera frame and Back cancels a pending open") {
+        test("Record shows a black preview and the red shutter while the lens is opening") {
             main { a.panels.projects() }
             Thread.sleep(150)
             val opening = java.util.concurrent.CountDownLatch(1)
+            lateinit var camera: Capture
             main {
-                val camera = (0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<Capture>().single()
+                camera = (0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<Capture>().single()
                 camera.openDevice = { _, _, _ -> opening.countDown() }
                 check(checkNotNull(record(a.root)).performClick())
+                check(camera.isShown && !a.panels.isOpen)
             }
             check(opening.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            Thread.sleep(250)
+            val copied = java.util.concurrent.CountDownLatch(1)
+            lateinit var image: Bitmap
+            var status = PixelCopy.ERROR_UNKNOWN
             main {
-                val cover = a.root.getChildAt(a.root.childCount - 1) as android.widget.FrameLayout
-                check(cover.alpha == 1f && record(cover) != null)
-                val shade = cover.getChildAt(cover.childCount - 1)
-                check(shade.isShown && shade.isClickable && shade.contentDescription == "Opening camera…")
-                val image = Bitmap.createBitmap(cover.width, cover.height, Bitmap.Config.ARGB_8888)
-                try {
-                    cover.draw(android.graphics.Canvas(image))
-                    File(a.getExternalFilesDir(null), "camera-entry.png").outputStream().use {
-                        image.compress(Bitmap.CompressFormat.PNG, 100, it)
-                    }
-                } finally { image.recycle() }
+                val location = IntArray(2)
+                camera.getLocationInWindow(location)
+                val area = Rect(0,0,camera.width,camera.height).apply { offset(location[0], location[1]) }
+                image = Bitmap.createBitmap(camera.width, camera.height, Bitmap.Config.ARGB_8888)
+                PixelCopy.request(a.window, area, image, { status = it; copied.countDown() }, Handler(Looper.getMainLooper()))
+            }
+            check(copied.await(3, java.util.concurrent.TimeUnit.SECONDS) && status == PixelCopy.SUCCESS)
+            main {
+                check(camera.firstPreviewPending && !camera.readyToRecord)
+                check(camera.controlBounds("projects") != null && camera.controlBounds("edit") != null)
+                val shutter = checkNotNull(camera.controlBounds("record"))
+                val red = image.getPixel(shutter.centerX().toInt(), shutter.centerY().toInt())
+                check(android.graphics.Color.red(red)>220 && android.graphics.Color.green(red)<85)
+                for (y in 4..6) for (x in 4..6)
+                    check(image.getPixel(image.width*x/10,image.height*y/10) and 0xffffff == 0)
+                image.recycle()
                 @Suppress("DEPRECATION")
                 a.onBackPressed()
             }

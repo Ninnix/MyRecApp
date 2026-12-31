@@ -33,7 +33,8 @@ class Capture internal constructor(
 ) : FrameLayout(activity) {
     private val texture = TextureView(activity)
     private var previewBuffer: Size?=null
-    private var firstPreviewPending=true
+    internal var firstPreviewPending=true
+        private set
     private var previewSince = 0L
     private data class HeldPreview(val frame: Bitmap, val rotation: Int)
     private var heldPreview: HeldPreview? = null
@@ -412,7 +413,12 @@ class Capture internal constructor(
             object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) {
                     firstPreviewPending=true
-                    openDefault()
+                    when {
+                        closed -> return
+                        device!=null -> createSession()
+                        opening -> preparePreview()
+                        else -> openDefault()
+                    }
                 }
 
                 override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {
@@ -432,12 +438,7 @@ class Capture internal constructor(
                 }
 
                 override fun onSurfaceTextureUpdated(s: SurfaceTexture) {
-                    // A reused TextureView can report the previous session's last buffer on attach.
-                    if (firstPreviewPending && !closed && readyToRecord && s.timestamp >= previewSince) {
-                        firstPreviewPending=false
-                        overlay.invalidate()
-                        activity.cameraPreviewReady()
-                    }
+                    if (firstPreviewPending) revealPreview(s)
                     if (holdingPreview && s.timestamp >= previewAfter) releaseHeldPreview()
                     previewTimeObserver?.invoke(System.nanoTime())
                     if (!rendering && failedEffectGeneration!=effectGeneration.toLong() &&
@@ -448,6 +449,20 @@ class Capture internal constructor(
         audioManager.registerAudioDeviceCallback(audioDevices, ui)
         audioManager.registerAudioRecordingCallback(recordingCallback, ui)
         displays.registerDisplayListener(displayListener, ui)
+    }
+
+    private fun revealPreview(surface: SurfaceTexture, retry: Boolean = true) {
+        if (closed || !firstPreviewPending || !readyToRecord) return
+        if (surface.timestamp >= previewSince) {
+            firstPreviewPending = false
+            overlay.invalidate()
+        } else if (retry) {
+            // RenderThread can latch the new buffer just after the update
+            // callback. Recheck next vsync without exposing an old session.
+            texture.postOnAnimation {
+                if (texture.surfaceTexture === surface) revealPreview(surface, false)
+            }
+        }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -513,11 +528,14 @@ class Capture internal constructor(
         if (closed || firstPreviewPending) {
             firstPreviewPending = true
             previewSince = System.nanoTime()
+            overlay.invalidate()
         }
         closed = false
         if (orientationListener.canDetectOrientation()) orientationListener.enable()
         updateLight()
-        if (texture.isAvailable) openDefault()
+        // Camera2 can open while Android lays out the controls. Both the
+        // device and the texture must be ready before creating the session.
+        openDefault()
         ui.removeCallbacks(resumeAudio)
         ui.post(resumeAudio)
         ui.removeCallbacks(ticker)
@@ -525,7 +543,7 @@ class Capture internal constructor(
     }
 
     private fun openDefault() {
-        if (closed || !texture.isAvailable || device != null || opening || dualCamera != null) return
+        if (closed || device != null || opening || dualCamera != null) return
         if (dualLayout != 4) {
             openDual()
             return
@@ -554,7 +572,7 @@ class Capture internal constructor(
     }
 
     private fun recoverCamera(id: String, attempt: Int) {
-        if (closed || !texture.isAvailable || dualLayout != 4) return
+        if (closed || dualLayout != 4) return
         opening = false
         pendingSwitch?.let {
             pendingSwitch = null
@@ -822,10 +840,6 @@ class Capture internal constructor(
     private fun open(id: String, attempt: Int = 0) {
         if (closed || opening) return
         val chars = cameraInfo[id] ?: return recoverCamera(id, attempt)
-        if (!texture.isAvailable) {
-            cameraId = id
-            return
-        }
         opening = true
         cameraId = id
         try {
@@ -848,7 +862,7 @@ class Capture internal constructor(
                     override fun onOpened(camera: CameraDevice) {
                         if (generation != colorGeneration) { camera.close(); return }
                         opening = false
-                        if (closed || !texture.isAvailable || dualLayout!=4 || pendingSwitch != null) {
+                        if (closed || dualLayout!=4 || pendingSwitch != null) {
                             camera.close()
                             val next=pendingSwitch
                             pendingSwitch=null
@@ -856,7 +870,7 @@ class Capture internal constructor(
                             return
                         }
                         device = camera
-                        createSession()
+                        if (texture.isAvailable) createSession()
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
@@ -884,9 +898,21 @@ class Capture internal constructor(
                     }
                 }
             }
+            if (texture.isAvailable) preparePreview()
         } catch (e: Exception) {
             opening = false
             if (!retrySwitch()) activity.message(e.message ?: "Cannot open camera")
+        }
+    }
+
+    // Build the EGL context while the lens opens. Session setup retries
+    // on failure and handles unsupported graphics formats.
+    private fun preparePreview() {
+        if (composition!=null) return
+        val generation=colorGeneration
+        ui.post {
+            if (closed || !opening || generation!=colorGeneration || composition!=null || !texture.isAvailable) return@post
+            try { composition=newComposition() } catch (_: Exception) {}
         }
     }
 
@@ -960,13 +986,17 @@ class Capture internal constructor(
                         queueZoom = true
                         lastCamera = cameraId
                         recovery = CameraFocus.Recovery()
-                        handoff = if (focusAdjustable && !CameraFocus.singleShot(focusMode))
-                            runCatching { CameraFocus.handoff(manager,chars) }.getOrNull() else null
+                        handoff = null
                         focusTrial = null
                         focusTrigger =
                             if (!manualFocus && (focusLocked || CameraFocus.singleShot(focusMode))) CaptureRequest.CONTROL_AF_TRIGGER_START
                             else CaptureRequest.CONTROL_AF_TRIGGER_IDLE
                         updateRequest()
+                        // Physical lens queries can run after the first exposure request.
+                        if (focusAdjustable && !CameraFocus.singleShot(focusMode)) cameraHandler.post {
+                            val transfer=runCatching { CameraFocus.handoff(manager,chars) }.getOrNull()
+                            if (session===s) handoff=transfer
+                        }
                         if (pendingStart) {
                             pendingStart = false
                             try {
@@ -2083,14 +2113,6 @@ class Capture internal constructor(
             closeCamera()
             hdr=enabled
             openDefault()
-            // Build the next EGL context while Camera2 is opening the lens.
-            // Reconfiguring the live device serialized both operations on the OnePlus.
-            val generation=colorGeneration
-            if (dualLayout==4 && opening) ui.post {
-                if (closed || generation!=colorGeneration || composition!=null || !texture.isAvailable) return@post
-                try { composition=newComposition() }
-                catch (_: Exception) { /* Session setup retries and handles unsupported HDR. */ }
-            }
         } catch (e: Exception) {
             cameraFormatFailure(e.message ?: "HDR is unavailable on this graphics driver")
         }
@@ -2426,6 +2448,11 @@ class Capture internal constructor(
         zoomAnimator?.cancel()
         rememberLens()
         requestedZoom = preset
+        if (opening && id==cameraId && !recording) {
+            pendingSwitch=null
+            lensState(cameraInfo.getValue(id))
+            return
+        }
         val overlap=outgoing==null && !opening && readyToRecord && composition!=null && recordingSurface==null &&
             !hdr && !softwareHdr && captureSize.width<=1920 && captureFps<=30 &&
             cameraPairs.advertised.any { cameraId in it && id in it && cameraId!=id }
@@ -3830,12 +3857,8 @@ class Capture internal constructor(
             s = if (width > height) height / 294f else width / 294f
             w = width / s
             h = height / s
-            val starting=firstPreviewPending && !closed && (opening || device!=null || dualCamera!=null)
-            if (starting) {
-                paint.color=Color.rgb(29,29,31)
-                c.drawRect(texture.left.toFloat(),texture.top.toFloat(),texture.right.toFloat(),texture.bottom.toFloat(),paint)
-            }
-            heldPreview?.let {
+            if (firstPreviewPending) c.drawColor(Color.BLACK)
+            else heldPreview?.let {
                 val angle = (displayRotation - it.rotation) * 90
                 val turn = angle % 180 != 0
                 val pw = (if (turn) texture.height else texture.width).toFloat()
@@ -4009,14 +4032,7 @@ class Capture internal constructor(
             c.drawCircle(cx, cy, 28f, paint)
             paint.style = Paint.Style.FILL
             paint.color = Color.rgb(255, 47, 64)
-            if (starting && !recording) {
-                paint.style=Paint.Style.STROKE
-                paint.color=Color.WHITE
-                paint.strokeWidth=2f
-                c.drawArc(cx-9,cy-9,cx+9,cy+9,(SystemClock.uptimeMillis()%900)*.4f,250f,false,paint)
-                paint.style=Paint.Style.FILL
-                postInvalidateOnAnimation()
-            } else if (recording || startRequested) c.drawRoundRect(cx - 13, cy - 13, cx + 13, cy + 13, 4f, 4f, paint)
+            if (recording || startRequested) c.drawRoundRect(cx - 13, cy - 13, cx + 13, cy + 13, 4f, 4f, paint)
             else c.drawCircle(cx, cy, 24f, paint)
             if (startRequested || finalizing) {
                 paint.style=Paint.Style.STROKE
