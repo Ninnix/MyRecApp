@@ -6,8 +6,12 @@ import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
+import android.os.Handler
 import java.net.Inet4Address
 import java.util.concurrent.CompletableFuture
 
@@ -23,6 +27,7 @@ internal class RemoteEditor(private val activity: MainActivity) {
     private var generation = 0
     private var starting = false
     private var requestingNetwork = false
+    private var cancelLookup: (() -> Unit)? = null
     private var peer: String? = null
 
     fun projectChanged(project: Project) { api?.observe(project) }
@@ -129,22 +134,48 @@ internal class RemoteEditor(private val activity: MainActivity) {
         if (!activity.canRemoteEdit(fromSettings = true) || !activity.saveProject()) return
         error = null
         val networks = activity.getSystemService(ConnectivityManager::class.java)
-        val host = networks.allNetworks.asSequence().filter { network ->
-            val capabilities = networks.getNetworkCapabilities(network)
-            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
-                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
-        }.flatMap { networks.getLinkProperties(it)?.linkAddresses.orEmpty().asSequence() }
-            .map { it.address }.filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress }
-        if (host == null) {
-            error = "Connect to Wi-Fi or Ethernet to enable the server."
-            refresh?.invoke()
-            return
-        }
-        val original = activity.editor.project.duplicate()
-        val editor = RemoteEditorApi(activity, original)
+        // A LAN without Internet access need not be the default network.
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET).build()
+        val ui = Handler(activity.mainLooper)
         val attempt = ++generation
+        val project = activity.editor.project.id
         starting = true
         refresh?.invoke()
+        val timeout = Runnable {
+            cancelLookup?.invoke()
+            starting = false
+            error = "Connect to Wi-Fi or Ethernet to enable the server."
+            refresh?.invoke()
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
+                if (attempt != generation || cancelLookup == null) return
+                val host = properties.linkAddresses.map { it.address }
+                    .filterIsInstance<Inet4Address>().firstOrNull { !it.isLoopbackAddress } ?: return
+                cancelLookup?.invoke()
+                if (project != activity.editor.project.id) { stop(); return }
+                listen(attempt, host)
+            }
+        }
+        try {
+            networks.registerNetworkCallback(request, callback, ui)
+        } catch (_: RuntimeException) {
+            timeout.run()
+            return
+        }
+        cancelLookup = {
+            cancelLookup = null
+            ui.removeCallbacks(timeout)
+            networks.unregisterNetworkCallback(callback)
+        }
+        ui.postDelayed(timeout, 2000)
+    }
+
+    private fun listen(attempt: Int, host: Inet4Address) {
+        val original = activity.editor.project.duplicate()
+        val editor = RemoteEditorApi(activity, original)
         Thread({
             val result = runCatching {
                 RemoteEditorServer(host,
@@ -196,6 +227,7 @@ internal class RemoteEditor(private val activity: MainActivity) {
 
     fun stop(closePanel: Boolean = true) {
         generation++
+        cancelLookup?.invoke()
         starting = false
         pending?.complete(false)
         pending = null

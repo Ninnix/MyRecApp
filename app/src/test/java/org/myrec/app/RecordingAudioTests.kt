@@ -31,6 +31,7 @@ object RecordingAudioTests {
         test("microphone diagnostics distinguish clipping, received silence and missing input") {
             val meter=RecordingReadings()
             meter.update(floatArrayOf(.99f),1_000_000_000)
+            check(meter.arriving(999_999_999))
             check(meter.clipping(1_349_000_000) && !meter.clipping(1_351_000_000))
             check(meter.arriving(1_799_000_000) && !meter.arriving(1_801_000_000))
             meter.clearLevel()

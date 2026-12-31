@@ -252,7 +252,7 @@ object TextDeviceTests {
                     main { check(find(dialog!!.window!!.decorView,"Use Barlow Condensed Bold")!!.performClick()) }
                     val deadline=android.os.SystemClock.uptimeMillis()+5000
                     while (selected==null && android.os.SystemClock.uptimeMillis()<deadline) { i.waitForIdleSync();Thread.sleep(40) }
-                    check(selected?.info?.index==1 && selected?.file?.parentFile==a.store.media)
+                    check(selected?.info?.index==1 && selected.file.parentFile==a.store.media)
                 } finally { main { dialog?.dismiss() } }
             }
         } finally {

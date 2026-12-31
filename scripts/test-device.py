@@ -189,9 +189,11 @@ except subprocess.TimeoutExpired:
   def shell(*words):return subprocess.run([adb,'shell',*words],text=True,stdout=subprocess.PIPE,check=True).stdout
   awake='mWakefulness=Awake' in shell('dumpsys','power')
   unlocked='showing=false' in shell('dumpsys','window','policy')
-  resumed=[line for line in shell('dumpsys','activity','activities').splitlines() if 'resumed' in line.lower() and 'ActivityRecord' in line]
+  activities=[line for line in shell('dumpsys','activity','activities').splitlines() if 'ActivityRecord' in line]
+  resumed=[line for line in activities if 'resumed' in line.lower()]
   picker=any(any(name in line for name in ['documentsui','permissioncontroller','ChooserActivity','ResolverActivity']) for line in resumed)
-  if process.poll() is None and awake and unlocked and not picker and not any(app+'/' in line for line in resumed):
+  # A backgrounded test already has a task. Clearing it loses the take under test.
+  if process.poll() is None and awake and unlocked and not picker and not any(app+'/' in line for line in activities):
    print('Starting isolated test activity from ADB',flush=True)
    shell('am','start','-W','-f','0x10008000','-n',activity,
     '--ez','testSession','true','--es','testSessionId',session)

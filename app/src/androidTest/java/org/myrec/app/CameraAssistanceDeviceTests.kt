@@ -28,14 +28,17 @@ object CameraAssistanceDeviceTests {
         report.put("cameras",inventory).put("pairs",JSONArray(DualCamera.pairs(manager)))
         main { a.showCapture() }
         val capture=(0 until a.root.childCount).map { a.root.getChildAt(it) }.filterIsInstance<Capture>().single()
-        fun compositor()=Capture::class.java.getDeclaredField("composition").apply { isAccessible=true }.get(capture) as CameraComposition
-        fun waitFor(message: String,seconds: Double=10.0,predicate: ()->Boolean) {
+        val composition=Capture::class.java.getDeclaredField("composition").apply { isAccessible=true }
+        fun compositor()=checkNotNull(composition.get(capture) as CameraComposition?) { "Camera compositor unavailable. ${a.lastMessage}" }
+        fun waitFor(message: String,seconds: Double=10.0,onMain: Boolean=true,predicate: ()->Boolean) {
             val end=SystemClock.elapsedRealtime()+(seconds*1000).toLong()
-            while (!predicate() && SystemClock.elapsedRealtime()<end) Thread.sleep(30)
-            check(predicate()) {
-                val last=MainActivity::class.java.getDeclaredField("lastMessage").apply { isAccessible=true }.get(a)
-                "$message; activityDestroyed=${a.isDestroyed}, attached=${capture.isAttachedToWindow}, front=${capture.front}, ready=${capture.readyToRecord}, lastMessage=$last"
+            while (SystemClock.elapsedRealtime()<end) {
+                var ready=false
+                if (onMain) main { ready=predicate() } else ready=predicate()
+                if (ready) return
+                Thread.sleep(30)
             }
+            error("$message; activityDestroyed=${a.isDestroyed}, attached=${capture.isAttachedToWindow}, front=${capture.front}, ready=${capture.readyToRecord}, lastMessage=${a.lastMessage}")
         }
         fun tap(id: String) {
             main {
@@ -51,10 +54,11 @@ object CameraAssistanceDeviceTests {
         fun click(label: String) {
             val end=SystemClock.elapsedRealtime()+4000
             while (SystemClock.elapsedRealtime()<end) {
-                var node=instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)?.firstOrNull()
-                if (node!=null) {
-                    while (!node!!.isClickable && node!!.parent!=null) node=node!!.parent
-                    if (node!!.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) { Thread.sleep(200); return }
+                val match=instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText(label)?.firstOrNull()
+                if (match!=null) {
+                    var node: android.view.accessibility.AccessibilityNodeInfo=match
+                    while (!node.isClickable) node=node.parent ?: break
+                    if (node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) { Thread.sleep(200); return }
                 }
                 Thread.sleep(50)
             }
@@ -154,7 +158,7 @@ object CameraAssistanceDeviceTests {
                 click("Level horizon"); check(!capture.horizonEnabled)
                 click("More settings"); click("Max angle")
                 var slider: android.view.accessibility.AccessibilityNodeInfo?=null
-                waitFor("Max angle slider did not open",4.0) {
+                waitFor("Max angle slider did not open",4.0,onMain=false) {
                     slider=instrumentation.uiAutomation.rootInActiveWindow?.findAccessibilityNodeInfosByText("Max angle")?.firstOrNull { it.rangeInfo!=null }
                     slider!=null
                 }
@@ -177,10 +181,12 @@ object CameraAssistanceDeviceTests {
             }
             if (HdrRecorder.supported(manager,rear) && HdrGraphics.support.reason==null) test("HDR horizon framing retains its ten-bit HLG recording format") {
                 main { capture.setHdr(true); capture.setHorizonEnabled(true) }
-                waitFor("HDR assistance camera did not become ready") { capture.readyToRecord }
-                main { capture.start() }; Thread.sleep(1800)
+                waitFor("HDR assistance camera did not become ready") { capture.readyToRecord && !capture.finalizing && capture.microphoneReceiving }
+                main { capture.start() }
+                waitFor("HDR take did not start") { capture.recording && !capture.paused && capture.elapsedSeconds()>=1.8 }
                 check(capture.recording && compositor().assistanceState().first()[4]>1.2)
                 main { capture.stop() }
+                waitFor("HDR take did not finish") { !capture.finalizing }
                 val clip=a.editor.project.clips.last()
                 val ex=android.media.MediaExtractor()
                 try {
@@ -196,13 +202,17 @@ object CameraAssistanceDeviceTests {
             }
             if (DualCamera.pairs(manager).isNotEmpty()) test("dual guides, diagonal, shapes and reset preserve the take across paused setup changes") {
                 main { capture.setHdr(false); capture.setDualLayout(1); capture.setFaceFollow(true) }
-                waitFor("Concurrent cameras did not open") { capture.readyToRecord && capture.concurrentInputSizes().size==2 }
+                fun dualReady() = capture.readyToRecord && capture.concurrentInputSizes().size==2 &&
+                    composition.get(capture)!=null && !capture.finalizing && capture.microphoneReceiving
+                waitFor("Concurrent cameras did not open") { dualReady() }
                 val pair=DualCamera.pair(manager)!!
-                main { capture.selectDualCamera(0,pair[1]) }
-                check(capture.front==(manager.getCameraCharacteristics(pair[1]).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT))
-                main { capture.selectDualCamera(0,pair[0]) }
-                check(capture.front==(manager.getCameraCharacteristics(pair[0]).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT))
-                main { capture.start() }; Thread.sleep(700)
+                for (id in listOf(pair[1],pair[0])) {
+                    val facingFront=manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_FRONT
+                    main { capture.selectDualCamera(0,id) }
+                    waitFor("Dual camera $id did not become ready") { dualReady() && capture.front==facingFront }
+                }
+                main { capture.start() }
+                waitFor("Dual take did not start") { dualReady() && capture.recording && !capture.paused && capture.elapsedSeconds()>=.7 }
                 val recorder=Capture::class.java.getDeclaredField("recorder").apply { isAccessible=true }.get(capture)
                 main {
                     capture.setFaceFollow(false); capture.setDualLayout(3)
@@ -218,7 +228,10 @@ object CameraAssistanceDeviceTests {
                 check(compositor().assistanceState().map { it.take(3) }==crossed) { "Touches starting in different triangles changed a camera" }
                 report.put("diagonalGestureOwnership",true)
                 for (orientation in intArrayOf(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)) {
-                    main { a.requestedOrientation=orientation }; Thread.sleep(800)
+                    main { a.requestedOrientation=orientation }
+                    waitFor("Dual controls did not rotate") {
+                        dualReady() && capture.recording && (capture.width>capture.height)==(orientation==ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE)
+                    }
                     tap("dual")
                     tap("splitVertical")
                     main {

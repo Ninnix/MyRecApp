@@ -17,6 +17,7 @@ class DeviceTests : Instrumentation() {
     private var testSessionId = uid()
     private var reliabilityPhase = ""
     private var allowCadenceDrops = false
+    @Volatile private var interrupted = false
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -34,8 +35,21 @@ class DeviceTests : Instrumentation() {
         super.onDestroy()
     }
 
+    override fun callActivityOnPause(activity: Activity) {
+        if (activity is MainActivity && suite in listOf("capture-rates","camera-assistance","hdr-color","hdr-color-parity"))
+            interrupted = true
+        super.callActivityOnPause(activity)
+    }
+
     private fun test(name: String, block: () -> Unit) {
-        block()
+        val message = "QA activity paused during $name. Keep the test in the foreground."
+        try {
+            block()
+        } catch (e: Throwable) {
+            if (interrupted) throw IllegalStateException(message,e)
+            throw e
+        }
+        check(!interrupted) { message }
         report.append("PASS ").append(name).append('\n')
         sendStatus(0, Bundle().apply { putString("stream", "PASS $name\n") })
     }
@@ -972,7 +986,7 @@ class DeviceTests : Instrumentation() {
                 ) {
                     "Missing microphone label $label"
                 }
-                onMain { activity.onBackPressed() }
+                sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
                 // The microphone chooser sits over the gain popup. Wait for
                 // focus to return before sending Back to the underlying window.
                 val end=android.os.SystemClock.uptimeMillis()+3000
@@ -1217,10 +1231,7 @@ class DeviceTests : Instrumentation() {
                 "recording surface normalizes 0, 90, 180 and 270 degree camera changes in one file"
             ) {
                 val target = File(targetContext.cacheDir, "camera-orientation.mp4")
-                val recorder =
-                    if (android.os.Build.VERSION.SDK_INT >= 31)
-                        android.media.MediaRecorder(targetContext)
-                    else android.media.MediaRecorder()
+                val recorder = targetContext.testRecorder()
                 var bridge: CameraRecordingSurface? = null
                 var started = false
                 val renderError = java.util.concurrent.atomic.AtomicReference<Throwable>()
@@ -1376,7 +1387,7 @@ class DeviceTests : Instrumentation() {
                                             android.hardware.camera2.CameraCharacteristics
                                                 .SENSOR_ORIENTATION
                                         )!!,
-                                        a.windowManager.defaultDisplay.rotation * 90,
+                                        a.root.display.rotation * 90,
                                         id == front,
                                     )
                                 val frame = cameraReference(manager, id, rotation)
@@ -1397,7 +1408,7 @@ class DeviceTests : Instrumentation() {
                         val expected =
                             CameraOrientation.recording(
                                 sensor,
-                                a.windowManager.defaultDisplay.rotation * 90,
+                                a.root.display.rotation * 90,
                                 first == front,
                             )
                         val previews = mutableMapOf<Long, Bitmap>()
@@ -2120,10 +2131,8 @@ class DeviceTests : Instrumentation() {
                             )
                         }
                     screenshot("$label-$name", a, name == "quantization-palette")
-                    onMain {
-                        if (name == "quantization-palette") a.onBackPressed()
-                        a.panels.close()
-                    }
+                    if (name == "quantization-palette") sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK)
+                    onMain { a.panels.close() }
                     check(a.editor.project == before) { "$name changed the project before Apply" }
                     if (name in listOf("audio", "transition", "applied-effects"))
                         onMain {
@@ -2636,7 +2645,7 @@ class DeviceTests : Instrumentation() {
                         } ?: error("Missing $label")
                     while (
                         view !is ReferenceToggle &&
-                            !view!!.hasOnClickListeners() &&
+                            !view.hasOnClickListeners() &&
                             view.parent is android.view.View
                     ) view = view.parent as android.view.View
                     check(view.performClick()) { "Cannot click $label" }
@@ -2677,7 +2686,7 @@ class DeviceTests : Instrumentation() {
                     }
                     try {
                         onMain {
-                            resources.updateConfiguration(android.content.res.Configuration(original).apply { fontScale=scale },resources.displayMetrics)
+                            resources.testConfiguration(android.content.res.Configuration(original).apply { fontScale=scale })
                             a.panels.captureEffects(chain) { chain=it }
                         }
                         click("+ Add")
@@ -2689,7 +2698,7 @@ class DeviceTests : Instrumentation() {
                             check(findView(a.root) { it is android.widget.TextView && it.text.toString()=="Exposure" }!=null)
                         }
                     } finally {
-                        onMain { a.panels.close();resources.updateConfiguration(original,resources.displayMetrics) }
+                        onMain { a.panels.close();resources.testConfiguration(original) }
                     }
                 }
                 test("$name live effects sheet expands, toggles and clears immediately") {
@@ -2819,10 +2828,7 @@ class DeviceTests : Instrumentation() {
                     android.os.Handler(thread.looper),
                 )
                 val file = File(targetContext.cacheDir, "composition-$hint.mp4")
-                val recorder =
-                    if (android.os.Build.VERSION.SDK_INT >= 31)
-                        android.media.MediaRecorder(targetContext)
-                    else android.media.MediaRecorder()
+                val recorder = targetContext.testRecorder()
                 var renderer: CameraComposition? = null
                 var started = false
                 val failure = java.util.concurrent.atomic.AtomicReference<Throwable>()

@@ -251,7 +251,7 @@ class Playback(
                         // has early pictures that still belong to this slot.
                         val from=position-.5/snapshot.fps.coerceIn(24,60)
                         directDecoder?.draw(clip.sourceTime(from)) { closed || ticket!=generation || preparation!=preparationEpoch }
-                    } catch (_: IllegalArgumentException) {
+                    } catch (_: VideoDecoder.CompositionRequired) {
                         unsupported = true
                         null
                     } catch (e: Exception) {
@@ -259,6 +259,7 @@ class Playback(
                         null
                     }
                     if (frame!=null) {
+                        failedDirect=null
                         ui.post {
                             if (!closed && playing && ticket==generation && preparation==preparationEpoch)
                                 onSurfaceFrame(direct.surface,frame,edit)
@@ -266,8 +267,10 @@ class Playback(
                         return@execute
                     }
                     if (ticket!=generation || preparation!=preparationEpoch || closed) return@execute
-                    // Give a busy codec one more chance while the bitmap path keeps playing.
-                    retryDirectAt = if (retry || unsupported) Long.MAX_VALUE else SystemClock.elapsedRealtime() + 250
+                    // A codec can stay busy across several frames after a camera
+                    // session. Only a format mismatch lasts for the whole clip.
+                    retryDirectAt = if (unsupported) Long.MAX_VALUE
+                        else SystemClock.elapsedRealtime() + if (retry) 1000 else 250
                     failedGeneration = ticket
                     failedDirect=direct
                 }

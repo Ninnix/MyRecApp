@@ -142,6 +142,7 @@ class MainActivity : Activity() {
         }
         pendingTimeline=state?.getString("timelineMediaDocument")?.let(Uri::parse)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        @Suppress("DEPRECATION") // Edge-to-edge is automatic from Android 15.
         if (Build.VERSION.SDK_INT in 30..34) window.setDecorFitsSystemWindows(false)
         updateBars()
         requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_USER
@@ -241,7 +242,7 @@ class MainActivity : Activity() {
                 outputSurface = {
                     if (panels.isOpen || editorView.visibility != View.VISIBLE) null else {
                         if (direct.parent == null) root.addView(direct, 0, FrameLayout.LayoutParams(-1, -1))
-                        direct.surface
+                        direct.playbackSurface()
                     }
                 },
                 onSurfaceFrame = direct::present,
@@ -289,7 +290,9 @@ class MainActivity : Activity() {
         mediaIndex.editChanged(editor.project)
         playback.cancelPreparation()
         editorView.resetScroll()
-        playback.refresh()
+        // showEditor refreshes on return. Don't open a decoder while the
+        // camera is preparing the next encoder.
+        if (!captureMode) playback.refresh()
     }
 
     private fun action(id: String) {
@@ -1972,6 +1975,7 @@ class MainActivity : Activity() {
             }
             return
         }
+        @Suppress("DEPRECATION") // Android 9 and 10 predate WindowInsetsController.
         window.decorView.systemUiVisibility =
             View.SYSTEM_UI_FLAG_FULLSCREEN or
                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE or

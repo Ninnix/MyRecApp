@@ -27,7 +27,10 @@ target_include_directories(myrec PRIVATE "${NCNN}")
 target_link_libraries(myrec ncnn)
 if(EXISTS "${RUNTIME_ROOT}/rnnoise-0.1/src/denoise.c")
     set(RN "${RUNTIME_ROOT}/rnnoise-0.1")
-    add_library(rnnoise SHARED "${RN}/src/denoise.c" "${RN}/src/rnn.c" "${RN}/src/rnn_data.c"
+    set(RNN_C "${CMAKE_CURRENT_BINARY_DIR}/rnn.c")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RN}/src/rnn.c")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/../../../../scripts/rnnoise.cmake")
+    add_library(rnnoise SHARED "${RN}/src/denoise.c" "${RNN_C}" "${RN}/src/rnn_data.c"
         "${RN}/src/pitch.c" "${RN}/src/kiss_fft.c" "${RN}/src/celt_lpc.c")
     target_include_directories(rnnoise PRIVATE "${RN}/include" "${RN}/src")
     target_compile_definitions(rnnoise PRIVATE RNNOISE_BUILD)

@@ -77,7 +77,7 @@ class BackgroundRenderer : Closeable {
             val track=effect.values["matteTrack"] ?: effect.id
             val saved=journal?.at(track,time)
             val exact=saved!=null && abs(saved.raw.time-time)<.00001
-            if (exact && saved!!.signature==signature) {
+            if (exact && saved.signature==signature) {
                 val background=backgroundFrame ?: background(bitmap,effect,max(0.0,backgroundTime-origin))
                 try { Native.backgroundComposite(bitmap,background,plate,saved.final,saved.raw.width,saved.raw.height,BackgroundEffect.options(effect)) }
                 finally { if (backgroundFrame==null) background.recycle() }

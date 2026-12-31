@@ -13,6 +13,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
     private val tenBit: Boolean = false, softwareOnly: Boolean = false, private val surface: Surface? = null,
     surfaceAspect: Double = 0.0, private val depthId: Int? = null, depthIndex: Int = 0,
     private val preview: Boolean = false, private val sampleStepUs: Long = 0) : Closeable {
+    internal class CompositionRequired : IllegalArgumentException("This video requires composition")
     private val mirrored = SourceMirror.enabled(path)
     private val extractor = MediaExtractor()
     private val codec: MediaCodec
@@ -84,7 +85,7 @@ class VideoDecoder(path: String, private val rawColor: Boolean = false, private 
                 standard == MediaFormat.COLOR_STANDARD_BT2020 || abs(aspect / surfaceAspect - 1) > .001 ||
                 pixelRatio("sar-width") != pixelRatio("sar-height")) {
                 extractor.release()
-                throw IllegalArgumentException("This video requires composition")
+                throw CompositionRequired()
             }
         }
         if (surface == null && sourceHdr && (linear || android.os.Build.VERSION.SDK_INT >= 31)) {

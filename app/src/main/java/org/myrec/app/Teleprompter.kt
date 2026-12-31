@@ -261,7 +261,7 @@ internal class Teleprompter(
             elevation = u.px(12f).toFloat()
             isOutsideTouchable = true
             inputMethodMode = PopupWindow.INPUT_METHOD_NEEDED
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            softInputMode = SafeArea.keyboardMode
         }
         popup = window
         window.setOnDismissListener { if (popup === window) popup = null }

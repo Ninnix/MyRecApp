@@ -96,6 +96,8 @@ class CaptureRecorder internal constructor(
     fun appendAudio(pcm: FloatArray,timestamp: Long) { audio?.append(pcm,timestamp) }
     fun start() {
         began=true; resumeAfter=System.nanoTime(); clock.start(resumeAfter,waitForVideo=true)
+        // The priming frame may still consume the first sync request.
+        syncAt=resumeAfter
         syncFrame()
     }
     fun videoFrame(timestamp: Long) {

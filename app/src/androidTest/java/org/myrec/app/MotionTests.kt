@@ -26,7 +26,7 @@ object MotionTests {
                     val root = instrumentation.uiAutomation.rootInActiveWindow
                     val node = root?.findAccessibilityNodeInfosByText(name)?.firstOrNull { it.text?.toString() == name }
                     clicked = node?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
-                    node?.recycle(); root?.recycle()
+                    node?.recycleIfPooled(); root?.recycleIfPooled()
                     if (!clicked) Thread.sleep(50)
                 }
             }

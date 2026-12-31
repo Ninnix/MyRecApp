@@ -49,7 +49,8 @@ class RecordingReadings {
         if (peak >= .988f) lastClip = now
         lastAudio = now
     }
-    fun arriving(now: Long) = lastAudio != Long.MIN_VALUE && now - lastAudio in 0..800_000_000
+    // Audio can advance between the UI sampling its clock and reading lastAudio.
+    fun arriving(now: Long) = lastAudio >= now - 800_000_000L
     fun clipping(now: Long) = lastClip != Long.MIN_VALUE && now - lastClip in 0..350_000_000
     fun clearLevel() { peakDB = -160f; lastClip = Long.MIN_VALUE }
     fun reset() { lastAudio = Long.MIN_VALUE; clearLevel() }

@@ -62,7 +62,7 @@ class FrontLightColorPicker(a: MainActivity, initial: Int, scale: Float,
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             attributes=attributes.apply { dimAmount=.35f }
-            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            setSoftInputMode(SafeArea.keyboardMode)
         }
         render(); update()
     }

@@ -3,11 +3,14 @@ package org.myrec.app
 import android.app.Instrumentation
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.SurfaceTexture
 import android.view.Gravity
 import android.view.Surface
 import android.view.TextureView
 import android.widget.FrameLayout
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.*
 import org.json.JSONArray
@@ -85,22 +88,31 @@ object HdrColorTest {
                 Triple(true, false, 3),
                 Triple(true, false, 4),
             )) {
-            val view = TextureView(activity)
+            lateinit var view: TextureView
+            val available = CountDownLatch(1)
+            val displayed = CountDownLatch(1)
+            lateinit var surface: Surface
             var renderer: CameraComposition? = null
             val failure = AtomicReference<Throwable>()
             try {
                 main {
+                    view = TextureView(activity)
+                    view.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) = available.countDown()
+                        override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {}
+                        override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = displayed.countDown()
+                        override fun onSurfaceTextureDestroyed(texture: SurfaceTexture) = true
+                    }
                     activity.root.addView(view, FrameLayout.LayoutParams(320, 180, Gravity.CENTER))
                 }
-                var available = false
-                repeat(50) {
-                    main { available = view.isAvailable }
-                    if (!available) Thread.sleep(50)
+                check(available.await(10, TimeUnit.SECONDS)) { "Colour test window unavailable" }
+                main {
+                    val texture = checkNotNull(view.surfaceTexture) { "Colour test window detached" }
+                    texture.setDefaultBufferSize(320, 180)
+                    surface = Surface(texture)
                 }
-                check(available) { "Colour test window unavailable" }
-                main { view.surfaceTexture!!.setDefaultBufferSize(320, 180) }
                 renderer =
-                    CameraComposition(Surface(view.surfaceTexture), 320, 180, hdr,planar=hdr && planar) {
+                    CameraComposition(surface, 320, 180, hdr,planar=hdr && planar) {
                         failure.set(it)
                     }
                 val gamut=if (primaries>=3) 1 else primaries
@@ -196,7 +208,7 @@ object HdrColorTest {
                         writer.queueInputImage(image)
                         Thread.sleep(50)
                     }
-                    Thread.sleep(300)
+                    check(displayed.await(5, TimeUnit.SECONDS)) { "Colour preview received no frames" }
                     if (recording != null) {
                         Thread.sleep(500)
                         recording.stop()
@@ -210,7 +222,10 @@ object HdrColorTest {
                         JSONArray(renderer.inputDataSpaces()),
                     )
                     var bitmap: Bitmap? = null
-                    main { bitmap = view.bitmap }
+                    main {
+                        check(view.isAvailable && view.isShown && surface.isValid) { "Colour preview lost its surface" }
+                        bitmap = view.bitmap
+                    }
                     val image = checkNotNull(bitmap)
                     val actual = JSONArray()
                     val expected = JSONArray()

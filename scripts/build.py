@@ -53,15 +53,16 @@ def native():
         '-landroid', '-ljnigraphics', '-llog', '-lm', '-ldl')
     shutil.copyfile(ROOT / '.build/runtime-sources/onnxruntime-current/libonnxruntime.so', lib / 'libonnxruntime.so')
     shutil.copyfile(ROOT / '.build/runtime-sources/ncnn-20261020/libncnn.so', lib / 'libncnn.so')
+    cmake = SDK / 'cmake/3.31.6/bin/cmake'
     rn = ROOT / '.build/runtime-sources/rnnoise-0.1'
     if rn.exists():
+        run(cmake, f'-DRN={rn}', f'-DRNN_C={BUILD / "rnn.c"}', '-P', ROOT / 'scripts/rnnoise.cmake')
         run(clang, '-std=c11', '-O3', '-fPIC', '-shared', '-DRNNOISE_BUILD', '-D__ANDROID__',
             '-Wl,-z,max-page-size=16384', '-I' + str(rn / 'include'), '-I' + str(rn / 'src'),
-            *[rn / ('src/' + s + '.c') for s in ['denoise', 'rnn', 'rnn_data', 'pitch', 'kiss_fft', 'celt_lpc']],
+            BUILD / 'rnn.c', *[rn / ('src/' + s + '.c') for s in ['denoise', 'rnn_data', 'pitch', 'kiss_fft', 'celt_lpc']],
             '-o', lib / 'librnnoise.so', '-lm')
 
     qwen_build = BUILD / 'qwen'
-    cmake = SDK / 'cmake/3.31.6/bin/cmake'
     ninja = SDK / 'cmake/3.31.6/bin/ninja'
     run(cmake, '-S', ROOT / 'scripts/qwen', '-B', qwen_build, '-G', 'Ninja',
         '-DCMAKE_MAKE_PROGRAM=' + str(ninja),

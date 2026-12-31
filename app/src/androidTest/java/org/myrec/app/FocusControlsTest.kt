@@ -147,7 +147,7 @@ object FocusControlsTest {
                         var rotation = 0
                         onMain {
                             val sensor = lens.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-                            rotation = CameraOrientation.recording(sensor, a.windowManager.defaultDisplay.rotation * 90, false)
+                            rotation = CameraOrientation.recording(sensor, a.root.display.rotation * 90, false)
                             previewTap(.28, .34)
                         }
                         waitFor { region() != null }

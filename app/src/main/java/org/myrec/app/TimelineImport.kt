@@ -110,7 +110,7 @@ object TimelineImport {
                 pending?.let { join ->
                     val a=seconds(join.getJSONObject("in_offset"));val b=seconds(join.getJSONObject("out_offset"));require(a>=0 && b>=0 && a+b>0)
                     val left=previous!!.project.clips.filter { abs(it.end-cursor)<.00001 };val right=part.project.clips.filter { abs(it.start-cursor)<.00001 }
-                    if (left.size!=1 || right.size!=1 || previous!!.project.transitions.isNotEmpty() || part.project.transitions.isNotEmpty()) unsupported("dissolves between layered compositions")
+                    if (left.size!=1 || right.size!=1 || previous.project.transitions.isNotEmpty() || part.project.transitions.isNotEmpty()) unsupported("dissolves between layered compositions")
                     val before=left.single();val after=right.single();require(before.frozen==null && after.frozen==null && before.video==after.video && after.sourceIn>=a*after.rate)
                     before.sourceOut+=b*before.rate;after.start-=a;after.sourceIn-=a*after.rate
                     if (before.video) p.transitions.add(Transition(at=cursor+(b-a)/2,duration=a+b,leftId=before.id,rightId=after.id,overlap=a+b,controls=TransitionControls()))

@@ -181,7 +181,7 @@ object CameraPreviewTest {
                     )
                     File(folder, "$name-transform.txt")
                         .writeText(
-                            "rotation=${a.windowManager.defaultDisplay.rotation}, texture=${texture.width}x${texture.height}\n" +
+                            "rotation=${a.root.display.rotation}, texture=${texture.width}x${texture.height}\n" +
                                 "matrix=${matrix.toList()}\nsurface=${surface.toList()}\n"
                         )
                 }

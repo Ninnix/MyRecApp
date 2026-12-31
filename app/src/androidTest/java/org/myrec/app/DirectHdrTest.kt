@@ -40,7 +40,7 @@ object DirectHdrTest {
         val rotation =
             CameraOrientation.recording(
                 chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
-                activity.windowManager.defaultDisplay.rotation * 90,
+                activity.root.display.rotation * 90,
                 false,
             )
         val recorder=CaptureRecorder(target,1920,1080,30,rotation,true,activity.audioCache) { failure.set(it) }

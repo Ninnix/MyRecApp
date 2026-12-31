@@ -214,7 +214,7 @@ object ReferenceTests {
                         val window = instrumentation.uiAutomation.rootInActiveWindow
                         val messages = window?.findAccessibilityNodeInfosByText(policy.lineSequence().first { it.isNotBlank() }) ?: emptyList()
                         shown = messages.any { it.text?.toString() == policy }
-                        messages.forEach { it.recycle() }; window?.recycle()
+                        messages.forEach { it.recycleIfPooled() }; window?.recycleIfPooled()
                         if (!shown) Thread.sleep(50)
                     }
                 }

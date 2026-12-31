@@ -2,6 +2,7 @@ package org.myrec.app
 
 import android.content.Context
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.view.MotionEvent
 import android.view.View
@@ -10,6 +11,13 @@ import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction as Action
 import android.view.accessibility.AccessibilityNodeProvider
+
+internal fun AccessibilityNodeInfo.switchState(checked: Boolean) {
+    @Suppress("DEPRECATION")
+    if (Build.VERSION.SDK_INT >= 36)
+        setChecked(if (checked) AccessibilityNodeInfo.CHECKED_STATE_TRUE else AccessibilityNodeInfo.CHECKED_STATE_FALSE)
+    else isChecked = checked
+}
 
 internal class EditorAccessibility(private val view: View, private val entries: () -> List<Item>) : AccessibilityNodeProvider() {
     data class Item(
@@ -34,13 +42,18 @@ internal class EditorAccessibility(private val view: View, private val entries: 
     private fun item(id: Int) = entries().firstOrNull { id(it) == id }
 
     override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
-        if (virtualViewId == HOST_VIEW_ID) return AccessibilityNodeInfo.obtain(view).apply {
+        val item = if (virtualViewId == HOST_VIEW_ID) null else item(virtualViewId) ?: return null
+        @Suppress("DEPRECATION")
+        val node = when {
+            Build.VERSION.SDK_INT >= 30 -> AccessibilityNodeInfo(view, virtualViewId)
+            virtualViewId == HOST_VIEW_ID -> AccessibilityNodeInfo.obtain(view)
+            else -> AccessibilityNodeInfo.obtain(view, virtualViewId)
+        }
+        if (item == null) return node.apply {
             view.onInitializeAccessibilityNodeInfo(this)
             entries().forEach { addChild(view, id(it)) }
         }
-        val item = item(virtualViewId) ?: return null
-        return AccessibilityNodeInfo.obtain().apply {
-            setSource(view, virtualViewId)
+        return node.apply {
             setParent(view)
             packageName = view.context.packageName
             className = if (item.range != null) "android.widget.SeekBar" else "android.widget.Button"
@@ -53,16 +66,24 @@ internal class EditorAccessibility(private val view: View, private val entries: 
             isLongClickable = item.longClick != null
             isVisibleToUser = view.isShown && view.windowVisibility == View.VISIBLE
             isAccessibilityFocused = focused == virtualViewId
-            setBoundsInParent(item.bounds)
+            @Suppress("DEPRECATION")
+            if (Build.VERSION.SDK_INT < 29) setBoundsInParent(item.bounds)
             val xy = IntArray(2)
+            if (Build.VERSION.SDK_INT >= 34) {
+                view.getLocationInWindow(xy)
+                setBoundsInWindow(Rect(item.bounds).apply { offset(xy[0], xy[1]) })
+            }
             view.getLocationOnScreen(xy)
             setBoundsInScreen(Rect(item.bounds).apply { offset(xy[0], xy[1]) })
             addAction(if (isAccessibilityFocused) Action.ACTION_CLEAR_ACCESSIBILITY_FOCUS else Action.ACTION_ACCESSIBILITY_FOCUS)
             if (isClickable) addAction(Action.ACTION_CLICK)
             if (isLongClickable) addAction(Action.ACTION_LONG_CLICK)
             item.range?.let {
-                rangeInfo = AccessibilityNodeInfo.RangeInfo.obtain(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT,
-                    it.start, it.endInclusive, item.progress)
+                val type = AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT
+                @Suppress("DEPRECATION")
+                rangeInfo = if (Build.VERSION.SDK_INT >= 30)
+                    AccessibilityNodeInfo.RangeInfo(type, it.start, it.endInclusive, item.progress)
+                else AccessibilityNodeInfo.RangeInfo.obtain(type, it.start, it.endInclusive, item.progress)
                 addAction(Action.ACTION_SET_PROGRESS)
                 addAction(Action.ACTION_SCROLL_FORWARD)
                 addAction(Action.ACTION_SCROLL_BACKWARD)
@@ -139,7 +160,9 @@ internal class EditorAccessibility(private val view: View, private val entries: 
     private fun event(id: Int, type: Int) {
         if (id == View.NO_ID || !manager.isEnabled) return
         val entry = item(id)
-        val event = AccessibilityEvent.obtain(type).apply {
+        @Suppress("DEPRECATION")
+        val event = if (Build.VERSION.SDK_INT >= 30) AccessibilityEvent(type) else AccessibilityEvent.obtain(type)
+        event.apply {
             setSource(view, id)
             packageName = view.context.packageName
             className = "android.view.View"

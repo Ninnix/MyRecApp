@@ -106,7 +106,7 @@ internal class EditorDialog(
                 minHeight = u.px(50f)
                 requestFocus()
                 window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or
-                    WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                    SafeArea.keyboardMode)
             }
             if (maxLines == 1) {
                 imeOptions = EditorInfo.IME_ACTION_DONE

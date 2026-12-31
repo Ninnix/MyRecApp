@@ -195,6 +195,7 @@ object CaptureCadenceTests {
         val sensor=mutableListOf<Long>()
         val preview=mutableListOf<Long>()
         val clips=mutableMapOf<Int,Clip>()
+        fun state()="ready=${c.readyToRecord}, queued=${c.startRequested}, saving=${c.finalizing}, audio=${c.microphoneReceiving}, recording=${c.recording}, paused=${c.paused}, elapsed=${c.elapsedSeconds()}, message=${a.lastMessage}"
         fun waitFor(condition: () -> Boolean) {
             val end=SystemClock.uptimeMillis()+20000
             while (SystemClock.uptimeMillis()<end) {
@@ -203,7 +204,7 @@ object CaptureCadenceTests {
                 if (ready) return
                 Thread.sleep(25)
             }
-            error("Capture timed out. ${a.lastMessage}")
+            main { error("Capture timed out. ${state()}") }
         }
         main {
             a.captureSettings.edit().putString("quality","1080p").putInt("fps",30).apply()
@@ -225,7 +226,7 @@ object CaptureCadenceTests {
                     check(a.captureSettings.getInt("fps",30)==previous && a.lastMessage.contains("cannot record $fps fps"))
                     report.put("$fps","Unavailable. ${a.lastMessage}"); output.writeText(report.toString(2)); return@test
                 }
-                Thread.sleep(850)
+                waitFor { c.readyToRecord && c.latestResult!=null && c.microphoneReceiving && !c.finalizing }
                 val before=a.editor.project.clips.size
                 val data=JSONObject()
                 var pressed=0L
@@ -249,7 +250,7 @@ object CaptureCadenceTests {
                     end=c.elapsedSeconds()
                     data.put("sensor",synchronized(sensor) { cadence(sensor,fps) })
                         .put("preview",cadence(preview,fps))
-                    check(c.recording && !c.paused)
+                    check(c.recording && !c.paused) { state() }
                     pressed=System.nanoTime()
                     c.recordButton()
                     data.put("stop_ui_ms",(System.nanoTime()-pressed)/1e6)
@@ -302,8 +303,9 @@ object CaptureCadenceTests {
                 main {
                     a.editor.load(Project(name="Successive takes"))
                     c.setFrameRate(30)
-                    c.recordButton()
                 }
+                waitFor { c.readyToRecord && c.microphoneReceiving && !c.finalizing }
+                main { c.recordButton() }
                 waitFor { c.recording && c.elapsedSeconds()>1.3 }
                 main {
                     c.recordButton()
@@ -319,6 +321,31 @@ object CaptureCadenceTests {
                         checkNotNull(decoder.frame(0.0,160,90)).recycle()
                         checkNotNull(decoder.frame(clip.duration-.08,160,90)).recycle()
                     }
+                }
+            }
+            test("a queued restart waits for microphone recovery and a second tap cancels it") {
+                val microphone=Capture::class.java.getDeclaredField("microphone").apply { isAccessible=true }.get(c) as LiveMicrophone
+                val before=a.editor.project.clips.size
+                main { c.recordButton() }
+                waitFor { c.recording && c.elapsedSeconds()>1.3 }
+                main {
+                    c.recordButton()
+                    c.recordButton()
+                    microphone.stop()
+                    check(c.startRequested && !c.microphoneReceiving)
+                }
+                waitFor { c.recording && c.microphoneReceiving && c.elapsedSeconds()>1.3 }
+                main {
+                    c.recordButton()
+                    c.recordButton()
+                    check(c.startRequested)
+                    c.recordButton()
+                    check(!c.startRequested)
+                }
+                waitFor { !c.finalizing && c.microphoneReceiving }
+                main {
+                    check(!c.startRequested && !c.recording && a.editor.project.clips.size==before+2) { state() }
+                    check(a.editor.project.clips.takeLast(2).all { it.duration>1 && it.audio && it.video })
                 }
             }
         } finally {
@@ -347,11 +374,14 @@ object CaptureCadenceTests {
             val vsync=mutableListOf<Long>()
             val clock=object: android.view.Choreographer.FrameCallback {
                 var last=0L
-                var direct: DirectPreview?=null
+                var visible=0
+                var available=0
                 override fun doFrame(time: Long) {
-                    if (direct==null) direct=(0 until a.root.childCount).map(a.root::getChildAt).filterIsInstance<DirectPreview>().firstOrNull()
+                    val direct=a.editorView.directPreview
                     if (a.editor.cursor in .75..4.75) {
                         vsync.add(time/1000)
+                        if (direct?.isAvailable==true) available++
+                        if (direct?.showing==true) visible++
                         val stamp=direct?.surfaceTexture?.timestamp ?: 0L
                         if (stamp!=last && direct?.showing==true) shown.add(time/1000)
                         last=stamp
@@ -373,11 +403,41 @@ object CaptureCadenceTests {
                     a.playback.pause()
                 }
             }
-            check(shown.isNotEmpty()) { "No visible direct preview for $fps fps" }
+            check(shown.isNotEmpty()) { "No visible direct preview for $fps fps. Vsync=${vsync.size}, available=${clock.available}, visible=${clock.visible}, timestamp=${clock.last}, message=${a.lastMessage}" }
             val data=report.getJSONObject("$fps")
             data.put("editor_ui",cadence(vsync,fps)).put("editor_video",cadence(shown,fps))
             output.writeText(report.toString(2))
             check(shown.size>=fps*2) { data }
+        }
+        test("preview accepts a different codec clock only after fresh texture updates") {
+            lateinit var view: DirectPreview
+            main {
+                view=DirectPreview(a)
+                a.root.addView(view,64,64)
+            }
+            try {
+                waitFor { view.surface!=null }
+                main { view.present(checkNotNull(view.surface),Long.MAX_VALUE,SurfaceEdit.plain) }
+                for (i in 1..2) {
+                    main {
+                        val surface=checkNotNull(view.surface)
+                        val canvas=surface.lockCanvas(null)
+                        canvas.drawColor(if (i==1) android.graphics.Color.RED else android.graphics.Color.GREEN)
+                        surface.unlockCanvasAndPost(canvas)
+                    }
+                    waitFor { view.presented>=i }
+                    main { check(view.showing==(i==2)) }
+                }
+                main {
+                    view.hide()
+                    view.present(checkNotNull(view.surface),System.nanoTime(),SurfaceEdit.plain)
+                    check(!view.showing)
+                    check(view.playbackSurface()!=null)
+                }
+                waitFor { view.playbackSurface()==null }
+                main { check(view.surface?.isValid==true && !view.showing) }
+                waitFor { view.playbackSurface()!=null }
+            } finally { main { a.root.removeView(view) } }
         }
     }
 

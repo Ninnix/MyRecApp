@@ -71,7 +71,7 @@ object ToolWorkspaceTests {
                 val original=android.content.res.Configuration(resources.configuration)
                 try {
                     onMain {
-                        resources.updateConfiguration(android.content.res.Configuration(original).apply { fontScale=2f },resources.displayMetrics)
+                        resources.testConfiguration(android.content.res.Configuration(original).apply { fontScale=2f })
                         a.editor.select(a.editor.project.clips.single())
                         a.panels.pauses()
                     }
@@ -112,7 +112,7 @@ object ToolWorkspaceTests {
                 } finally {
                     onMain {
                         a.panels.close()
-                        resources.updateConfiguration(original,resources.displayMetrics)
+                        resources.testConfiguration(original)
                         a.editor.load(before.duplicate())
                         a.editor.cursor=0.0
                     }

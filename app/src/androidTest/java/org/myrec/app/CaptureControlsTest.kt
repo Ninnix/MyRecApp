@@ -224,17 +224,17 @@ object CaptureControlsTest {
                 val playback="Allow audio playback"
                 val protect="Protect recording audio"
                 open()
-                check(!control(playback).isChecked)
+                check(!control(playback).switchIsOn())
                 click(playback)
                 click("Set up Do Not Disturb")
                 check(instrumentation.uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("Quick Settings").any { it.isVisibleToUser })
-                check(!control(protect).isChecked)
+                check(!control(protect).switchIsOn())
                 click(protect)
                 click("Done")
                 open()
-                check(control(playback).isChecked)
+                check(control(playback).switchIsOn())
                 click(playback)
-                check(control(protect).isChecked)
+                check(control(protect).switchIsOn())
                 click(protect)
                 click("Done")
                 check(!prefs.getBoolean("allowAudioPlayback",true) && !prefs.getBoolean("protectRecordingAudio",true))
@@ -325,7 +325,7 @@ object CaptureControlsTest {
                     check(stable.isLongClickable && stable.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_LONG_CLICK))
                     Thread.sleep(200)
                     check("stabilization" in a.lastMessage.lowercase() && control("Stabilize").isSelected==before)
-                    check(control("Use two cameras", canTryPair).isChecked.not())
+                    check(control("Use two cameras", canTryPair).switchIsOn().not())
                     instrumentation.uiAutomation.takeScreenshot()?.let { image ->
                         File(folder, "$name-camera-settings.png").outputStream().use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
                         image.recycle()
@@ -694,7 +694,7 @@ object CaptureControlsTest {
             Handler(thread.looper),
         )
         val file = File(folder, "resized-inset.mp4")
-        val recorder = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(a) else MediaRecorder()
+        val recorder = a.testRecorder()
         var renderer: CameraComposition? = null
         var started = false
         try {

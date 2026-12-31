@@ -129,7 +129,8 @@ object ResponsiveLayoutTests {
                             if (v is ListView) scroll=v
                             if (v is ViewGroup) repeat(v.childCount) { visit(v.getChildAt(it)) }
                         }
-                        visit(a.root);scroll!!.setSelection(scroll!!.adapter.count-1)
+                        visit(a.root)
+                        checkNotNull(scroll).apply { setSelection(adapter.count-1) }
                     }
                     Thread.sleep(200)
                     main { scroll!!.setSelection(0) }

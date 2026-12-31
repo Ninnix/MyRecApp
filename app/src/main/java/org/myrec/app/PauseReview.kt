@@ -99,7 +99,7 @@ object PauseDetector {
         }
         for (i in first until last) {
             val level = levels[i]
-            val probability = if (dialogue) speech!![i].toInt() and 255 else 255
+            val probability = if (dialogue) speech[i].toInt() and 255 else 255
             // A classifier can retain voice confidence into digital silence.
             val quiet = if (!dialogue || level==0f) level <= threshold else
                 level <= threshold && probability < 102 || level <= noise && probability < 31

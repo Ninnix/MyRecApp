@@ -73,6 +73,8 @@ internal class DirectPreview @JvmOverloads constructor(context: Context, private
     var showing = false
         private set
     private var firstFrame = 0L
+    private var submittedAt = 0L
+    private var retryAt = 0L
     private var edit=SurfaceEdit.plain
     private var filter:Paint?=null
     internal var presented=0L
@@ -93,6 +95,19 @@ internal class DirectPreview @JvmOverloads constructor(context: Context, private
         })
     }
 
+    // A codec can accept buffers without ever updating the texture. Let
+    // playback draw bitmaps while it releases and reopens that decoder.
+    fun playbackSurface(): Surface? {
+        val now = System.nanoTime()
+        if (now < retryAt) return null
+        if (!showing && firstFrame != 0L && now - firstFrame > 350_000_000L) {
+            firstFrame = 0L
+            retryAt = now + 1_000_000_000L
+            return null
+        }
+        return surface?.takeIf { it.isValid }
+    }
+
     fun present(target:Surface,timestamp:Long,settings:SurfaceEdit) {
         if (surface !== target) return
         if (edit!=settings) {
@@ -104,6 +119,7 @@ internal class DirectPreview @JvmOverloads constructor(context: Context, private
         }
         if (firstFrame!=0L) return
         firstFrame = timestamp
+        submittedAt = presented
         reveal(surfaceTexture)
     }
 
@@ -129,12 +145,16 @@ internal class DirectPreview @JvmOverloads constructor(context: Context, private
     }
 
     private fun reveal(texture: SurfaceTexture?) {
-        if (showing || firstFrame == 0L || texture == null || texture.timestamp < firstFrame) return
+        if (showing || firstFrame == 0L || texture == null) return
+        // Some codecs deliver stream timestamps instead of the release clock.
+        // Allow one queued picture from the old clip to pass before trusting updates.
+        if (texture.timestamp < firstFrame && presented - submittedAt < 2) return
         showing = true
         changed()
     }
 
     override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+        retryAt = 0L
         surface = Surface(texture)
     }
 

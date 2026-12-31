@@ -4,6 +4,7 @@ import android.graphics.Rect
 import android.os.Build
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowManager
 
 internal object SafeArea {
     fun window(insets: WindowInsets): Rect {
@@ -12,6 +13,16 @@ internal object SafeArea {
             val edges = insets.getInsets(types)
             return Rect(edges.left, edges.top, edges.right, edges.bottom)
         }
+        return legacyWindow(insets)
+    }
+
+    // Before Android 11 there is no typed inset for the keyboard.
+    @Suppress("DEPRECATION")
+    val keyboardMode = if (Build.VERSION.SDK_INT < 30) WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        else WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED
+
+    @Suppress("DEPRECATION")
+    private fun legacyWindow(insets: WindowInsets): Rect {
         val cutout = insets.displayCutout
         return Rect(maxOf(insets.systemWindowInsetLeft, cutout?.safeInsetLeft ?: 0),
             maxOf(insets.systemWindowInsetTop, cutout?.safeInsetTop ?: 0),

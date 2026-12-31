@@ -89,7 +89,7 @@ class RecordedBackground(val path: File,private val fps: Int,private val publish
                 finally {
                     stageTime?.invoke("read_to_render",(System.nanoTime()-sample.started)/1e6)
                     prepared?.background?.recycle()
-                    if (start!=null) frameWork?.finish(start)
+                    if (start!=null) frameWork.finish(start)
                 }
             }
             catch (error: Throwable) { sample.bitmap.recycle();problem=error;failure(error) }

@@ -166,6 +166,6 @@ class ReferenceToggle @JvmOverloads constructor(context: Context, private val un
         super.onInitializeAccessibilityNodeInfo(info)
         info.className = "android.widget.Switch"
         info.isCheckable = true
-        info.isChecked = checked
+        info.switchState(checked)
     }
 }

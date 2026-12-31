@@ -509,7 +509,7 @@ class Panels(private val a: MainActivity) {
                     super.onInitializeAccessibilityNodeInfo(host, info)
                     info.className = "android.widget.Switch"
                     info.isCheckable = true
-                    info.isChecked = checked
+                    info.switchState(checked)
                 }
             }
         card.setOnClickListener {
@@ -835,7 +835,8 @@ class Panels(private val a: MainActivity) {
 
                     override fun setColorFilter(filter: ColorFilter?) {}
 
-                    @Suppress("DEPRECATION") override fun getOpacity() = PixelFormat.OPAQUE
+                    @Deprecated("Android no longer uses drawable opacity")
+                    override fun getOpacity() = PixelFormat.OPAQUE
                 }
             if (title != "Transition") (body.getChildAt(0) as? FrameLayout)?.setBackgroundColor(BG)
         }

@@ -59,7 +59,9 @@ class Capture internal constructor(
         updateRequest()
     }
     private val displays = activity.getSystemService(DisplayManager::class.java)
-    private var displayRotation = activity.windowManager.defaultDisplay.rotation
+    private val currentDisplay get() = display ?: activity.window.decorView.display
+    private val currentRotation get() = currentDisplay?.rotation ?: Surface.ROTATION_0
+    private var displayRotation = currentRotation
     private var physicalRotation: Int? = null
     private val orientationListener = object : OrientationEventListener(activity) {
         override fun onOrientationChanged(angle: Int) {
@@ -73,7 +75,7 @@ class Capture internal constructor(
             override fun onDisplayRemoved(id: Int) {}
 
             override fun onDisplayChanged(id: Int) {
-                val display = activity.windowManager.defaultDisplay
+                val display = currentDisplay ?: return
                 if (id == display.displayId && display.rotation != displayRotation) {
                     if (!recording && !closed) holdPreview()
                     displayRotation = display.rotation
@@ -397,6 +399,7 @@ class Capture internal constructor(
                     }
                 }
                 recoverMicrophone(now)
+                if (startRequested) resumeStart()
                 if (liveEffects.any { it.enabled && it.kind in BackgroundEffect.kinds } && texture.isAvailable && failedEffectGeneration!=effectGeneration.toLong())
                     updateLiveFrame()
                 overlay.invalidate()
@@ -1029,35 +1032,22 @@ class Capture internal constructor(
                         }
                     }
                 }
-            if (Build.VERSION.SDK_INT >= 33) {
-                val outputs =
-                    surfaces.mapIndexed { index, surface ->
-                        OutputConfiguration(surface).apply {
-                            if (hdr)
-                                setDynamicRangeProfile(
-                                    android.hardware.camera2.params.DynamicRangeProfiles.HLG10
-                                )
-                            if (index > 0 || composition!=null) {
-                                setMirrorMode(OutputConfiguration.MIRROR_MODE_NONE)
-                                setTimestampBase(OutputConfiguration.TIMESTAMP_BASE_MONOTONIC)
-                            }
+            val outputs = surfaces.mapIndexed { index, surface ->
+                OutputConfiguration(surface).apply {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        if (hdr) setDynamicRangeProfile(android.hardware.camera2.params.DynamicRangeProfiles.HLG10)
+                        if (index > 0 || composition!=null) {
+                            setMirrorMode(OutputConfiguration.MIRROR_MODE_NONE)
+                            setTimestampBase(OutputConfiguration.TIMESTAMP_BASE_MONOTONIC)
                         }
                     }
-                val config=SessionConfiguration(
-                            SessionConfiguration.SESSION_REGULAR,
-                            outputs,
-                            { command -> ui.post(command) },
-                            callback,
-                        )
-                        .apply {
-                            if (hdr)
-                                HdrRecorder.colorSpace(
-                                    this,
-                                    chars,composition!!.inputFormat,
-                                )
-                        }
-                configureSession(camera,builder) { camera.createCaptureSession(config) }
-            } else configureSession(camera,builder) { camera.createCaptureSession(surfaces,callback,ui) }
+                }
+            }
+            val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs,
+                { command -> ui.post(command) }, callback)
+            if (Build.VERSION.SDK_INT >= 33 && hdr)
+                HdrRecorder.colorSpace(config, chars, composition!!.inputFormat)
+            configureSession(camera,builder) { camera.createCaptureSession(config) }
         } catch (e: Exception) {
             ui.post {
                 if (device!==camera || generation!=colorGeneration) return@post
@@ -1377,7 +1367,7 @@ class Capture internal constructor(
             texture.preferVideoRate(if (captureFps==60) 120 else captureFps)
             val buffer=previewBufferSize()
             texture.setTransform(Matrix())
-            val rotation = activity.windowManager.defaultDisplay.rotation
+            val rotation = currentRotation
             val timestamp = it.configure(
                 dualLayout,
                 dualSwapped,
@@ -1393,7 +1383,7 @@ class Capture internal constructor(
         val w = texture.width.toFloat()
         val h = texture.height.toFloat()
         if (w == 0f || h == 0f) return
-        val rotation = activity.windowManager.defaultDisplay.rotation
+        val rotation = currentRotation
         val chars = cameraInfo[cameraId] ?: return
         val sensor = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         recordingSurface?.rotate(
@@ -1563,6 +1553,7 @@ class Capture internal constructor(
         if (inCall == callOwnsAudio) return
         callOwnsAudio = inCall
         if (inCall) {
+            startRequested=false
             if (recording && !paused) {
                 pause()
                 activity.message("Phone call interrupted the microphone. Recording paused.")
@@ -1818,6 +1809,7 @@ class Capture internal constructor(
     private fun releaseMicrophoneRoute() {
         if (communicationRoute < 0) return
         try {
+            @Suppress("DEPRECATION") // API 28–30 only support the SCO route.
             if (Build.VERSION.SDK_INT >= 31) audioManager.clearCommunicationDevice()
             else {
                 audioManager.isBluetoothScoOn = false
@@ -1839,6 +1831,7 @@ class Capture internal constructor(
         releaseMicrophoneRoute()
         previousAudioMode = audioManager.mode
         try {
+            @Suppress("DEPRECATION") // setCommunicationDevice was added in API 31.
             if (Build.VERSION.SDK_INT >= 31) {
                 val devices =
                     audioManager.availableCommunicationDevices.filter { it.type == input.type }
@@ -1886,7 +1879,38 @@ class Capture internal constructor(
 
     private var prepared: CaptureRecorder.Encoders?=null
     private var preparing: CaptureRecorder.Format?=null
-    private var startRequested=false
+    private var startDeadline=0L
+    internal var startRequested=false
+        private set(value) {
+            field=value
+            startDeadline=0L
+        }
+
+    // Sealing a take, reopening the microphone and warming the next encoder
+    // finish independently. Keep the tap cancellable until all three are ready.
+    private fun resumeStart() {
+        if (closed || finalizing || !startRequested) return
+        val now=System.nanoTime()
+        if (startDeadline==0L) startDeadline=now+3_000_000_000L
+        if (now>=startDeadline || callOwnsAudio) {
+            startRequested=false
+            activity.message(when {
+                callOwnsAudio -> "Waiting for the phone call to end."
+                !readyToRecord -> "Waiting for camera"
+                !microphoneReceiving -> "Waiting for the selected microphone"
+                else -> "Cannot prepare recording"
+            })
+            return
+        }
+        if (!readyToRecord) return
+        if (prepared?.format!=recordingFormat()) {
+            prepareEncoders()
+            return
+        }
+        if (!microphone.running || !microphoneReceiving) return
+        startRequested=false
+        start()
+    }
 
     private fun discardEncoders() {
         preparing=null
@@ -1914,9 +1938,11 @@ class Capture internal constructor(
                     preparing=null
                     prepared=result.getOrNull()
                     if (startRequested) {
-                        startRequested=false
-                        if (prepared!=null) start()
-                        else activity.message(result.exceptionOrNull()?.message ?: "Cannot prepare recording")
+                        if (prepared!=null) resumeStart()
+                        else {
+                            startRequested=false
+                            activity.message(result.exceptionOrNull()?.message ?: "Cannot prepare recording")
+                        }
                     }
                 }
             }
@@ -1975,24 +2001,32 @@ class Capture internal constructor(
         if (!activity.saveProject()) return
         if (!microphone.running || !microphone.readings.arriving(System.nanoTime())) {
             startMeter()
-            activity.message("Waiting for the selected microphone")
+            startRequested=true
             return
         }
         microphone.actual?.let { microphoneRoute.select(MicrophoneInput(it).key) }
         if (composition==null) { session?.close(); session=null }
         val file=File(store.media,"recording-${System.currentTimeMillis()}.mp4")
         var next: CaptureRecorder?=null
+        fun interrupted(error: Throwable, reason: String) {
+            ui.post {
+                if (next!=null && recorder===next && recording) {
+                    stop()
+                    activity.message(error.message ?: reason)
+                }
+            }
+        }
         try {
             val masks=RecordedBackground(File(store.media,"${file.nameWithoutExtension}.masks"),captureFps,{ bitmap,_ ->
                 ui.post {
-                    if (!recording || closed || recordedBackground==null) bitmap.recycle()
+                    if (!recording || closed || recorder!==next || recordedBackground==null) bitmap.recycle()
                     else {
                         val frame=if (front && dualLayout==4 && mirrorPreview!=mirrorRecording) SourceMirror.flip(bitmap) else bitmap
                         if (focusPeaking && dualLayout==4) Native.focusPeaking(frame)
                         liveFrame?.recycle();liveFrame=frame;liveRecorded=true;overlay.invalidate()
                     }
                 }
-            },{ error -> ui.post { if (recording) stop();activity.message(error.message ?: "Cannot preserve recorded background masks") } },activity)
+            },{ error -> interrupted(error,"Cannot preserve recorded background masks") },activity)
             recordedBackground=masks
             for (fx in liveEffects.filter { it.kind in BackgroundEffect.kinds || ExistingEffects.modern(it) }) {
                 fx.values["origin"]="0.0";fx.values.remove("release");fx.values.remove("triggered");fx.values.remove("rangeStart");fx.values.remove("rangeEnd");fx.values.remove("phaseOffset")
@@ -2002,7 +2036,7 @@ class Capture internal constructor(
             softwareStabilization=if (useEditorStabilization) Effect.create("Stabilize") else null
             receipt=store.beginCapture(activity.editor.project,file,liveEffects.filter { it.kind !in setOf("Dolly Zoom","Crash Zoom") }+listOfNotNull(softwareStabilization),
                 activity.recordingInsertion(), atSite = activity.recordingAtSite())
-            recordingDisplayRotation=activity.windowManager.defaultDisplay.rotation
+            recordingDisplayRotation=currentRotation
             recordingOrientation=cameraOrientation()
             // Keep the preview's coordinate system for composition and lens changes.
             // Only the movie and its masks need to follow gravity under rotation lock.
@@ -2013,17 +2047,14 @@ class Capture internal constructor(
                 if (locked) physicalRotation else null,front,mirrorRecording)
             prepared=null
             val r=CaptureRecorder(file,encoders,movieOrientation,activity.audioCache) { error ->
-                ui.post {
-                    if (recording) stop()
-                    activity.message(error.message ?: "Recording interrupted. Completed footage has been kept.")
-                }
+                interrupted(error,"Recording interrupted. Completed footage has been kept.")
             }
             next=r; recorder=r
             r.onVideoAccepted=masks::accepted;r.onVideoRejected=masks::rejected
             composition?.analysisFrame=masks::offer
             if (composition!=null) composition!!.startRecording(r,videoSize.width,videoSize.height,recordingOrientation)
             else recordingSurface=CameraRecordingSurface(r.surface,videoSize.width,videoSize.height,
-                r::videoFrame) { error -> ui.post { if (recording) stop(); activity.message(error.message ?: "Camera frame processing failed") } }
+                r::videoFrame) { error -> interrupted(error,"Camera frame processing failed") }
             recordingSurface?.apply { analysisRotation=movieOrientation;analysisFrame=masks::offer }
             recordingFile=file
             recording=true; paused=false; duration=0
@@ -2214,7 +2245,7 @@ class Capture internal constructor(
     }
 
     private fun recordingTurned() =
-        (activity.windowManager.defaultDisplay.rotation - recordingDisplayRotation) % 2 != 0
+        (currentRotation - recordingDisplayRotation) % 2 != 0
 
     private fun cameraOrientation(): Int {
         val sensor =
@@ -2222,7 +2253,7 @@ class Capture internal constructor(
                 ?: 90
         return CameraOrientation.recording(
             sensor,
-            activity.windowManager.defaultDisplay.rotation * 90,
+            currentRotation * 90,
             front,
         )
     }

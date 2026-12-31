@@ -29,7 +29,7 @@ class RGBOffsetPads(context: Context, private val scale: Float,
             column.addView(TextView(context).apply {
                 text = name
                 setTextColor(Color.WHITE)
-                textSize = 8 * scale / resources.displayMetrics.scaledDensity
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 8 * scale)
                 gravity = Gravity.CENTER
                 setTypeface(null, Typeface.BOLD)
                 setPadding(0, (5 * scale).roundToInt(), 0, 0)

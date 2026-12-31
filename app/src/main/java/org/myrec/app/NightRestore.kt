@@ -63,10 +63,10 @@ object NightRestore {
             DataInputStream(BufferedInputStream(file.inputStream())).use { input ->
                 check(input.readInt()==0x4e463031 && input.readInt()==width && input.readInt()==height)
                 bitmap=WorkingColor.bitmap(width,height)
-                val bytes=ByteArray(bitmap!!.byteCount);input.readFully(bytes);check(input.read()==-1)
+                val bytes=ByteArray(bitmap.byteCount);input.readFully(bytes);check(input.read()==-1)
                 val expected=inputHash(bytes);check(file.name.substringBefore('.').length==64)
                 val checksum=File(file.path+".sum");check(checksum.readText()==expected)
-                bitmap!!.copyPixelsFromBuffer(ByteBuffer.wrap(bytes));file.setLastModified(System.currentTimeMillis());bitmap
+                bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(bytes));file.setLastModified(System.currentTimeMillis());bitmap
             }
         } catch (_: Exception) { bitmap?.recycle();file.delete();File(file.path+".sum").delete();null }
     }
