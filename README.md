@@ -115,10 +115,10 @@ reference; see the editing guide for current limits.
 Read the [recording guide](docs/RECORDING.md) and
 [editing guide](docs/EDITING.md) for the controls and their limits.
 
-MyRec 0.1.16 starts playback faster after a seek and keeps the playhead
-in place when you pinch the timeline. It reuses soundtrack waveforms and
-speeds up export for simple SDR cuts. Camera changes improve tap focus
-and smooth zoom transitions on supported phones.
+MyRec 0.1.17 shows the camera controls immediately while the live preview
+starts. It improves tap focus at high zoom and keeps faces framed more
+consistently when switching lenses. You can cancel a queued recording
+with a second tap. The editor also recovers when the video preview stalls.
 
 When switching cameras in SDR at up to 1080p30, supported phones keep recording
 from the current camera while the other one starts. See the
@@ -135,7 +135,7 @@ the phone and audio. Existing projects and subtitles remain usable.
 You need Android 9 or later and an ARM64 device. Install MyRec from
 [Google Play](https://play.google.com/store/apps/details?id=org.myrec.app)
 or download the APK from
-[release 0.1.16](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.16).
+[release 0.1.17](https://github.com/Ninnix/MyRecApp/releases/tag/v0.1.17).
 Allow camera and microphone access when you start recording. Open Projects
 to start a project, import video, or continue an existing recording.
 
