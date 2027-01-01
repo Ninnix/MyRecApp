@@ -661,11 +661,14 @@ class Capture internal constructor(
     }
 
     internal val canFollowFace get() = activeCameraIds().any { CameraFaces.mode(cameraInfo.getValue(it))!=CaptureRequest.STATISTICS_FACE_DETECT_MODE_OFF }
-    internal val horizonUsesRear get() = activeCameraIds().any { cameraInfo.getValue(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK }
+    private fun isRear(id: String) = inventory.facing[id]==CameraCharacteristics.LENS_FACING_BACK
+    internal val horizonUsesRear get() = activeCameraIds().any(::isRear)
     private fun activeCameraIds()=if (dualLayout!=4) selectedPair().orEmpty() else listOf(cameraId).filter { it.isNotEmpty() }
 
     private fun updateAssistance() {
-        val level=(horizonEnabled || previewHorizonAngle) && horizonUsesRear && !closed
+        // The rear camera still feeds preview and recording while the front camera warms up.
+        val switchingToFront=front && outgoing?.id?.let(::isRear)==true
+        val level=(horizonEnabled || previewHorizonAngle) && (horizonUsesRear || switchingToFront) && !closed
         horizon.configure(level)
         composition?.assists(faceFollowEnabled,if (level) horizonDegrees else null,prefs.getBoolean("stabilization",true),zoom.toDouble(),
             assistBaseZoom.toDouble(),assistInputZoom!=null,sceneOnly=!horizon.active)
@@ -935,6 +938,7 @@ class Capture internal constructor(
                 ui.post {
                     if (outgoing===previous) {
                         finishSwitch()
+                        updateAssistance()
                         if (!recording) prepareEncoders()
                     }
                 }

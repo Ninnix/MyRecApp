@@ -11,6 +11,7 @@ import android.view.MotionEvent
 import android.view.TextureView
 import org.json.*
 import java.io.File
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.*
 
@@ -148,10 +149,10 @@ object CameraAssistanceDeviceTests {
                 check(clip.duration>1.5)
                 VideoDecoder(clip.path).use { decoder -> checkNotNull(decoder.frame(.5,180,320)).recycle() }
             }
+            val horizon=Capture::class.java.getDeclaredField("horizon").apply { isAccessible=true }.get(capture) as CameraHorizon
             test("rear horizon assistance receives motion and uses bounded fixed overscan") {
                 main { capture.setFaceFollow(false); capture.switchCamera(rear) }
                 waitFor("Rear camera did not become ready") { capture.readyToRecord && !capture.front }
-                val horizon=Capture::class.java.getDeclaredField("horizon").apply { isAccessible=true }.get(capture) as CameraHorizon
                 check(horizon.available)
                 tap("settings"); click("Level horizon")
                 waitFor("The camera settings tile did not enable leveling") { capture.horizonEnabled }
@@ -178,6 +179,39 @@ object CameraAssistanceDeviceTests {
                 main { capture.setHorizonEnabled(false) }
                 waitFor("Horizon did not release its overscan") { compositor().assistanceState().firstOrNull()?.get(4)==1.0 }
                 check(!horizon.active)
+            }
+            for (recording in listOf(false,true)) test("level horizon holds through the last rear frame when switching to front, recording=$recording") {
+                main { capture.setHorizonEnabled(true) }
+                waitFor("Rear horizon did not engage") {
+                    capture.readyToRecord && !capture.front && compositor().assistanceState().singleOrNull()?.get(4)?.let { it>1.2 }==true
+                }
+                val renderer=compositor()
+                val frames=ConcurrentLinkedQueue<Pair<String,Double>>()
+                try {
+                    if (recording) {
+                        waitFor("Microphone unavailable for camera switch") { capture.microphoneReceiving && !capture.finalizing }
+                        main { capture.start() }
+                        waitFor("Recording did not start") { capture.recording && capture.elapsedSeconds()>.5 }
+                    }
+                    renderer.horizonObserver={ id,level -> frames.add(id to (level?.magnification ?: 1.0)) }
+                    waitFor("Missing rear frames") { frames.size>=3 }
+                    main { capture.switchCamera(front,1f) }
+                    waitFor("Missing front frames") { capture.readyToRecord && capture.front && frames.count { it.first==front }>=3 }
+                    check(capture.horizonEnabled && !horizon.active)
+                    main { capture.switchCamera(rear,1f) }
+                    waitFor("Rear leveling did not return") {
+                        capture.readyToRecord && !capture.front && horizon.active && frames.last().first==rear
+                    }
+                    check(capture.recording==recording && !capture.paused)
+                } finally {
+                    renderer.horizonObserver=null
+                    main { if (capture.recording) capture.stop(); capture.setHorizonEnabled(false) }
+                }
+                val scale=frames.first().second
+                report.put("switchHorizon-$recording",JSONArray(frames.map { it.second }))
+                check(scale>1.2 && frames.all { (id,crop) -> crop==(if (id==rear) scale else 1.0) }) {
+                    "Horizon crop changed before the camera did: $frames"
+                }
             }
             if (HdrRecorder.supported(manager,rear) && HdrGraphics.support.reason==null) test("HDR horizon framing retains its ten-bit HLG recording format") {
                 main { capture.setHdr(true); capture.setHorizonEnabled(true) }

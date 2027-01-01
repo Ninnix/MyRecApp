@@ -77,6 +77,7 @@ class CameraComposition(
     private var pan: Pan?=null
     @Volatile var framingPreview: CameraFraming?=null
     private var horizonMaximum: Double?=null
+    @Volatile internal var horizonObserver: ((String,HorizonFraming?)->Unit)?=null
     private var sceneHorizon=false
     private var stabilized=false
     @Volatile internal var softwareHdr = emptyMap<String, Float>()
@@ -713,6 +714,7 @@ class CameraComposition(
         val sw=if (rotation%180==0) source.width.toDouble() else source.height.toDouble()
         val sh=if (rotation%180==0) source.height.toDouble() else source.width.toDouble()
         updateLevel(source,index,time,rotation,sw,sh)
+        horizonObserver?.invoke(source.id,source.level)
         val lastZoom=source.hardwareZoom
         while (source.faces.isNotEmpty() && source.faces.first.time<=time+.005) {
             val detection=source.faces.removeFirst()
